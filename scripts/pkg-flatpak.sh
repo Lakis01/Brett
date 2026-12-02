@@ -33,4 +33,10 @@ echo "Running cargo vendor"
 cargo vendor --locked vendor > ./tmp/flatpak-cargo-config.toml
 
 echo "Invoking flatpak-builder"
-flatpak-builder --user --install --force-clean build-dir "./packaging/flatpak/$PKG_NAME.yml"
+flatpak-builder --force-clean --repo=./tmp/repo build-dir "./packaging/flatpak/$PKG_NAME.yml"
+
+echo "Invoking flatpak for bundling"
+flatpak build-bundle ./tmp/repo ./target/brett.flatpak "$PKG_NAME"
+
+echo "!!! SUCCESS !!!"
+echo "See target/brett.flatpak"
