@@ -76,3 +76,6 @@ GEMINI.md
 docs/superpowers/
 .idea/
 .vscode/
+
+tmp/
+vendor/

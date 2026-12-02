@@ -1,0 +1,38 @@
+id: com.lakis01.brett
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: brett
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --share=network
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/brett/cargo
+
+modules:
+  - name: brett
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml
+      - cargo --offline build --release
+      - install -Dm755 target/release/brett -t /app/bin/
+      - install -Dm644 tmp/com.lakis01.brett.desktop -t /app/share/applications/
+      - install -Dm644 tmp/com.lakis01.brett.metainfo.xml -t /app/share/metainfo/
+      - install -Dm644 tmp/com.lakis01.brett.png /app/share/icons/hicolor/256x256/apps/com.lakis01.brett.png
+    sources:
+      - type: dir
+        path: ../..
+        skip: [target, .git]
+      - type: file
+        path: ../../tmp/flatpak-cargo-config.toml
+        dest: .cargo
+        dest-filename: config.toml
