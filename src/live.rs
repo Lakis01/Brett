@@ -63,6 +63,13 @@ pub struct LiveBroadcastSummary {
     pub is_past: bool,
     pub url: String,
     pub rounds: Vec<LichessBroadcastRound>,
+    pub format: Option<String>,
+    pub time_control: Option<String>,
+    pub fide_tc: Option<String>,
+    pub location: Option<String>,
+    pub players: Option<String>,
+    pub tier: Option<u8>,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,7 +118,26 @@ pub struct LiveGameEntry {
     pub status_text: String,
     pub pgn_round_id: Option<String>,
     pub refresh_target: Option<LiveRefreshTarget>,
+    pub think_time_secs: Option<u64>,
     pub game: Option<Game>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BroadcastGameOverlay {
+    pub id: String,
+    pub white_name: String,
+    pub black_name: String,
+    pub white_clock_centis: Option<u64>,
+    pub black_clock_centis: Option<u64>,
+    pub white_fed: Option<String>,
+    pub black_fed: Option<String>,
+    pub white_title: Option<PlayerTitle>,
+    pub black_title: Option<PlayerTitle>,
+    pub white_rating: Option<u32>,
+    pub black_rating: Option<u32>,
+    pub think_time_secs: Option<u64>,
+    pub ongoing: bool,
+    pub finished: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,7 +160,8 @@ fn get_json(url: &str, token: Option<&str>) -> Result<Value> {
         let mut req = agent
             .get(url)
             .set("User-Agent", USER_AGENT)
-            .set("Accept", "application/json");
+            .set("Accept", "application/json")
+            .set("Accept-Language", "en-US,en;q=0.9");
         if let Some(t) = tok.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.set("Authorization", &format!("Bearer {t}"));
         }
@@ -161,7 +188,8 @@ fn get_text(url: &str, accept: &str, token: Option<&str>) -> Result<String> {
         let mut req = agent
             .get(url)
             .set("User-Agent", USER_AGENT)
-            .set("Accept", accept);
+            .set("Accept", accept)
+            .set("Accept-Language", "en-US,en;q=0.9");
         if let Some(t) = tok.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.set("Authorization", &format!("Bearer {t}"));
         }
@@ -331,6 +359,23 @@ pub fn format_live_clock(clk: Clock) -> String {
     }
 }
 
+fn tour_info_str(tour: &Value, key: &str) -> Option<String> {
+    tour.get("info")
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn tour_description(tour: &Value) -> Option<String> {
+    tour.get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Parse Lichess `/api/broadcast` NDJSON lines into [`LiveBroadcastSummary`].
 #[must_use]
 pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
@@ -422,6 +467,13 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
                     is_past: !ongoing && finished,
                     url,
                     rounds: parsed_rounds,
+                    format: tour_info_str(tour, "format"),
+                    time_control: tour_info_str(tour, "tc"),
+                    fide_tc: tour_info_str(tour, "fideTC"),
+                    location: tour_info_str(tour, "location"),
+                    players: tour_info_str(tour, "players"),
+                    tier: tour.get("tier").and_then(Value::as_u64).map(|t| t as u8),
+                    description: tour_description(tour),
                 });
             }
         }
@@ -479,6 +531,13 @@ fn parse_top_broadcast_item(item: &Value, is_past: bool) -> Option<LiveBroadcast
         is_past,
         url,
         rounds: Vec::new(),
+        format: tour_info_str(tour, "format"),
+        time_control: tour_info_str(tour, "tc"),
+        fide_tc: tour_info_str(tour, "fideTC"),
+        location: tour_info_str(tour, "location"),
+        players: tour_info_str(tour, "players"),
+        tier: tour.get("tier").and_then(Value::as_u64).map(|t| t as u8),
+        description: tour_description(tour),
     })
 }
 
@@ -643,11 +702,153 @@ fn game_to_live_entry(
         status_text,
         pgn_round_id,
         refresh_target,
+        think_time_secs: None,
         game: Some(game),
     }
 }
 
-/// Fetch all games in a Lichess broadcast round PGN (`/api/broadcast/round/{id}.pgn`).
+/// Fetch Lichess broadcast round JSON (`/api/broadcast/-/-/{round_id}`), which
+/// carries live `clock` (centis) and `thinkTime` (elapsed seconds on current move).
+pub fn fetch_lichess_broadcast_round_meta(round_id: &str) -> Result<Value> {
+    let url = format!("https://lichess.org/api/broadcast/-/-/{round_id}");
+    get_json(&url, None)
+}
+
+/// Parse live player clocks, federations, and `thinkTime` from Lichess
+/// `/api/broadcast/-/-/{round_id}` JSON.
+#[must_use]
+pub fn parse_broadcast_round_clock_overlay(json: &Value) -> Vec<BroadcastGameOverlay> {
+    let Some(games) = json.get("games").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(games.len());
+    for g in games {
+        let Some(id) = g.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let players = g.get("players").and_then(Value::as_array);
+        let p_w = players.and_then(|arr| arr.first());
+        let p_b = players.and_then(|arr| arr.get(1));
+        let name_of = |p: Option<&Value>| -> String {
+            p.and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let clock_of = |p: Option<&Value>| -> Option<u64> {
+            p.and_then(|v| v.get("clock")).and_then(Value::as_u64)
+        };
+        let fed_of = |p: Option<&Value>| -> Option<String> {
+            p.and_then(|v| v.get("fed"))
+                .and_then(Value::as_str)
+                .and_then(|c| country::normalize(c).map(|co| co.code.to_string()))
+        };
+        let title_of = |p: Option<&Value>| -> Option<PlayerTitle> {
+            p.and_then(|v| v.get("title"))
+                .and_then(Value::as_str)
+                .and_then(titles::normalize)
+        };
+        let rating_of = |p: Option<&Value>| -> Option<u32> {
+            p.and_then(|v| v.get("rating"))
+                .and_then(Value::as_u64)
+                .map(|r| r as u32)
+        };
+        let status = g.get("status").and_then(Value::as_str).unwrap_or("").trim();
+        let ongoing = status == "*";
+        let finished = matches!(status, "1-0" | "0-1" | "1/2-1/2" | "½-½");
+        let think_time_secs = g.get("thinkTime").and_then(Value::as_u64);
+        out.push(BroadcastGameOverlay {
+            id: id.to_string(),
+            white_name: name_of(p_w),
+            black_name: name_of(p_b),
+            white_clock_centis: clock_of(p_w),
+            black_clock_centis: clock_of(p_b),
+            white_fed: fed_of(p_w),
+            black_fed: fed_of(p_b),
+            white_title: title_of(p_w),
+            black_title: title_of(p_b),
+            white_rating: rating_of(p_w),
+            black_rating: rating_of(p_b),
+            think_time_secs,
+            ongoing,
+            finished,
+        });
+    }
+    out
+}
+
+/// Apply parsed broadcast JSON clock/metadata overlay onto a [`LiveGameEntry`] list.
+pub fn apply_broadcast_round_overlays(
+    entries: &mut [LiveGameEntry],
+    overlays: &[BroadcastGameOverlay],
+) {
+    if overlays.is_empty() {
+        return;
+    }
+    for entry in entries {
+        let url_id = entry
+            .url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let matched = overlays
+            .iter()
+            .find(|ov| !url_id.is_empty() && ov.id == url_id)
+            .or_else(|| {
+                overlays.iter().find(|ov| {
+                    !ov.white_name.is_empty()
+                        && !ov.black_name.is_empty()
+                        && ov.white_name.eq_ignore_ascii_case(entry.white.name.trim())
+                        && ov.black_name.eq_ignore_ascii_case(entry.black.name.trim())
+                })
+            });
+        let Some(ov) = matched else {
+            continue;
+        };
+        if ov.ongoing {
+            entry.ongoing = true;
+        } else if ov.finished {
+            entry.ongoing = false;
+        }
+        entry.think_time_secs = ov.think_time_secs;
+        if let Some(wc) = ov.white_clock_centis {
+            entry.white.clock = Some(Clock { centis: wc });
+        }
+        if let Some(bc) = ov.black_clock_centis {
+            entry.black.clock = Some(Clock { centis: bc });
+        }
+        if entry.white.country_code.is_none() {
+            entry.white.country_code = ov.white_fed.clone();
+        }
+        if entry.black.country_code.is_none() {
+            entry.black.country_code = ov.black_fed.clone();
+        }
+        if entry.white.title.is_none() {
+            entry.white.title = ov.white_title;
+        }
+        if entry.black.title.is_none() {
+            entry.black.title = ov.black_title;
+        }
+        if entry.white.rating.is_none() {
+            entry.white.rating = ov.white_rating;
+        }
+        if entry.black.rating.is_none() {
+            entry.black.rating = ov.black_rating;
+        }
+        if let Some(mut game) = entry.game.take() {
+            apply_live_metadata_to_game(&mut game, entry);
+            entry.game = Some(game);
+        }
+    }
+}
+
+/// Fetch all games in a Lichess broadcast round PGN (`/api/broadcast/round/{id}.pgn`),
+/// enriched with live JSON `clock` and `thinkTime` from `/api/broadcast/-/-/{id}`.
 /// Never sends an auth token because public broadcast PGNs reject tokens lacking `study:read`.
 pub fn fetch_lichess_broadcast_round_games(
     round_id: &str,
@@ -657,7 +858,7 @@ pub fn fetch_lichess_broadcast_round_games(
     let url = format!("https://lichess.org/api/broadcast/round/{round_id}.pgn");
     let pgn_text = get_text(&url, "application/x-chess-pgn", None)?;
     let games = parse_pgn(pgn_text.as_bytes()).with_context(|| "parsing broadcast round PGN")?;
-    Ok(games
+    let mut entries: Vec<LiveGameEntry> = games
         .into_iter()
         .map(|mut g| {
             let key = format!("{}|{}", g.white(), g.black());
@@ -677,7 +878,12 @@ pub fn fetch_lichess_broadcast_round_games(
                 }),
             )
         })
-        .collect())
+        .collect();
+    if let Ok(meta) = fetch_lichess_broadcast_round_meta(round_id) {
+        let overlays = parse_broadcast_round_clock_overlay(&meta);
+        apply_broadcast_round_overlays(&mut entries, &overlays);
+    }
+    Ok(entries)
 }
 
 /// Parse Lichess `/api/tv/channels` JSON into [`LiveGameEntry`] stubs, ready
@@ -760,6 +966,7 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
             status_text,
             pgn_round_id: None,
             refresh_target: Some(LiveRefreshTarget::LichessGameId(game_id.to_string())),
+            think_time_secs: None,
             game: None,
         });
     }
@@ -854,6 +1061,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
             .to_string(),
         pgn_round_id: None,
         refresh_target: (!id.is_empty()).then_some(LiveRefreshTarget::LichessGameId(id)),
+        think_time_secs: None,
         game: None,
     };
     apply_live_metadata_to_game(&mut game, &entry);
@@ -861,10 +1069,146 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
     Ok(entry)
 }
 
-/// Fetch Lichess TV channels (optionally enriching titles/flairs).
+/// Fetch Lichess TV channels (standard chess only, batch-enriching both players,
+/// clocks, titles, real names, and country flags).
 pub fn fetch_lichess_tv_channels(_token: Option<&str>) -> Result<Vec<LiveGameEntry>> {
     let val = get_json("https://lichess.org/api/tv/channels", None)?;
-    Ok(parse_lichess_tv_channels(&val))
+    let raw = parse_lichess_tv_channels(&val);
+    Ok(enrich_lichess_tv_entries(raw))
+}
+
+fn tv_channel_order(channel: &str) -> Option<(usize, &'static str)> {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "best" => Some((0, "Top Rated")),
+        "classical" => Some((1, "Classical")),
+        "rapid" => Some((2, "Rapid")),
+        "blitz" => Some((3, "Blitz")),
+        "bullet" => Some((4, "Bullet")),
+        "ultrabullet" => Some((5, "UltraBullet")),
+        _ => None,
+    }
+}
+
+fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> {
+    let mut standard: Vec<(usize, &'static str, LiveGameEntry)> = entries
+        .into_iter()
+        .filter_map(|e| {
+            tv_channel_order(&e.time_control).map(|(ord, ch_lbl)| (ord, ch_lbl, e))
+        })
+        .collect();
+    standard.sort_by_key(|(ord, _, _)| *ord);
+    if standard.is_empty() {
+        return Vec::new();
+    }
+
+    let ids: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        standard
+            .iter()
+            .filter(|(_, _, e)| seen.insert(e.id.clone()))
+            .map(|(_, _, e)| e.id.clone())
+            .collect()
+    };
+
+    let agent = http_agent();
+    let mut full_by_id: std::collections::HashMap<String, LiveGameEntry> =
+        std::collections::HashMap::new();
+    if !ids.is_empty()
+        && let Ok(resp) = agent
+            .post("https://lichess.org/api/games/export/_ids?pgnInJson=true&clocks=true&evals=false")
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/x-ndjson")
+            .set("Accept-Language", "en-US,en;q=0.9")
+            .set("Content-Type", "text/plain")
+            .send_string(&ids.join(","))
+        && let Ok(body) = resp.into_string()
+    {
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(v) = serde_json::from_str::<Value>(line)
+                && let Ok(parsed) = parse_lichess_game_json(&v)
+            {
+                full_by_id.insert(parsed.id.clone(), parsed);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(standard.len());
+    let mut usernames = Vec::new();
+    let mut seen_users = std::collections::HashSet::new();
+    for (_, ch_lbl, base) in standard {
+        let entry = if let Some(mut full) = full_by_id.get(&base.id).cloned() {
+            full.event = ch_lbl.to_string();
+            full.ongoing = true;
+            full
+        } else {
+            let mut e = base;
+            e.event = ch_lbl.to_string();
+            e
+        };
+        for name in [&entry.white.name, &entry.black.name] {
+            let key = name.trim().to_ascii_lowercase();
+            if !key.is_empty()
+                && key != "unknown"
+                && key != "featured opponent"
+                && seen_users.insert(key.clone())
+            {
+                usernames.push(key);
+            }
+        }
+        out.push(entry);
+    }
+
+    if !usernames.is_empty()
+        && let Ok(resp) = agent
+            .post("https://lichess.org/api/users")
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/json")
+            .set("Content-Type", "text/plain")
+            .send_string(&usernames.join(","))
+        && let Ok(text) = resp.into_string()
+        && let Ok(Value::Array(users)) = serde_json::from_str::<Value>(&text)
+    {
+        let mut profiles: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
+        for u in users {
+            let Some(id) = u.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+                continue;
+            };
+            let prof = u.get("profile").unwrap_or(&Value::Null);
+            let real_name = prof
+                .get("realName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let first = prof.get("firstName").and_then(Value::as_str).unwrap_or("").trim();
+                    let last = prof.get("lastName").and_then(Value::as_str).unwrap_or("").trim();
+                    let joined = format!("{first} {last}").trim().to_string();
+                    (!joined.is_empty()).then_some(joined)
+                });
+            let flag = prof
+                .get("flag")
+                .and_then(Value::as_str)
+                .and_then(crate::country::normalize)
+                .map(|c| c.code().to_string());
+            profiles.insert(id, (real_name, flag));
+        }
+        for entry in &mut out {
+            for side in [&mut entry.white, &mut entry.black] {
+                if let Some((rn, fl)) = profiles.get(&side.name.trim().to_ascii_lowercase()) {
+                    if side.real_name.is_none() {
+                        side.real_name = rn.clone();
+                    }
+                    if side.country_code.is_none() {
+                        side.country_code = fl.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Fetch full live PGN + metadata + clocks for a specific Lichess game ID.
@@ -898,6 +1242,7 @@ pub fn stream_lichess_game(
         .get(&url)
         .set("User-Agent", USER_AGENT)
         .set("Accept", "application/x-ndjson")
+        .set("Accept-Language", "en-US,en;q=0.9")
         .call()
     {
         Ok(r) => r,
@@ -1070,6 +1415,7 @@ pub fn stream_lichess_game(
                             status_text: status_text.clone(),
                             pgn_round_id: None,
                             refresh_target: Some(LiveRefreshTarget::LichessGameId(gid.to_string())),
+                            think_time_secs: None,
                             game: Some(game.clone()),
                         };
                         on_update(LiveStreamUpdate::Snapshot {
@@ -1194,6 +1540,7 @@ pub fn stream_lichess_game(
                         status_text: status_text.clone(),
                         pgn_round_id: None,
                         refresh_target: Some(LiveRefreshTarget::LichessGameId(gid.to_string())),
+                        think_time_secs: None,
                         game: Some(game.clone()),
                     };
                     on_update(LiveStreamUpdate::Snapshot {
@@ -1238,6 +1585,7 @@ pub fn stream_lichess_game(
             status_text,
             pgn_round_id: None,
             refresh_target: Some(LiveRefreshTarget::LichessGameId(gid.to_string())),
+            think_time_secs: None,
             game: Some(game),
         };
         on_update(LiveStreamUpdate::Snapshot {
@@ -1624,7 +1972,19 @@ mod tests {
     fn parses_lichess_broadcast_top_active_and_past() {
         let top = serde_json::json!({
             "active": [{
-                "tour": {"id": "a1", "name": "World Championship"},
+                "tour": {
+                    "id": "a1",
+                    "name": "World Championship",
+                    "tier": 5,
+                    "description": "Classical match",
+                    "info": {
+                        "format": "Match",
+                        "tc": "120 min + 30s",
+                        "fideTC": "standard",
+                        "location": "Geneva",
+                        "players": "Gukesh vs Sindarov"
+                    }
+                },
                 "round": {"id": "r2", "name": "Game 2"},
                 "roundToLink": {"id": "r1", "name": "Game 1", "finished": true}
             }],
@@ -1641,6 +2001,9 @@ mod tests {
         assert_eq!(parsed[0].tour_id, "a1");
         assert_eq!(parsed[0].round_id, "r1");
         assert!(!parsed[0].is_past);
+        assert_eq!(parsed[0].location.as_deref(), Some("Geneva"));
+        assert_eq!(parsed[0].players.as_deref(), Some("Gukesh vs Sindarov"));
+        assert_eq!(parsed[0].tier, Some(5));
         assert_eq!(parsed[1].tour_id, "p1");
         assert!(parsed[1].is_past);
         assert!(parsed[1].finished);
@@ -1731,5 +2094,63 @@ mod tests {
 
         assert!(players_match_pair("Alice", "Bob", "bob", "alice"));
         assert!(!players_match_pair("Alice", "Bob", "Alice", "Charlie"));
+    }
+
+    #[test]
+    fn parses_and_applies_broadcast_round_clock_and_think_time_overlay() {
+        let round_json = json!({
+            "games": [{
+                "id": "pFgPkWvG",
+                "name": "Bai, Jinshi - Wang, Hao",
+                "fen": "8/5pkp/4p1p1/2bp1b2/8/2P3P1/Pq2QPBP/4R1K1 b - - 1 26",
+                "players": [
+                    {"name": "Bai, Jinshi", "title": "GM", "rating": 2600, "fed": "CHN", "clock": 40500},
+                    {"name": "Wang, Hao", "title": "GM", "rating": 2694, "fed": "CHN", "clock": 44400}
+                ],
+                "lastMove": "a6e2",
+                "thinkTime": 600,
+                "status": "*"
+            }]
+        });
+        let overlays = parse_broadcast_round_clock_overlay(&round_json);
+        assert_eq!(overlays.len(), 1);
+        assert_eq!(overlays[0].id, "pFgPkWvG");
+        assert_eq!(overlays[0].white_clock_centis, Some(40_500));
+        assert_eq!(overlays[0].black_clock_centis, Some(44_400));
+        assert_eq!(overlays[0].think_time_secs, Some(600));
+        assert_eq!(overlays[0].white_fed.as_deref(), Some("CHN"));
+        assert!(overlays[0].ongoing);
+
+        let g = parse_pgn(
+            b"[Event \"League\"]\n[White \"Bai, Jinshi\"]\n[Black \"Wang, Hao\"]\n[GameURL \"https://lichess.org/broadcast/x/z3Me1x7F/pFgPkWvG\"]\n\n1. e4 *\n",
+        )
+        .unwrap()
+        .remove(0);
+        let mut entries = vec![game_to_live_entry(
+            g,
+            LiveSource::LichessBroadcast,
+            "https://lichess.org/broadcast/x/z3Me1x7F".to_string(),
+            true,
+            Some("z3Me1x7F".to_string()),
+            None,
+        )];
+        apply_broadcast_round_overlays(&mut entries, &overlays);
+        assert_eq!(entries[0].think_time_secs, Some(600));
+        assert_eq!(entries[0].white.clock, Some(Clock { centis: 40_500 }));
+        assert_eq!(entries[0].black.clock, Some(Clock { centis: 44_400 }));
+        assert_eq!(entries[0].white.country_code.as_deref(), Some("CHN"));
+        assert!(entries[0].ongoing);
+
+        let finished_json = json!({
+            "games": [{
+                "id": "pFgPkWvG",
+                "status": "1-0",
+                "players": []
+            }]
+        });
+        let fin_overlays = parse_broadcast_round_clock_overlay(&finished_json);
+        assert!(fin_overlays[0].finished);
+        apply_broadcast_round_overlays(&mut entries, &fin_overlays);
+        assert!(!entries[0].ongoing);
     }
 }

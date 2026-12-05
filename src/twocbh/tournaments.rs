@@ -32,9 +32,11 @@ pub fn parse_mega_tournament_index(html: &str) -> Vec<MegaTournamentCategory> {
     while let Some(entry_at) = find_forclick_li(html, search_from) {
         let (title, li_end) = read_li_title(html, entry_at);
         let ul_block = read_following_ul(html, li_end);
-        let (game_slots, event, site, year) = ul_block.map(parse_ul_block).unwrap_or_default();
+        let (game_slots, event, site, year, text_slot) =
+            ul_block.map(parse_ul_block).unwrap_or_default();
         let title = strip_tags(&title);
-        if !title.is_empty() && (!game_slots.is_empty() || event.is_some()) {
+        if !title.is_empty() && (!game_slots.is_empty() || event.is_some() || text_slot.is_some())
+        {
             let category_name = category_for(&headings, entry_at)
                 .unwrap_or("Tournaments")
                 .to_string();
@@ -44,7 +46,7 @@ pub fn parse_mega_tournament_index(html: &str) -> Vec<MegaTournamentCategory> {
                 site,
                 year,
                 game_slots,
-                text_slot: None,
+                text_slot,
             };
             match categories.last_mut() {
                 Some(last) if last.name == category_name => last.entries.push(entry),
@@ -60,11 +62,20 @@ pub fn parse_mega_tournament_index(html: &str) -> Vec<MegaTournamentCategory> {
     categories
 }
 
-fn parse_ul_block(block: &str) -> (Vec<u32>, Option<String>, Option<String>, Option<u32>) {
+fn parse_ul_block(
+    block: &str,
+) -> (
+    Vec<u32>,
+    Option<String>,
+    Option<String>,
+    Option<u32>,
+    Option<u32>,
+) {
     let mut slots: Vec<u32> = Vec::new();
     let mut event: Option<String> = None;
     let mut site: Option<String> = None;
     let mut year: Option<u32> = None;
+    let mut text_slot: Option<u32> = None;
 
     let mut from = 0usize;
     while let Some(call) = block[from..].find("CBLink") {
@@ -80,18 +91,42 @@ fn parse_ul_block(block: &str) -> (Vec<u32>, Option<String>, Option<String>, Opt
         pos = next;
         match tag.as_str() {
             "tag_game_set" => {
-                pos = skip_ws_comma(block, pos);
-                let (num_text, quoted) = parse_number_text(block, pos);
-                if let Ok(slot) = num_text.parse::<u32>()
-                    && !slots.contains(&slot)
-                {
-                    slots.push(slot);
+                loop {
+                    pos = skip_ws_comma(block, pos);
+                    if block.get(pos..).is_none_or(|s| s.starts_with(')')) {
+                        break;
+                    }
+                    let (num_text, quoted) = parse_number_text(block, pos);
+                    if num_text.is_empty() {
+                        break;
+                    }
+                    if let Ok(slot) = num_text.parse::<u32>()
+                        && !slots.contains(&slot)
+                    {
+                        slots.push(slot);
+                    }
+                    pos += if quoted {
+                        num_text.len() + 2
+                    } else {
+                        num_text.len()
+                    };
+                    let rest = &block[pos..];
+                    if rest.starts_with(')') {
+                        break;
+                    }
+                    if rest.starts_with(',') {
+                        pos += 1;
+                    } else {
+                        pos = skip_ws_comma(block, pos);
+                        if block
+                            .get(pos..)
+                            .is_none_or(|s| !s.starts_with(')') && !s.starts_with(','))
+                        {
+                            break;
+                        }
+                    }
                 }
-                from = if quoted {
-                    pos + num_text.len() + 2
-                } else {
-                    pos + num_text.len()
-                };
+                from = pos.min(block.len());
             }
             "tag_table" => {
                 pos = skip_ws_comma(block, pos);
@@ -109,6 +144,23 @@ fn parse_ul_block(block: &str) -> (Vec<u32>, Option<String>, Option<String>, Opt
                 }
                 from = pos;
             }
+            "tag_text" => {
+                pos = skip_ws_comma(block, pos);
+                let (slot_text, quoted) = parse_number_text(block, pos);
+                if let Ok(slot) = slot_text.parse::<u32>()
+                    && slot > 0
+                {
+                    text_slot = Some(slot);
+                    from = pos
+                        + if quoted {
+                            slot_text.len() + 2
+                        } else {
+                            slot_text.len()
+                        };
+                } else {
+                    from = pos;
+                }
+            }
             _ => {
                 // `tag_game` (singular) and anything else is ignored.
                 from = pos;
@@ -116,7 +168,7 @@ fn parse_ul_block(block: &str) -> (Vec<u32>, Option<String>, Option<String>, Opt
         }
     }
 
-    (slots, event, site, year)
+    (slots, event, site, year, text_slot)
 }
 
 fn parse_quoted(text: &str, mut pos: usize) -> Option<(String, usize)> {
@@ -193,17 +245,27 @@ fn non_empty(value: String) -> Option<String> {
 }
 
 fn collect_headings(html: &str) -> Vec<(usize, String)> {
+    let lower = html.to_ascii_lowercase();
     let mut out = Vec::new();
     for tag in ["h1", "h2", "h3", "h4"] {
+        let open_pat = format!("<{tag}");
+        let close = format!("</{tag}>");
         let mut from = 0usize;
-        while let Some(start) = html[from..].find(&format!("<{tag}")) {
+        while let Some(start) = lower[from..].find(&open_pat) {
             let base = from + start;
+            let after = lower.as_bytes().get(base + open_pat.len()).copied();
+            if !matches!(
+                after,
+                Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
+            ) {
+                from = base + open_pat.len();
+                continue;
+            }
             let Some(title_start) = html[base..].find('>') else {
                 break;
             };
             let content = base + title_start + 1;
-            let close = format!("</{tag}>");
-            let Some(end_rel) = html[content..].find(&close) else {
+            let Some(end_rel) = lower[content..].find(&close) else {
                 break;
             };
             let name = strip_tags(&html[content..content + end_rel]);
@@ -226,7 +288,7 @@ fn category_for(headings: &[(usize, String)], entry_at: usize) -> Option<&str> {
 }
 
 fn find_forclick_li(html: &str, from: usize) -> Option<usize> {
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let mut cursor = from;
     while let Some(rel) = lower[cursor..].find("<li") {
         let base = cursor + rel;
@@ -241,11 +303,12 @@ fn find_forclick_li(html: &str, from: usize) -> Option<usize> {
 }
 
 fn read_li_title(html: &str, li_at: usize) -> (String, usize) {
+    let lower = html.to_ascii_lowercase();
     let tag_end = html[li_at..]
         .find('>')
         .map(|i| li_at + i + 1)
         .unwrap_or(li_at);
-    let close = html[tag_end..].find("</li>").map(|i| tag_end + i);
+    let close = lower[tag_end..].find("</li>").map(|i| tag_end + i);
     match close {
         Some(end) => (html[tag_end..end].to_string(), end + "</li>".len()),
         None => (html[tag_end..].to_string(), html.len()),
@@ -254,11 +317,11 @@ fn read_li_title(html: &str, li_at: usize) -> (String, usize) {
 
 fn read_following_ul(html: &str, from: usize) -> Option<&str> {
     let tail = html.get(from..)?;
-    let lower = tail.to_lowercase();
+    let lower = tail.to_ascii_lowercase();
     let ul_rel = lower.find("<ul")?;
     let ul_base = from + ul_rel;
     let tag_end = html[ul_base..].find('>')? + ul_base + 1;
-    let close_rel = html[tag_end..].to_lowercase().find("</ul>")?;
+    let close_rel = html[tag_end..].to_ascii_lowercase().find("</ul>")?;
     html.get(tag_end..tag_end + close_rel)
 }
 
@@ -360,7 +423,11 @@ mod tests {
             .blocks
             .iter()
             .find_map(|block| match block {
-                crate::guiding::GuidingBlock::Table(rows) => Some(rows.clone()),
+                crate::guiding::GuidingBlock::Table(rows) => Some(
+                    rows.iter()
+                        .map(|r| r.iter().map(|c| c.plain_text()).collect())
+                        .collect(),
+                ),
                 _ => None,
             })
             .expect("expected an embedded table");
@@ -457,5 +524,23 @@ mod tests {
         let lid = crate::twocbh::NameBase::open(&path).unwrap();
         assert_eq!(lid.text_title(id), title);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_uppercase_headings_multi_slot_game_set_and_text_slot() {
+        let html = r#"
+<H2 CLASS="cat">Super Tournaments</H2>
+<LI class="forclick">Wijk aan Zee 2025</LI>
+<UL>
+  <li><a href="javascript:CBLink('tag_game_set',101,102,103)">Games</a></li>
+  <li><a href="javascript:CBLink('tag_text',55)">Report</a></li>
+</UL>
+"#;
+        let cats = parse_mega_tournament_index(html);
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].name, "Super Tournaments");
+        assert_eq!(cats[0].entries.len(), 1);
+        assert_eq!(cats[0].entries[0].game_slots, vec![101, 102, 103]);
+        assert_eq!(cats[0].entries[0].text_slot, Some(55));
     }
 }

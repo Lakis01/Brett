@@ -12,11 +12,39 @@ use std::path::{Path, PathBuf};
 pub enum GuidingBlock {
     Heading(String),
     Paragraph(Vec<GuidingSpan>),
-    Table(Vec<Vec<String>>),
+    Table(Vec<Vec<GuidingTableCell>>),
     Image {
         src: String,
         alt_fen: Option<String>,
     },
+}
+
+/// One table cell inside a guiding-text `<table>` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuidingTableCell {
+    pub spans: Vec<GuidingSpan>,
+    pub is_header: bool,
+    pub colspan: u16,
+    pub rowspan: u16,
+}
+
+impl GuidingTableCell {
+    /// Concatenate all text and link labels inside this cell into plain text.
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            let part = span_text(span).trim();
+            if part.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(part);
+        }
+        out
+    }
 }
 
 /// One inline span inside a paragraph.
@@ -62,15 +90,91 @@ impl GuidingTextDocument {
     }
 }
 
+/// Remove `<head>...</head>`, `<style>...</style>`, and `<script>...</script>`
+/// blocks before block parsing so HTML metadata never leaks into prose.
+fn strip_ignored_sections(html: &str) -> String {
+    let mut cleaned = html.to_string();
+    for tag in ["head", "style", "script"] {
+        loop {
+            let lower = cleaned.to_ascii_lowercase();
+            let open_pat = format!("<{tag}");
+            let close_pat = format!("</{tag}>");
+            let Some(start) = lower.find(&open_pat) else {
+                break;
+            };
+            let after_tag = lower.as_bytes().get(start + open_pat.len()).copied();
+            if !matches!(
+                after_tag,
+                Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
+            ) {
+                // Guard against false prefixes like `<header>`; nothing else matches here.
+                break;
+            }
+            let end = lower[start..]
+                .find(&close_pat)
+                .map(|rel| start + rel + close_pat.len())
+                .unwrap_or(cleaned.len());
+            cleaned.replace_range(start..end, "");
+        }
+    }
+    cleaned
+}
+
+fn find_matching_tag_close(
+    lower: &str,
+    open_tag: &str,
+    close_tag: &str,
+    content_start: usize,
+) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut cursor = content_start;
+    while cursor < lower.len() {
+        let mut search = cursor;
+        let next_open = loop {
+            let Some(rel) = lower[search..].find(open_tag) else {
+                break None;
+            };
+            let abs = search + rel;
+            let after = lower.as_bytes().get(abs + open_tag.len()).copied();
+            if after.is_none_or(|b| b == b'>' || b.is_ascii_whitespace() || b == b'/') {
+                break Some(abs);
+            }
+            search = abs + open_tag.len();
+        };
+        let next_close = lower[cursor..].find(close_tag).map(|rel| cursor + rel);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                cursor = o + open_tag.len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(c);
+                }
+                cursor = c + close_tag.len();
+            }
+            (_, None) => return None,
+        }
+    }
+    None
+}
+
+fn find_matching_table_close(lower: &str, content_start: usize) -> usize {
+    find_matching_tag_close(lower, "<table", "</table>", content_start).unwrap_or(lower.len())
+}
+
 /// Parse guiding-text HTML into structured blocks.
 ///
 /// Handles `<table>`, `<p>`, `<h1..h4>`, `<img src alt>` and
 /// `CBLink(tag_game_set/tag_table/tag_text/tag_game)`. Unknown markup is
 /// degraded to plain text; this never panics.
-pub fn parse_guiding_html(html: &str) -> GuidingTextDocument {
+pub fn parse_guiding_html(raw_html: &str) -> GuidingTextDocument {
     let mut doc = GuidingTextDocument::default();
+    let cleaned = strip_ignored_sections(raw_html);
+    let html = cleaned.as_str();
     let mut from = 0usize;
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     while from < html.len() {
         let rest = &lower[from..];
         let table_at = rest.find("<table");
@@ -119,10 +223,7 @@ pub fn parse_guiding_html(html: &str) -> GuidingTextDocument {
                     break;
                 };
                 let content = abs + tag_end + 1;
-                let close = lower[content..]
-                    .find("</table>")
-                    .map(|i| content + i)
-                    .unwrap_or(html.len());
+                let close = find_matching_table_close(&lower, content);
                 doc.blocks
                     .push(GuidingBlock::Table(parse_table(&html[content..close])));
                 from = close + "</table>".len().min(html.len().saturating_sub(close));
@@ -237,9 +338,9 @@ fn heading_level(lower_tag: &str) -> u8 {
         .unwrap_or(1)
 }
 
-fn parse_table(inner: &str) -> Vec<Vec<String>> {
+fn parse_table(inner: &str) -> Vec<Vec<GuidingTableCell>> {
     let mut rows = Vec::new();
-    let lower = inner.to_lowercase();
+    let lower = inner.to_ascii_lowercase();
     let mut from = 0usize;
     while let Some(tr_rel) = lower[from..].find("<tr") {
         let tr_abs = from + tr_rel;
@@ -247,40 +348,57 @@ fn parse_table(inner: &str) -> Vec<Vec<String>> {
             break;
         };
         let content = tr_abs + tag_end + 1;
-        let Some(close_rel) = lower[content..].find("</tr>") else {
+        let Some(close) = find_matching_tag_close(&lower, "<tr", "</tr>", content) else {
             break;
         };
-        let close = content + close_rel;
-        rows.push(parse_row(&inner[content..close]));
+        let parsed = parse_row(&inner[content..close]);
+        if !parsed.is_empty() {
+            rows.push(parsed);
+        }
         from = close + "</tr>".len();
     }
     rows
 }
 
-fn parse_row(inner: &str) -> Vec<String> {
+fn parse_row(inner: &str) -> Vec<GuidingTableCell> {
     let mut cells = Vec::new();
-    let lower = inner.to_lowercase();
+    let lower = inner.to_ascii_lowercase();
     let mut from = 0usize;
     while from < inner.len() {
         let td = lower[from..].find("<td");
         let th = lower[from..].find("<th");
-        let (at, tag) = match (td, th) {
-            (Some(a), Some(b)) if a <= b => (from + a, "td"),
-            (Some(_), Some(b)) => (from + b, "th"),
-            (Some(a), None) => (from + a, "td"),
-            (None, Some(b)) => (from + b, "th"),
+        let (at, tag, is_header) = match (td, th) {
+            (Some(a), Some(b)) if a <= b => (from + a, "td", false),
+            (Some(_), Some(b)) => (from + b, "th", true),
+            (Some(a), None) => (from + a, "td", false),
+            (None, Some(b)) => (from + b, "th", true),
             (None, None) => break,
         };
         let Some(tag_end) = inner[at..].find('>') else {
             break;
         };
+        let open_tag = &inner[at..=at + tag_end];
+        let colspan = attr_value(open_tag, "colspan")
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let rowspan = attr_value(open_tag, "rowspan")
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
         let content = at + tag_end + 1;
+        let open_pat = format!("<{tag}");
         let close_tag = format!("</{tag}>");
-        let Some(close_rel) = lower[content..].find(&close_tag) else {
+        let Some(close) = find_matching_tag_close(&lower, &open_pat, &close_tag, content) else {
             break;
         };
-        let close = content + close_rel;
-        cells.push(strip_tags(&inner[content..close]));
+        let spans = parse_spans(&inner[content..close]);
+        cells.push(GuidingTableCell {
+            spans,
+            is_header,
+            colspan,
+            rowspan,
+        });
         from = close + close_tag.len();
     }
     cells
@@ -296,8 +414,8 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             break;
         };
         let args_at = base + open + 1;
-        // The label is the anchor text preceding the call when inside <a>.
-        let anchor_label = anchor_label_before(fragment, base);
+        // The label comes from the enclosing `<a ...>Label</a>` when present.
+        let enclosing_anchor = enclosing_anchor_for(fragment, from, base);
         let (tag, mut pos) = match parse_quoted(fragment, args_at) {
             Some(pair) => pair,
             None => {
@@ -408,10 +526,9 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             }
             _ => None,
         };
-        // Emit text before the link's anchor (or the call itself).
-        let anchor_start = anchor_label
+        let anchor_start = enclosing_anchor
             .as_ref()
-            .map(|(_, start)| *start)
+            .map(|(_, open_at, _)| *open_at)
             .unwrap_or(base);
         if anchor_start > from {
             let text = strip_tags(&fragment[from..anchor_start]);
@@ -420,27 +537,31 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             }
         }
         if let Some(target) = target {
-            let label = anchor_label
-                .map(|(label, _)| label)
+            let label = enclosing_anchor
+                .as_ref()
+                .map(|(label, _, _)| label.clone())
                 .filter(|label| !label.trim().is_empty())
                 .unwrap_or_else(|| target.fallback_label());
             spans.push(GuidingSpan::Link { label, target });
         }
-        // Continue after the closing ')'.
-        let close = fragment[args_at..]
-            .find(')')
-            .map(|i| args_at + i + 1)
-            .unwrap_or(args_at + 1);
-        // Skip a closing </a> when the link came from an anchor.
-        let after = if fragment[close..].to_lowercase().starts_with("</a") {
-            fragment[close..]
-                .find('>')
-                .map(|i| close + i + 1)
-                .unwrap_or(close)
+        if let Some((_, _, after_anchor)) = enclosing_anchor {
+            from = after_anchor;
         } else {
-            close
-        };
-        from = after.max(close);
+            // Bare call outside `<a ...>Label</a>`: skip past closing `)` (and stray `</a>`).
+            let close = fragment[args_at..]
+                .find(')')
+                .map(|i| args_at + i + 1)
+                .unwrap_or(args_at + 1);
+            let after = if fragment[close..].to_ascii_lowercase().starts_with("</a") {
+                fragment[close..]
+                    .find('>')
+                    .map(|i| close + i + 1)
+                    .unwrap_or(close)
+            } else {
+                close
+            };
+            from = after.max(close);
+        }
     }
     if from < fragment.len() {
         let text = strip_tags(&fragment[from..]);
@@ -466,29 +587,35 @@ impl CbLinkTarget {
     }
 }
 
-/// Anchor text of the `<a ...>` element enclosing a `CBLink` call position.
-fn anchor_label_before(fragment: &str, call_at: usize) -> Option<(String, usize)> {
-    let open_at = fragment[..call_at].rfind("<a")?;
-    let tag_end = fragment[open_at..].find('>')?;
-    let content = open_at + tag_end + 1;
-    if content > call_at {
-        return None;
+/// Find the enclosing `<a ...>Label</a>` around a `CBLink(...)` call inside
+/// the `<a ...>` opening tag (`href`/`onclick`). Returns `(label, open_a, after_close_a)`.
+fn enclosing_anchor_for(
+    fragment: &str,
+    from: usize,
+    call_at: usize,
+) -> Option<(String, usize, usize)> {
+    let lower = fragment.to_ascii_lowercase();
+    let search_slice = &lower[from..call_at];
+    let mut rel = search_slice.rfind("<a")?;
+    loop {
+        let open_at = from + rel;
+        let after_a = lower.as_bytes().get(open_at + 2).copied();
+        if matches!(after_a, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+            let tag_end_rel = fragment[open_at..].find('>')?;
+            let content_start = open_at + tag_end_rel + 1;
+            if call_at < content_start {
+                let close_rel = lower[content_start..].find("</a>")?;
+                let close_at = content_start + close_rel;
+                let label = strip_tags(&fragment[content_start..close_at]);
+                return Some((label, open_at, close_at + "</a>".len()));
+            }
+            return None;
+        }
+        if rel == 0 {
+            return None;
+        }
+        rel = lower[from..open_at].rfind("<a")?;
     }
-    let lower = fragment.to_lowercase();
-    let after = &lower[call_at..];
-    let close_rel = after.find("</a>")?;
-    let _ = close_rel;
-    // The label runs from the anchor content to the start of the href value;
-    // approximate by stripping tags from content..call_at and taking the tail
-    // before `href=`.
-    let head = &fragment[content..call_at];
-    let label = if let Some(href) = head.to_lowercase().rfind("href") {
-        strip_tags(&head[..href])
-    } else {
-        strip_tags(head)
-    };
-    // Anchor start for span splitting: the `<a` itself.
-    Some((label.trim().to_string(), open_at))
 }
 
 fn parse_quoted(text: &str, mut pos: usize) -> Option<(String, usize)> {
@@ -554,7 +681,7 @@ fn skip_ws_comma(text: &str, mut pos: usize) -> usize {
 /// All `<img src alt>` tags inside a fragment, in order.
 fn extract_images(fragment: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    let lower = fragment.to_lowercase();
+    let lower = fragment.to_ascii_lowercase();
     let mut from = 0usize;
     while let Some(rel) = lower[from..].find("<img") {
         let base = from + rel;
@@ -572,7 +699,7 @@ fn extract_images(fragment: &str) -> Vec<(String, Option<String>)> {
 }
 
 fn attr_value(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_lowercase();
+    let lower = tag.to_ascii_lowercase();
     let needle = format!("{name}=");
     let rel = lower.find(&needle)?;
     let mut pos = rel + needle.len();
@@ -594,6 +721,78 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn decode_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';')
+            && semi <= 12
+        {
+            let entity = &after[..semi];
+            let decoded_ch = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "frac12" => Some('½'),
+                    "frac14" => Some('¼'),
+                    "frac34" => Some('¾'),
+                    "ndash" => Some('–'),
+                    "mdash" => Some('—'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "auml" => Some('ä'),
+                    "ouml" => Some('ö'),
+                    "uuml" => Some('ü'),
+                    "Auml" => Some('Ä'),
+                    "Ouml" => Some('Ö'),
+                    "Uuml" => Some('Ü'),
+                    "szlig" => Some('ß'),
+                    "eacute" => Some('é'),
+                    "egrave" => Some('è'),
+                    "aacute" => Some('á'),
+                    "iacute" => Some('í'),
+                    "oacute" => Some('ó'),
+                    "uacute" => Some('ú'),
+                    "ntilde" => Some('ñ'),
+                    "ccedil" => Some('ç'),
+                    "oslash" => Some('ø'),
+                    "aring" => Some('å'),
+                    "copy" => Some('©'),
+                    "bull" => Some('•'),
+                    "hellip" => Some('…'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_ch {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(crate) fn strip_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
@@ -605,13 +804,7 @@ pub(crate) fn strip_tags(raw: &str) -> String {
             _ => {}
         }
     }
-    let decoded = out
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+    let decoded = decode_entities(&out);
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -662,4 +855,101 @@ pub fn load_guiding_image(db_path: &Path, src: &str) -> anyhow::Result<egui::Col
         [width, height],
         &pixels,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_clean_anchor_labels_without_quote_gt_leak_and_strips_head_style() {
+        let html = r#"
+<html>
+<head><title>Meta Title</title><style>body { font-family: sans-serif; }</style><script>var x=1;</script></head>
+<body>
+<p>See <a href="javascript:CBLink('tag_game_set',10,20,30)">All tournament games</a> for details.</p>
+</body>
+</html>
+"#;
+        let doc = parse_guiding_html(html);
+        assert!(
+            doc.blocks.iter().all(|b| match b {
+                GuidingBlock::Paragraph(spans) => spans
+                    .iter()
+                    .all(|s| !span_text(s).contains("font-family") && !span_text(s).contains("Meta Title")),
+                GuidingBlock::Heading(h) => !h.contains("font-family"),
+                _ => true,
+            }),
+            "head/style/script leaked into blocks: {:?}",
+            doc.blocks
+        );
+        let link_label = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                GuidingBlock::Paragraph(spans) => spans.iter().find_map(|s| match s {
+                    GuidingSpan::Link { label, target } => Some((label.clone(), target.clone())),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("expected CBLink anchor");
+        assert_eq!(link_label.0, "All tournament games");
+        assert_eq!(link_label.1, CbLinkTarget::GameSet(vec![10, 20, 30]));
+    }
+
+    #[test]
+    fn parses_table_cells_headers_links_nested_tables_and_unicode_entities_safely() {
+        let html = r#"
+<p>İstanbul &amp; Österreich &frac12; &#353; &#x2654;</p>
+<table>
+  <tr><th colspan="2">Standings</th><th>Pts</th></tr>
+  <tr><td><table><tr><td>Inner</td></tr></table></td><td><a href="javascript:CBLink('tag_game','Carlsen','Nakamura','Wijk',5)">R5</a></td><td>1&frac12;</td></tr>
+</table>
+"#;
+        let doc = parse_guiding_html(html);
+        let p_text: String = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                GuidingBlock::Paragraph(spans) => Some(
+                    spans
+                        .iter()
+                        .map(span_text)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+            .expect("paragraph present");
+        assert!(p_text.contains("İstanbul & Österreich ½ š ♔"), "got {p_text}");
+
+        let table = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                GuidingBlock::Table(rows) => Some(rows),
+                _ => None,
+            })
+            .expect("table present");
+        assert_eq!(table.len(), 2);
+        assert!(table[0][0].is_header);
+        assert_eq!(table[0][0].colspan, 2);
+        assert_eq!(table[0][0].plain_text(), "Standings");
+        assert_eq!(table[1].len(), 3);
+        assert_eq!(table[1][0].plain_text(), "Inner");
+        assert_eq!(table[1][2].plain_text(), "1½");
+        let saw_cell_link = table.iter().flatten().any(|cell| {
+            cell.spans.iter().any(|s| {
+                matches!(
+                    s,
+                    GuidingSpan::Link {
+                        label,
+                        target: CbLinkTarget::Game { white_last, .. }
+                    } if label == "R5" && white_last == "Carlsen"
+                )
+            })
+        });
+        assert!(saw_cell_link, "table cell CBLink must parse");
+    }
 }

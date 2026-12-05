@@ -1,17 +1,21 @@
 //! Bridge for importing PGN games from German, regional, international, and
 //! custom chess league/tournament providers.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::domain::{Game, parse_pgn};
 
 pub const LIGAMANAGER_BASE_URL: &str = "https://ligamanager.schachbund-bayern.de";
 pub const DSB_BASE_URL: &str = "https://ergebnisdienst.schachbund.de";
 pub const CHESS_RESULTS_POST_PREFIX: &str = "brett-cr-post:";
+pub const FOUR_NCL_DIV_PREFIX: &str = "brett-4ncl-div:";
 
 const USER_AGENT: &str = "Brett/0.3 (+https://github.com/Lakis01/Brett)";
 
@@ -29,6 +33,338 @@ impl LeaguePortal {
             Self::LigaManagerBayern => "LigaManager Bayern",
             Self::DsbErgebnisdienst => "DSB Ergebnisdienst",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CountryRegion {
+    Dach,
+    WesternEurope,
+    NorthernEurope,
+    CentralEasternEurope,
+    SouthernBalkans,
+    Americas,
+    AsiaPacificAfrica,
+    International,
+    Custom,
+}
+
+impl CountryRegion {
+    pub const ALL: [Self; 9] = [
+        Self::Dach,
+        Self::WesternEurope,
+        Self::NorthernEurope,
+        Self::CentralEasternEurope,
+        Self::SouthernBalkans,
+        Self::Americas,
+        Self::AsiaPacificAfrica,
+        Self::International,
+        Self::Custom,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dach => "DACH",
+            Self::WesternEurope => "Western Europe",
+            Self::NorthernEurope => "Northern Europe",
+            Self::CentralEasternEurope => "Central & Eastern Europe",
+            Self::SouthernBalkans => "Southern Europe & Balkans",
+            Self::Americas => "Americas",
+            Self::AsiaPacificAfrica => "Asia-Pacific & Africa",
+            Self::International => "International",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[must_use]
+pub fn country_region(country_code: &str, country_name: &str) -> CountryRegion {
+    let code = country_code.trim().to_ascii_uppercase();
+    match code.as_str() {
+        "GER" | "AUT" | "SUI" | "LIE" => CountryRegion::Dach,
+        "ENG" | "SCO" | "WLS" | "IRL" | "FRA" | "NED" | "BEL" | "LUX" => {
+            CountryRegion::WesternEurope
+        }
+        "SWE" | "NOR" | "DEN" | "FIN" | "ISL" | "FAI" | "EST" | "LAT" | "LTU" => {
+            CountryRegion::NorthernEurope
+        }
+        "POL" | "CZE" | "SVK" | "HUN" | "ROU" | "UKR" | "MDA" | "GEO" | "ARM" | "AZE" | "KAZ"
+        | "UZB" => CountryRegion::CentralEasternEurope,
+        "ESP" | "POR" | "ITA" | "GRE" | "CYP" | "MLT" | "CRO" | "SLO" | "SRB" | "BIH" | "MNE"
+        | "MKD" | "ALB" | "BUL" | "TUR" | "ISR" => CountryRegion::SouthernBalkans,
+        "USA" | "CAN" | "MEX" | "ARG" | "BRA" | "CHI" | "COL" | "PER" | "CUB" | "URU" => {
+            CountryRegion::Americas
+        }
+        "IND" | "CHN" | "VIE" | "PHI" | "SGP" | "MAS" | "INA" | "AUS" | "NZL" | "JPN" | "KOR"
+        | "EGY" | "RSA" | "MAR" | "TUN" | "ALG" | "UAE" => CountryRegion::AsiaPacificAfrica,
+        _ => match country_name {
+            "Custom" => CountryRegion::Custom,
+            "International" | "" => CountryRegion::International,
+            _ => CountryRegion::International,
+        },
+    }
+}
+
+/// European-style chess league season selector (split seasons start ~Aug/Sep).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LeagueSeason {
+    #[default]
+    Current,
+    /// Split season starting in `start_year`, e.g. `Split(2025)` = `2025/26`.
+    Split(u32),
+    All,
+}
+
+#[must_use]
+pub fn current_split_season_start_year() -> u32 {
+    let today = crate::players::today();
+    let year = today / 10_000;
+    let month = (today / 100) % 100;
+    if month >= 8 { year } else { year.saturating_sub(1) }
+}
+
+impl LeagueSeason {
+    #[must_use]
+    pub fn effective_start_year(self) -> Option<u32> {
+        match self {
+            Self::Current => Some(current_split_season_start_year()),
+            Self::Split(y) => Some(y),
+            Self::All => None,
+        }
+    }
+
+    #[must_use]
+    pub fn recent_options(past_count: usize) -> Vec<Self> {
+        let cur = current_split_season_start_year();
+        let mut out = vec![Self::Current];
+        for offset in 1..=past_count {
+            if let Some(y) = cur.checked_sub(offset as u32)
+                && y >= 2000
+            {
+                out.push(Self::Split(y));
+            }
+        }
+        out.push(Self::All);
+        out
+    }
+
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Current => {
+                let y = current_split_season_start_year();
+                format!("Current ({y}/{:02})", (y + 1) % 100)
+            }
+            Self::Split(y) => format!("{y}/{:02}", (y + 1) % 100),
+            Self::All => "All seasons".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Current | Self::Split(_) => {
+                let y = self
+                    .effective_start_year()
+                    .unwrap_or_else(current_split_season_start_year);
+                format!("{y}/{:02}", (y + 1) % 100)
+            }
+            Self::All => "All".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn ligamanager_slug(self) -> Option<String> {
+        match self {
+            Self::Current => None,
+            Self::Split(y) => Some(format!("{y}-{}", y + 1)),
+            Self::All => None,
+        }
+    }
+
+    #[must_use]
+    pub fn cr_date_bounds(self) -> Option<(String, String)> {
+        self.effective_start_year()
+            .map(|y| (format!("{y}-07-01"), format!("{}-08-31", y + 1)))
+    }
+
+    #[must_use]
+    pub fn storage_key(self) -> String {
+        match self {
+            Self::Current => "current".to_string(),
+            Self::Split(y) => format!("split:{y}"),
+            Self::All => "all".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_storage_key(raw: &str) -> Self {
+        let t = raw.trim();
+        if let Some(y) = t.strip_prefix("split:").and_then(|s| s.parse::<u32>().ok()) {
+            Self::Split(y)
+        } else if t.eq_ignore_ascii_case("all") {
+            Self::All
+        } else {
+            Self::Current
+        }
+    }
+
+    #[must_use]
+    pub fn matches_tournament(self, start_date: &str, end_date: &str, title: &str) -> bool {
+        let Some(target_start) = self.effective_start_year() else {
+            return true;
+        };
+        if let Some(title_start) = detect_split_season_in_text(title) {
+            return title_start == target_start;
+        }
+        if let Some((sy, sm)) = parse_cr_year_month(start_date) {
+            let inferred_start = if sm >= 8 { sy } else { sy.saturating_sub(1) };
+            if inferred_start == target_start {
+                return true;
+            }
+            // Individual/summer events during target_start+1 up to August still belong to target_start.
+            if sy == target_start + 1 && sm <= 8 {
+                return true;
+            }
+            // Multi-season check if end_date reaches into target_start+1.
+            if let Some((ey, em)) = parse_cr_year_month(end_date) {
+                let end_season = if em >= 8 { ey } else { ey.saturating_sub(1) };
+                return end_season == target_start;
+            }
+            return false;
+        }
+        if let Some(year_only) = extract_single_year_in_text(title) {
+            return year_only == target_start || year_only == target_start + 1;
+        }
+        true
+    }
+}
+
+fn parse_cr_year_month(raw: &str) -> Option<(u32, u32)> {
+    let digits: Vec<&str> = raw
+        .trim()
+        .split(['/', '-', '.'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if digits.len() >= 2 && digits[0].len() == 4 {
+        let y = digits[0].parse::<u32>().ok()?;
+        let m = digits[1].parse::<u32>().ok().filter(|&m| (1..=12).contains(&m))?;
+        return Some((y, m));
+    }
+    if digits.len() >= 3 && digits[2].len() == 4 {
+        let y = digits[2].parse::<u32>().ok()?;
+        let m = digits[1].parse::<u32>().ok().filter(|&m| (1..=12).contains(&m))?;
+        return Some((y, m));
+    }
+    None
+}
+
+fn detect_split_season_in_text(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if i + 4 > bytes.len() || !bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_digit() {
+            continue;
+        }
+        let Ok(y1) = text[i..i + 4].parse::<u32>() else {
+            continue;
+        };
+        if !(1990..=2099).contains(&y1) {
+            continue;
+        }
+        let Some(&sep) = bytes.get(i + 4) else {
+            continue;
+        };
+        if sep != b'/' && sep != b'-' {
+            continue;
+        }
+        let tail = &bytes[i + 5..];
+        if tail.len() >= 4
+            && tail[..4].iter().all(u8::is_ascii_digit)
+            && !tail.get(4).is_some_and(u8::is_ascii_digit)
+            && let Ok(y2) = text[i + 5..i + 9].parse::<u32>()
+            && y2 == y1 + 1
+        {
+            return Some(y1);
+        }
+        if tail.len() >= 2
+            && tail[..2].iter().all(u8::is_ascii_digit)
+            && !tail.get(2).is_some_and(u8::is_ascii_digit)
+            && let Ok(y2_short) = text[i + 5..i + 7].parse::<u32>()
+            && y2_short == (y1 + 1) % 100
+        {
+            return Some(y1);
+        }
+    }
+    None
+}
+
+fn extract_single_year_in_text(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    let mut found = None;
+    for i in 0..bytes.len() {
+        if i + 4 > bytes.len() || !bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let prev_d = i > 0 && bytes[i - 1].is_ascii_digit();
+        let next_d = bytes.get(i + 4).is_some_and(u8::is_ascii_digit);
+        if prev_d || next_d {
+            continue;
+        }
+        if let Ok(y) = text[i..i + 4].parse::<u32>()
+            && (2000..=2099).contains(&y)
+        {
+            found = Some(y);
+        }
+    }
+    found
+}
+
+/// Strip redundant season suffixes/years (`Saison 2025/26`, `2025/2026`, `2025-26`)
+/// so league labels remain compact inside a selected season view.
+#[must_use]
+pub fn strip_season_from_title(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut skip_next = false;
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '-' | '–'));
+        let lower = clean.to_ascii_lowercase();
+        if (lower == "saison" || lower == "season" || lower == "sezon" || lower == "stagione")
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|n| detect_split_season_in_text(n).is_some() || extract_single_year_in_text(n).is_some())
+        {
+            skip_next = true;
+            continue;
+        }
+        if detect_split_season_in_text(clean).is_some() && clean.len() <= 11 {
+            continue;
+        }
+        if idx + 1 == tokens.len()
+            && clean.len() == 4
+            && extract_single_year_in_text(clean).is_some()
+        {
+            continue;
+        }
+        kept.push(tok.to_string());
+    }
+    s = kept.join(" ");
+    let trimmed = s
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '/' | ':' | '·' | ' '))
+        .to_string();
+    if trimmed.is_empty() {
+        title.trim().to_string()
+    } else {
+        trimmed
     }
 }
 
@@ -131,39 +467,549 @@ pub struct ProviderDescriptor {
 }
 
 pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
-    ProviderDescriptor {
-        id: "ligamanager-bayern",
-        name: "LigaManager Bayern",
-        region: "Bavaria (BSB)",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::LigaManagerBayern,
-        url: "https://ligamanager.schachbund-bayern.de",
-        keywords: "bayern bavaria bsb muenchen nuernberg oberliga bezirksliga kreisliga erlangen passau",
-        default_query: None,
-    },
+    // --- DACH (Germany, Austria, Switzerland) ---
     ProviderDescriptor {
         id: "dsb-ergebnisdienst",
-        name: "DSB Ergebnisdienst (Bundesliga / Oberligen)",
+        name: "DSB Ergebnisdienst (Bundesliga & Oberligen)",
         region: "Germany (DSB)",
         country_code: "GER",
         country_name: "Germany",
         kind: ProviderKind::DsbErgebnisdienst,
         url: "https://ergebnisdienst.schachbund.de",
-        keywords: "dsb schachbund bundesliga oberliga deutschland germany bedh",
+        keywords: "dsb schachbund bundesliga oberliga nrw landesliga deutschland germany bedh",
         default_query: None,
     },
     ProviderDescriptor {
-        id: "schachbundesliga",
-        name: "Schachbundesliga (DSB 1./2. Bundesliga)",
-        region: "Germany (1st League)",
+        id: "ligamanager-bayern",
+        name: "LigaManager Bayern (BSB)",
+        region: "Bavaria (BSB)",
         country_code: "GER",
         country_name: "Germany",
-        kind: ProviderKind::DsbErgebnisdienst,
-        url: "https://ergebnisdienst.schachbund.de/bedh.php?liga=bl",
-        keywords: "bundesliga schachbundesliga pgn baden-baden viernheim osg",
-        default_query: Some("Bundesliga"),
+        kind: ProviderKind::LigaManagerBayern,
+        url: "https://ligamanager.schachbund-bayern.de",
+        keywords: "bayern bavaria bsb muenchen nuernberg oberliga landesliga regionalliga bezirksliga kreisliga erlangen passau",
+        default_query: None,
     },
+    ProviderDescriptor {
+        id: "chess-results-ger",
+        name: "Germany — Team Leagues (Chess-Results)",
+        region: "Germany",
+        country_code: "GER",
+        country_name: "Germany",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=GER",
+        keywords: "germany deutschland chess-results bundesliga mannschaft team pgn",
+        default_query: Some("GER:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-aut",
+        name: "Austria — Bundesliga & Landesligen (Chess-Results)",
+        region: "Austria",
+        country_code: "AUT",
+        country_name: "Austria",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=AUT",
+        keywords: "oesterreich austria wien graz salzburg tirol vorarlberg bundesliga landesliga oesb chess-results",
+        default_query: Some("AUT:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-aut-all",
+        name: "Austria — Opens & Staatsmeisterschaft (Chess-Results)",
+        region: "Austria",
+        country_code: "AUT",
+        country_name: "Austria",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=AUT",
+        keywords: "oesterreich austria open staatsmeisterschaft turnier chess-results",
+        default_query: Some("AUT:all"),
+    },
+    ProviderDescriptor {
+        id: "smm-switzerland",
+        name: "Switzerland — SMM Nationalliga (Lichess)",
+        region: "Switzerland (SMM)",
+        country_code: "SUI",
+        country_name: "Switzerland",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "schweiz switzerland smm nationalliga nla zurich basel genf ssb",
+        default_query: Some("SMM"),
+    },
+    ProviderDescriptor {
+        id: "sgm-switzerland",
+        name: "Switzerland — SGM Bundesliga (Lichess)",
+        region: "Switzerland (SGM)",
+        country_code: "SUI",
+        country_name: "Switzerland",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "schweiz switzerland sgm bundesliga gruppenmeisterschaft ssb",
+        default_query: Some("SGM"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-sui",
+        name: "Switzerland — Tournaments with PGNs (Chess-Results)",
+        region: "Switzerland",
+        country_code: "SUI",
+        country_name: "Switzerland",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SUI",
+        keywords: "schweiz switzerland biel davos bundesturnier chess-results pgn",
+        default_query: Some("SUI:all"),
+    },
+
+    // --- Western Europe ---
+    ProviderDescriptor {
+        id: "4ncl-uk",
+        name: "4NCL — Divisions & Seasons Archive",
+        region: "United Kingdom (4NCL)",
+        country_code: "ENG",
+        country_name: "United Kingdom",
+        kind: ProviderKind::RegionalHtmlPortal,
+        url: "https://4ncl.co.uk/pgn-replay.htm",
+        keywords: "4ncl uk england british league division 1 2 3 4 london pgn",
+        default_query: None,
+    },
+    ProviderDescriptor {
+        id: "4ncl-lichess",
+        name: "4NCL — Live Broadcasts (Lichess)",
+        region: "United Kingdom (Lichess)",
+        country_code: "ENG",
+        country_name: "United Kingdom",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "4ncl uk england british league lichess broadcast",
+        default_query: Some("4NCL"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-eng",
+        name: "United Kingdom — Tournaments with PGNs (Chess-Results)",
+        region: "United Kingdom",
+        country_code: "ENG",
+        country_name: "United Kingdom",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ENG",
+        keywords: "england uk british varsity league open london chess-results pgn",
+        default_query: Some("ENG:all"),
+    },
+    ProviderDescriptor {
+        id: "meesterklasse-nl",
+        name: "Netherlands — Meesterklasse (Lichess)",
+        region: "Netherlands",
+        country_code: "NED",
+        country_name: "Netherlands",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "netherlands holland knsb meesterklasse kennemer amsterdam",
+        default_query: Some("Dutch Meesterklasse"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-ned",
+        name: "Netherlands — KNSB Meesterklasse (Chess-Results)",
+        region: "Netherlands",
+        country_code: "NED",
+        country_name: "Netherlands",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=NED",
+        keywords: "netherlands holland knsb meesterklasse chess-results pgn",
+        default_query: Some("NED:team"),
+    },
+    ProviderDescriptor {
+        id: "top16-france",
+        name: "France — Top 16 Club Championship (Lichess)",
+        region: "France",
+        country_code: "FRA",
+        country_name: "France",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "france top 16 top16 ffe paris lyon marseille bordeaux",
+        default_query: Some("French Top 16"),
+    },
+
+    // --- Northern Europe ---
+    ProviderDescriptor {
+        id: "skakligaen-denmark",
+        name: "Denmark — Skakligaen (Lichess)",
+        region: "Denmark",
+        country_code: "DEN",
+        country_name: "Denmark",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "denmark danmark skakligaen copenhagen",
+        default_query: Some("Skakligaen"),
+    },
+    ProviderDescriptor {
+        id: "eliteserien-norway",
+        name: "Norway — Eliteserien (Lichess)",
+        region: "Norway",
+        country_code: "NOR",
+        country_name: "Norway",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "norway norge eliteserien oslo offerspill",
+        default_query: Some("Norwegian Team League Eliteserien"),
+    },
+    ProviderDescriptor {
+        id: "elitserien-sweden",
+        name: "Sweden — Elitserien (Lichess)",
+        region: "Sweden",
+        country_code: "SWE",
+        country_name: "Sweden",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "sweden sverige elitserien stockholm lund",
+        default_query: Some("Elitserien"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-fai",
+        name: "Faroe Islands — Liðkappingin (Chess-Results)",
+        region: "Faroe Islands",
+        country_code: "FAI",
+        country_name: "Faroe Islands",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=FAI",
+        keywords: "faroe torshavn lidkappingin chess-results",
+        default_query: Some("FAI:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-ltu",
+        name: "Lithuania — LŠL & Pirma Lyga (Chess-Results)",
+        region: "Lithuania",
+        country_code: "LTU",
+        country_name: "Lithuania",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=LTU",
+        keywords: "lithuania lietuva vilnius kaunas lsl chess-results",
+        default_query: Some("LTU:team"),
+    },
+
+    // --- Central & Eastern Europe ---
+    ProviderDescriptor {
+        id: "ekstraliga-poland",
+        name: "Poland — Ekstraliga (Lichess)",
+        region: "Poland",
+        country_code: "POL",
+        country_name: "Poland",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "poland polska ekstraliga pzszach warsaw wroclaw",
+        default_query: Some("Ekstraliga"),
+    },
+    ProviderDescriptor {
+        id: "extraliga-czech",
+        name: "Czechia — Extraliga (Lichess)",
+        region: "Czechia",
+        country_code: "CZE",
+        country_name: "Czechia",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "czech extraliga prague novy bor",
+        default_query: Some("sachy.cz Extraliga"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-cze",
+        name: "Czechia — Team Leagues (Chess-Results)",
+        region: "Czechia",
+        country_code: "CZE",
+        country_name: "Czechia",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=CZE",
+        keywords: "czechia czech extraliga liga prebor chess-results pgn",
+        default_query: Some("CZE:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-svk",
+        name: "Slovakia — Extraliga & 1. Liga (Chess-Results)",
+        region: "Slovakia",
+        country_code: "SVK",
+        country_name: "Slovakia",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SVK",
+        keywords: "slovakia slovak extraliga 1.liga chess-results pgn bratislava",
+        default_query: Some("SVK:team"),
+    },
+    ProviderDescriptor {
+        id: "extraliga-slovakia",
+        name: "Slovakia — Extraliga (Lichess)",
+        region: "Slovakia",
+        country_code: "SVK",
+        country_name: "Slovakia",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "slovakia slovak extraliga tipos bratislava",
+        default_query: Some("šachová extraliga"),
+    },
+    ProviderDescriptor {
+        id: "superleague-hungary",
+        name: "Hungary — Superleague / NB I (Lichess)",
+        region: "Hungary",
+        country_code: "HUN",
+        country_name: "Hungary",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "hungary magyar hungarian budapest superleague team",
+        default_query: Some("Hungarian Superleague"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-hun",
+        name: "Hungary — Team Leagues (Chess-Results)",
+        region: "Hungary",
+        country_code: "HUN",
+        country_name: "Hungary",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=HUN",
+        keywords: "hungary magyar csapatbajnoksag chess-results pgn",
+        default_query: Some("HUN:team"),
+    },
+    ProviderDescriptor {
+        id: "superliga-romania",
+        name: "Romania — Superliga (Lichess)",
+        region: "Romania",
+        country_code: "ROU",
+        country_name: "Romania",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "romania superliga bucharest cluj",
+        default_query: Some("Romanian Team Championships Superliga"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-rou",
+        name: "Romania — Superliga (Chess-Results)",
+        region: "Romania",
+        country_code: "ROU",
+        country_name: "Romania",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ROU",
+        keywords: "romania superliga campionatul chess-results pgn",
+        default_query: Some("ROU:team"),
+    },
+
+    // --- Southern Europe & Balkans ---
+    ProviderDescriptor {
+        id: "ceclub-spain",
+        name: "Spain — CECLUB / División de Honor (Lichess)",
+        region: "Spain",
+        country_code: "ESP",
+        country_name: "Spain",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "spain espana ceclub fedo madrid barcelona",
+        default_query: Some("CECLUB"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-esp",
+        name: "Spain — Team Leagues (Chess-Results)",
+        region: "Spain",
+        country_code: "ESP",
+        country_name: "Spain",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ESP",
+        keywords: "spain espana equipos liga chess-results pgn",
+        default_query: Some("ESP:team"),
+    },
+    ProviderDescriptor {
+        id: "cis-italy",
+        name: "Italy — CIS Serie Master (Lichess)",
+        region: "Italy",
+        country_code: "ITA",
+        country_name: "Italy",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "italy italia cis fsi serie master roma milano",
+        default_query: Some("CIS"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-ita",
+        name: "Italy — CIS Serie Leagues (Chess-Results)",
+        region: "Italy",
+        country_code: "ITA",
+        country_name: "Italy",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ITA",
+        keywords: "italy italia cis fsi serie chess-results pgn",
+        default_query: Some("ITA:team"),
+    },
+    ProviderDescriptor {
+        id: "croatia-team-lichess",
+        name: "Croatia — 1. A / 1. B HŠL (Lichess)",
+        region: "Croatia",
+        country_code: "CRO",
+        country_name: "Croatia",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "croatia hrvatska ekipno prvenstvo hsl",
+        default_query: Some("Croatian Team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-cro",
+        name: "Croatia — Team Leagues (Chess-Results)",
+        region: "Croatia",
+        country_code: "CRO",
+        country_name: "Croatia",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=CRO",
+        keywords: "croatia hrvatska ekipno prvenstvo liga chess-results pgn",
+        default_query: Some("CRO:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-slo",
+        name: "Slovenia — Team Leagues (Chess-Results)",
+        region: "Slovenia",
+        country_code: "SLO",
+        country_name: "Slovenia",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SLO",
+        keywords: "slovenia slovenija drzavna clanska liga chess-results pgn",
+        default_query: Some("SLO:team"),
+    },
+    ProviderDescriptor {
+        id: "prva-liga-serbia",
+        name: "Serbia — Super League (Lichess)",
+        region: "Serbia",
+        country_code: "SRB",
+        country_name: "Serbia",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "serbia srbija prva liga super league belgrade novi sad",
+        default_query: Some("Serbian Super League"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-srb",
+        name: "Serbia — Prva & Druga Liga (Chess-Results)",
+        region: "Serbia",
+        country_code: "SRB",
+        country_name: "Serbia",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SRB",
+        keywords: "serbia srbija prva liga druga liga chess-results pgn",
+        default_query: Some("SRB:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-bih",
+        name: "Bosnia & Herzegovina — Premijer Liga (Chess-Results)",
+        region: "Bosnia & Herzegovina",
+        country_code: "BIH",
+        country_name: "Bosnia & Herzegovina",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=BIH",
+        keywords: "bosnia herzegovina sarajevo bih premijer liga chess-results",
+        default_query: Some("BIH:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-mkd",
+        name: "North Macedonia — First League (Chess-Results)",
+        region: "North Macedonia",
+        country_code: "MKD",
+        country_name: "North Macedonia",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=MKD",
+        keywords: "macedonia skopje struga ekipen sampionat chess-results",
+        default_query: Some("MKD:team"),
+    },
+    ProviderDescriptor {
+        id: "superleague-turkey",
+        name: "Turkey — Super League / TSF (Lichess)",
+        region: "Turkey",
+        country_code: "TUR",
+        country_name: "Turkey",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "turkey turkiye tsf turkish super league istanbul ankara",
+        default_query: Some("Turkish Super League"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-isr",
+        name: "Israel — National League (Chess-Results)",
+        region: "Israel",
+        country_code: "ISR",
+        country_name: "Israel",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ISR",
+        keywords: "israel tel aviv jerusalem beer sheva leumit national team chess-results",
+        default_query: Some("ISR:team"),
+    },
+
+    // --- Americas ---
+    ProviderDescriptor {
+        id: "chess-results-arg",
+        name: "Argentina — Team Leagues (Chess-Results)",
+        region: "Argentina",
+        country_code: "ARG",
+        country_name: "Argentina",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ARG",
+        keywords: "argentina buenos aires fada liga nacional fasgba chess-results",
+        default_query: Some("ARG:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-bra",
+        name: "Brazil — Interclubes & Ligas (Chess-Results)",
+        region: "Brazil",
+        country_code: "BRA",
+        country_name: "Brazil",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=BRA",
+        keywords: "brazil brasil sao paulo rio interclubes cbx chess-results",
+        default_query: Some("BRA:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-mex",
+        name: "Mexico — Liga Regional por Equipos (Chess-Results)",
+        region: "Mexico",
+        country_code: "MEX",
+        country_name: "Mexico",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=MEX",
+        keywords: "mexico cdmx fenamac liga equipos chess-results",
+        default_query: Some("MEX:team"),
+    },
+
+    // --- Asia-Pacific & Africa ---
+    ProviderDescriptor {
+        id: "chinese-league-lichess",
+        name: "China — Chinese Chess League (Lichess)",
+        region: "China",
+        country_code: "CHN",
+        country_name: "China",
+        kind: ProviderKind::LichessBroadcast,
+        url: "https://lichess.org/broadcast",
+        keywords: "china ccl chinese chess league division a",
+        default_query: Some("Chinese Chess League"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-chn",
+        name: "China — Chinese Chess League (Chess-Results)",
+        region: "China",
+        country_code: "CHN",
+        country_name: "China",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=CHN",
+        keywords: "china ccl beijing shanghai shenzhen division chess-results",
+        default_query: Some("CHN:teamswiss"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-rsa",
+        name: "South Africa — CTCF League (Chess-Results)",
+        region: "South Africa",
+        country_code: "RSA",
+        country_name: "South Africa",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=RSA",
+        keywords: "south africa cape town johannesburg ctcf league chessa chess-results",
+        default_query: Some("RSA:team"),
+    },
+    ProviderDescriptor {
+        id: "chess-results-mar",
+        name: "Morocco — Championnat National Par Équipe (Chess-Results)",
+        region: "Morocco",
+        country_code: "MAR",
+        country_name: "Morocco",
+        kind: ProviderKind::ChessResultsFederation,
+        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=MAR",
+        keywords: "morocco casablanca rabat frme equipe chess-results",
+        default_query: Some("MAR:team"),
+    },
+
+    // --- International & Custom ---
     ProviderDescriptor {
         id: "lichess-broadcasts",
         name: "Lichess Broadcasts (OTB & Tournaments)",
@@ -187,50 +1033,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         default_query: Some("-:all"),
     },
     ProviderDescriptor {
-        id: "chess-results-ger",
-        name: "Germany — Leagues & Opens with PGNs (Chess-Results)",
-        region: "Germany",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=GER",
-        keywords: "germany deutschland chess-results bundesliga oberliga open pgn",
-        default_query: Some("GER:all"),
-    },
-    ProviderDescriptor {
-        id: "nrw-portal",
-        name: "Schachbund NRW (Oberliga & NRW Ligen via DSB)",
-        region: "North Rhine-Westphalia",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::DsbErgebnisdienst,
-        url: "https://ergebnisdienst.schachbund.de",
-        keywords: "nrw nordrhein westfalen koeln duesseldorf dortmund essen bochum oberliga",
-        default_query: Some("NRW"),
-    },
-    ProviderDescriptor {
-        id: "4ncl-uk",
-        name: "4NCL (Four Nations Chess League)",
-        region: "United Kingdom",
-        country_code: "ENG",
-        country_name: "United Kingdom",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.4ncl.co.uk/",
-        keywords: "4ncl uk england british league london pgn",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "chess-results-eng",
-        name: "England — Leagues & Opens with PGNs (Chess-Results)",
-        region: "United Kingdom",
-        country_code: "ENG",
-        country_name: "United Kingdom",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ENG",
-        keywords: "england uk british varsity league open chess-results pgn",
-        default_query: Some("ENG:all"),
-    },
-    ProviderDescriptor {
         id: "pgnmentor",
         name: "PGN Mentor Archives (.zip PGN collections)",
         region: "International",
@@ -239,490 +1041,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         kind: ProviderKind::RegionalHtmlPortal,
         url: "https://www.pgnmentor.com/files.html",
         keywords: "pgnmentor archives openings players tournaments zip",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "chess-results-aut",
-        name: "Austria — All Leagues & Tournaments (Chess-Results)",
-        region: "Austria",
-        country_code: "AUT",
-        country_name: "Austria",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=AUT",
-        keywords: "oesterreich austria wien graz salzburg tirol vorarlberg bundesliga landesliga staatsmeisterschaft oesb chess-results",
-        default_query: Some("AUT:team"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-aut-all",
-        name: "Austria — Opens & Individual Tournaments (Chess-Results)",
-        region: "Austria",
-        country_code: "AUT",
-        country_name: "Austria",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=AUT",
-        keywords: "oesterreich austria open staatsmeisterschaft turnier chess-results",
-        default_query: Some("AUT:all"),
-    },
-    ProviderDescriptor {
-        id: "top16-france",
-        name: "France — Top 16 / Nationale (via Lichess)",
-        region: "France",
-        country_code: "FRA",
-        country_name: "France",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "france top 16 top16 ffe paris lyon marseille bordeaux",
-        default_query: Some("Top 16"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-fra",
-        name: "France — Tournaments with PGNs (Chess-Results)",
-        region: "France",
-        country_code: "FRA",
-        country_name: "France",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=FRA",
-        keywords: "france french open chess-results pgn",
-        default_query: Some("FRA:all"),
-    },
-    ProviderDescriptor {
-        id: "meesterklasse-nl",
-        name: "Netherlands — Meesterklasse (via Lichess)",
-        region: "Netherlands",
-        country_code: "NED",
-        country_name: "Netherlands",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "netherlands holland knsb meesterklasse kennemer amsterdam",
-        default_query: Some("Meesterklasse"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-ned",
-        name: "Netherlands — Tournaments with PGNs (Chess-Results)",
-        region: "Netherlands",
-        country_code: "NED",
-        country_name: "Netherlands",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=NED",
-        keywords: "netherlands holland knsb meesterklasse chess-results pgn",
-        default_query: Some("NED:all"),
-    },
-    ProviderDescriptor {
-        id: "ceclub-spain",
-        name: "Spain — División de Honor / CECLUB (via Lichess)",
-        region: "Spain",
-        country_code: "ESP",
-        country_name: "Spain",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "spain espana ceclub fedo madrid barcelona",
-        default_query: Some("CECLUB"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-esp",
-        name: "Spain — Team Leagues with PGNs (Chess-Results)",
-        region: "Spain",
-        country_code: "ESP",
-        country_name: "Spain",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ESP",
-        keywords: "spain espana equipos liga chess-results pgn",
-        default_query: Some("ESP:team"),
-    },
-    ProviderDescriptor {
-        id: "cis-italy",
-        name: "Italy — CIS Serie Master (via Lichess)",
-        region: "Italy",
-        country_code: "ITA",
-        country_name: "Italy",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "italy italia cis fsi serie master roma milano",
-        default_query: Some("CIS"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-ita",
-        name: "Italy — Leagues & Opens with PGNs (Chess-Results)",
-        region: "Italy",
-        country_code: "ITA",
-        country_name: "Italy",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ITA",
-        keywords: "italy italia cis fsi chess-results pgn",
-        default_query: Some("ITA:all"),
-    },
-    ProviderDescriptor {
-        id: "ekstraliga-poland",
-        name: "Poland — Ekstraliga (via Lichess)",
-        region: "Poland",
-        country_code: "POL",
-        country_name: "Poland",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "poland polska ekstraliga pzszach warsaw wroclaw",
-        default_query: Some("Ekstraliga"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-pol",
-        name: "Poland — Tournaments with PGNs (Chess-Results)",
-        region: "Poland",
-        country_code: "POL",
-        country_name: "Poland",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=POL",
-        keywords: "poland polska chess-results pgn",
-        default_query: Some("POL:all"),
-    },
-    ProviderDescriptor {
-        id: "extraliga-czech",
-        name: "Czech & Slovak Extraliga (via Lichess)",
-        region: "Czechia / Slovakia",
-        country_code: "CZE",
-        country_name: "Czechia / Slovakia",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "czech slovakia extraliga prague novy bor",
-        default_query: Some("Extraliga"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-cze",
-        name: "Czechia — Team Leagues with PGNs (Chess-Results)",
-        region: "Czechia / Slovakia",
-        country_code: "CZE",
-        country_name: "Czechia / Slovakia",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=CZE",
-        keywords: "czechia czech extraliga liga prebor chess-results pgn",
-        default_query: Some("CZE:team"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-svk",
-        name: "Slovakia — Leagues & Opens with PGNs (Chess-Results)",
-        region: "Czechia / Slovakia",
-        country_code: "SVK",
-        country_name: "Czechia / Slovakia",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SVK",
-        keywords: "slovakia slovak extraliga chess-results pgn",
-        default_query: Some("SVK:all"),
-    },
-    ProviderDescriptor {
-        id: "elitserien-sweden",
-        name: "Sweden — Elitserien (via Lichess)",
-        region: "Sweden",
-        country_code: "SWE",
-        country_name: "Sweden",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "sweden sverige elitserien stockholm lund",
-        default_query: Some("Elitserien"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-swe",
-        name: "Sweden — Tournaments with PGNs (Chess-Results)",
-        region: "Sweden",
-        country_code: "SWE",
-        country_name: "Sweden",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SWE",
-        keywords: "sweden sverige chess-results pgn",
-        default_query: Some("SWE:all"),
-    },
-    ProviderDescriptor {
-        id: "skakligaen-denmark",
-        name: "Denmark — Skakligaen (via Lichess)",
-        region: "Denmark",
-        country_code: "DEN",
-        country_name: "Denmark",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "denmark danmark skakligaen copenhagen",
-        default_query: Some("Skakligaen"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-den",
-        name: "Denmark — Tournaments with PGNs (Chess-Results)",
-        region: "Denmark",
-        country_code: "DEN",
-        country_name: "Denmark",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=DEN",
-        keywords: "denmark danmark chess-results pgn",
-        default_query: Some("DEN:all"),
-    },
-    ProviderDescriptor {
-        id: "eliteserien-norway",
-        name: "Norway — Eliteserien (via Lichess)",
-        region: "Norway",
-        country_code: "NOR",
-        country_name: "Norway",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "norway norge eliteserien oslo offerspill",
-        default_query: Some("Eliteserien"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-nor",
-        name: "Norway — Tournaments with PGNs (Chess-Results)",
-        region: "Norway",
-        country_code: "NOR",
-        country_name: "Norway",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=NOR",
-        keywords: "norway norge chess-results pgn",
-        default_query: Some("NOR:all"),
-    },
-    ProviderDescriptor {
-        id: "superleague-hungary",
-        name: "Hungary — NB I / Superleague (via Lichess)",
-        region: "Hungary",
-        country_code: "HUN",
-        country_name: "Hungary",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "hungary magyar hungarian budapest team",
-        default_query: Some("Hungarian"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-hun",
-        name: "Hungary — Team Leagues with PGNs (Chess-Results)",
-        region: "Hungary",
-        country_code: "HUN",
-        country_name: "Hungary",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=HUN",
-        keywords: "hungary magyar csapatbajnoksag chess-results pgn",
-        default_query: Some("HUN:team"),
-    },
-    ProviderDescriptor {
-        id: "superliga-romania",
-        name: "Romania — Superliga (via Lichess)",
-        region: "Romania",
-        country_code: "ROU",
-        country_name: "Romania",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "romania superliga bucharest cluj",
-        default_query: Some("Superliga"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-rou",
-        name: "Romania — Team Leagues with PGNs (Chess-Results)",
-        region: "Romania",
-        country_code: "ROU",
-        country_name: "Romania",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=ROU",
-        keywords: "romania superliga campionatul chess-results pgn",
-        default_query: Some("ROU:team"),
-    },
-    ProviderDescriptor {
-        id: "prva-liga-serbia",
-        name: "Serbia — Prva Liga (via Lichess)",
-        region: "Serbia",
-        country_code: "SRB",
-        country_name: "Serbia",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "serbia srbija prva liga belgrade novi sad",
-        default_query: Some("Serbia"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-srb",
-        name: "Serbia — Team Leagues with PGNs (Chess-Results)",
-        region: "Serbia",
-        country_code: "SRB",
-        country_name: "Serbia",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SRB",
-        keywords: "serbia srbija prva liga druga liga chess-results pgn",
-        default_query: Some("SRB:team"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-cro",
-        name: "Croatia — Team Leagues with PGNs (Chess-Results)",
-        region: "Croatia",
-        country_code: "CRO",
-        country_name: "Croatia",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=CRO",
-        keywords: "croatia hrvatska ekipno prvenstvo liga chess-results pgn",
-        default_query: Some("CRO:team"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-slo",
-        name: "Slovenia — Team Leagues with PGNs (Chess-Results)",
-        region: "Slovenia",
-        country_code: "SLO",
-        country_name: "Slovenia",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SLO",
-        keywords: "slovenia slovenija drzavna clanska liga chess-results pgn",
-        default_query: Some("SLO:team"),
-    },
-    ProviderDescriptor {
-        id: "superleague-turkey",
-        name: "Turkey — Super League / TSF (via Lichess)",
-        region: "Turkey",
-        country_code: "TUR",
-        country_name: "Turkey",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "turkey turkiye tsf turkish super league istanbul ankara",
-        default_query: Some("Turkish Super League"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-tur",
-        name: "Turkey — Tournaments with PGNs (Chess-Results)",
-        region: "Turkey",
-        country_code: "TUR",
-        country_name: "Turkey",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=TUR",
-        keywords: "turkey turkiye tsf chess-results pgn",
-        default_query: Some("TUR:all"),
-    },
-    ProviderDescriptor {
-        id: "us-championship",
-        name: "USA — US Championships & Open (via Lichess)",
-        region: "United States",
-        country_code: "USA",
-        country_name: "United States",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "usa united states st louis us championship",
-        default_query: Some("US Championship"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-usa",
-        name: "USA — Tournaments with PGNs (Chess-Results)",
-        region: "United States",
-        country_code: "USA",
-        country_name: "United States",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=USA",
-        keywords: "usa united states chess-results pgn",
-        default_query: Some("USA:all"),
-    },
-    ProviderDescriptor {
-        id: "bsv-baden",
-        name: "Badischer Schachverband (BSV)",
-        region: "Baden",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.badischer-schachverband.de",
-        keywords: "baden karlsruhe mannheim heidelberg freiburg bsv",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "svw-wuerttemberg",
-        name: "Schachverband Württemberg (SVW)",
-        region: "Württemberg",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.svw.info",
-        keywords: "wuerttemberg stuttgart ulm tuebingen svw baden-wuerttemberg",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "hsv-hessen",
-        name: "Hessischer Schachverband (HSV)",
-        region: "Hesse",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.hessischer-schachverband.de",
-        keywords: "hessen hesse frankfurt wiesbaden kassel darmstadt hsv",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "nsv-niedersachsen",
-        name: "Niedersächsischer Schachverband (NSV)",
-        region: "Lower Saxony",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.nsv-online.de",
-        keywords: "niedersachsen hannover braunschweig goettingen bremen nsv",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "svs-sachsen",
-        name: "Schachverband Sachsen (SVS)",
-        region: "Saxony",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.schachverband-sachsen.de",
-        keywords: "sachsen dresden leipzig chemnitz svs",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "bsv-berlin",
-        name: "Berliner Schachverband (BMM)",
-        region: "Berlin",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.berlinerschachverband.de",
-        keywords: "berlin bmm berliner mannschaftsmeisterschaft",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "sbrp-rlp",
-        name: "Schachbund Rheinland-Pfalz",
-        region: "Rhineland-Palatinate",
-        country_code: "GER",
-        country_name: "Germany",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.sbrp.de",
-        keywords: "rheinland pfalz mainz koblenz trier sbrp",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "smm-switzerland",
-        name: "Switzerland — SMM Nationalliga A (via Lichess)",
-        region: "Switzerland",
-        country_code: "SUI",
-        country_name: "Switzerland",
-        kind: ProviderKind::LichessBroadcast,
-        url: "https://lichess.org/broadcast",
-        keywords: "schweiz switzerland smm nationalliga nla zurich basel genf ssb",
-        default_query: Some("SMM"),
-    },
-    ProviderDescriptor {
-        id: "chess-results-sui",
-        name: "Switzerland — Tournaments with PGNs (Chess-Results)",
-        region: "Switzerland",
-        country_code: "SUI",
-        country_name: "Switzerland",
-        kind: ProviderKind::ChessResultsFederation,
-        url: "https://s1.chess-results.com/fed.aspx?lan=1&fed=SUI",
-        keywords: "schweiz switzerland biel davos bundesturnier chess-results pgn",
-        default_query: Some("SUI:all"),
-    },
-    ProviderDescriptor {
-        id: "ssb-switzerland",
-        name: "Schweizerischer Schachbund (SSB / swisschess.ch)",
-        region: "Switzerland",
-        country_code: "SUI",
-        country_name: "Switzerland",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.swisschess.ch",
-        keywords: "schweiz switzerland zurich basel genf smm sgm ssb swisschess",
-        default_query: None,
-    },
-    ProviderDescriptor {
-        id: "ffe-france",
-        name: "Fédération Française des Échecs (FFE)",
-        region: "France (FFE)",
-        country_code: "FRA",
-        country_name: "France",
-        kind: ProviderKind::RegionalHtmlPortal,
-        url: "https://www.echecs.asso.fr",
-        keywords: "france paris lyon top16 ffe echecs.asso.fr",
         default_query: None,
     },
     ProviderDescriptor {
@@ -776,8 +1094,83 @@ pub struct LichessBroadcastTour {
     pub name: String,
     pub location: Option<String>,
     pub info: Option<String>,
+    pub dates: Vec<i64>,
     pub all_pgn_url: String,
     pub rounds: Vec<LichessBroadcastRound>,
+}
+
+fn epoch_ms_to_ym(ms: i64) -> Option<(u32, u32)> {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    if (1990..=2100).contains(&year) && (1..=12).contains(&m) {
+        Some((year as u32, m as u32))
+    } else {
+        None
+    }
+}
+
+impl LichessBroadcastTour {
+    /// Infer the league split-season start year (e.g. `2026` for `2026/27`) from
+    /// the broadcast title and start/end dates.
+    #[must_use]
+    pub fn inferred_season(&self) -> Option<LeagueSeason> {
+        if let Some(y1) = detect_split_season_in_text(&self.name) {
+            return Some(LeagueSeason::Split(y1));
+        }
+        let start_ym = self.dates.first().copied().and_then(epoch_ms_to_ym);
+        let end_ym = self.dates.last().copied().and_then(epoch_ms_to_ym);
+        if let Some((sy, sm)) = start_ym {
+            if sm >= 8 {
+                return Some(LeagueSeason::Split(sy));
+            }
+            if let Some((ey, em)) = end_ym
+                && ey == sy
+                && em >= 8
+            {
+                // Spring-through-autumn calendar-year league (e.g. Swiss SMM Mar–Oct 2026)
+                return Some(LeagueSeason::Split(sy));
+            }
+            return Some(LeagueSeason::Split(sy.saturating_sub(1)));
+        }
+        extract_single_year_in_text(&self.name).map(LeagueSeason::Split)
+    }
+}
+
+/// Distinct seasons present in a Lichess broadcast result list, newest first.
+#[must_use]
+pub fn available_broadcast_seasons(tours: &[LichessBroadcastTour]) -> Vec<LeagueSeason> {
+    let mut years: BTreeSet<u32> = BTreeSet::new();
+    for t in tours {
+        if let Some(LeagueSeason::Split(y)) = t.inferred_season() {
+            years.insert(y);
+        }
+    }
+    let cur = current_split_season_start_year();
+    let mut out: Vec<LeagueSeason> = years
+        .into_iter()
+        .rev()
+        .map(|y| {
+            if y == cur {
+                LeagueSeason::Current
+            } else {
+                LeagueSeason::Split(y)
+            }
+        })
+        .collect();
+    if !out.is_empty() {
+        out.push(LeagueSeason::All);
+    }
+    out
 }
 
 fn push_broadcast_value(value: &Value, out: &mut Vec<LichessBroadcastTour>) {
@@ -814,6 +1207,11 @@ fn push_broadcast_value(value: &Value, out: &mut Vec<LichessBroadcastTour>) {
         }
     }
     let info = (!info_parts.is_empty()).then(|| info_parts.join(" · "));
+    let dates: Vec<i64> = tour
+        .get("dates")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
     let rounds = value
         .get("rounds")
         .and_then(Value::as_array)
@@ -848,6 +1246,7 @@ fn push_broadcast_value(value: &Value, out: &mut Vec<LichessBroadcastTour>) {
         name,
         location,
         info,
+        dates,
         all_pgn_url: format!("https://lichess.org/api/broadcast/{id}.pgn"),
         rounds,
     });
@@ -935,6 +1334,7 @@ pub fn fetch_lichess_broadcasts(
     let resp = http_agent()
         .get(&url)
         .set("Accept", "application/x-ndjson, application/json")
+        .set("Accept-Language", "en-US,en;q=0.9")
         .call()
         .with_context(|| format!("fetching {url}"))?;
     let mut reader = resp.into_reader();
@@ -1755,6 +2155,140 @@ fn collect_chess_results_page_links(
     out
 }
 
+/// Parse 4NCL (`4ncl.co.uk/pgn-replay.htm`) into per-season All-Divisions + individual Division links.
+#[must_use]
+pub fn parse_4ncl_pgn_archive(html: &str, page_url: &str) -> Vec<DiscoveredPgnLink> {
+    let mut seasons_all: BTreeMap<String, String> = BTreeMap::new();
+    let mut seasons_divs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (_, href, _) in extract_anchors(html) {
+        let Some(resolved) = resolve_generic_url(page_url, &href) else {
+            continue;
+        };
+        let lower = resolved.to_ascii_lowercase();
+        if let Some(pos) = lower.find("/pgn/") {
+            let rest = &lower[pos + 5..];
+            let segs: Vec<&str> = rest.split('/').collect();
+            if segs.len() >= 3
+                && segs[0].len() == 4
+                && segs[0].bytes().all(|b| b.is_ascii_digit())
+                && segs[1] == "otb"
+                && segs[2].ends_with("all.pgn")
+            {
+                seasons_all.entry(segs[0].to_string()).or_insert(resolved);
+            }
+        } else if let Some(pos) = lower.find("/replay/") {
+            let rest = &lower[pos + 8..];
+            let segs: Vec<&str> = rest.split('/').collect();
+            if segs.len() >= 3
+                && segs[0].len() == 4
+                && segs[0].bytes().all(|b| b.is_ascii_digit())
+                && segs[1] == "otb"
+                && segs[2].starts_with("div")
+                && segs[2].ends_with(".htm")
+            {
+                let div_key = segs[2].trim_end_matches(".htm").to_string();
+                seasons_divs
+                    .entry(segs[0].to_string())
+                    .or_default()
+                    .insert(div_key);
+            }
+        }
+    }
+
+    let div_meta = |key: &str| -> (u8, &'static str, &'static str) {
+        match key {
+            "div1" => (1, "4NCL Division 1", "4NCL Division One"),
+            "div2" => (2, "4NCL Division 2", "4NCL Division Two"),
+            "div3b" => (3, "4NCL Division 3 (Bishops)", "4NCL Division Three Bishops"),
+            "div3k" => (4, "4NCL Division 3 (Knights)", "4NCL Division Three Knights"),
+            "div3" => (5, "4NCL Division 3", "4NCL Division Three"),
+            "div4" => (6, "4NCL Division 4", "4NCL Division Four"),
+            _ => (9, "4NCL Division", "4NCL Division"),
+        }
+    };
+
+    let mut out = Vec::new();
+    for (yyzz, all_url) in seasons_all.into_iter().rev() {
+        let Ok(y1) = yyzz[..2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(y2) = yyzz[2..4].parse::<u32>() else {
+            continue;
+        };
+        let season_label = format!("{}/{:02}", 2000 + y1, y2);
+        out.push(DiscoveredPgnLink {
+            title: format!("4NCL OTB — All Divisions ({season_label})"),
+            pgn_url: all_url.clone(),
+            source_label: season_label.clone(),
+            initial_round: None,
+        });
+        let mut divs: Vec<(u8, String, String)> = seasons_divs
+            .get(&yyzz)
+            .into_iter()
+            .flat_map(|set| set.iter())
+            .filter_map(|dk| {
+                let (ord, lbl, ev) = div_meta(dk);
+                (ord < 9).then(|| (ord, lbl.to_string(), ev.to_string()))
+            })
+            .collect();
+        if divs.is_empty() {
+            divs = vec![
+                (1, "4NCL Division 1".to_string(), "4NCL Division One".to_string()),
+                (2, "4NCL Division 2".to_string(), "4NCL Division Two".to_string()),
+                (
+                    3,
+                    "4NCL Division 3 (Bishops)".to_string(),
+                    "4NCL Division Three Bishops".to_string(),
+                ),
+                (
+                    4,
+                    "4NCL Division 3 (Knights)".to_string(),
+                    "4NCL Division Three Knights".to_string(),
+                ),
+                (6, "4NCL Division 4".to_string(), "4NCL Division Four".to_string()),
+            ];
+        }
+        divs.sort_by_key(|d| d.0);
+        for (_, label, event_tag) in divs {
+            out.push(DiscoveredPgnLink {
+                title: format!("{label} ({season_label})"),
+                pgn_url: format!("{FOUR_NCL_DIV_PREFIX}{all_url}#{event_tag}"),
+                source_label: season_label.clone(),
+                initial_round: None,
+            });
+        }
+    }
+    out
+}
+
+/// Extract distinct seasons present in parsed 4NCL links (newest first).
+#[must_use]
+pub fn available_4ncl_seasons(links: &[DiscoveredPgnLink]) -> Vec<LeagueSeason> {
+    let mut years = BTreeSet::new();
+    for l in links {
+        if let Some(y1) = detect_split_season_in_text(&l.source_label) {
+            years.insert(y1);
+        }
+    }
+    let cur = current_split_season_start_year();
+    let mut out: Vec<LeagueSeason> = years
+        .into_iter()
+        .rev()
+        .map(|y| {
+            if y == cur {
+                LeagueSeason::Current
+            } else {
+                LeagueSeason::Split(y)
+            }
+        })
+        .collect();
+    if !out.is_empty() {
+        out.push(LeagueSeason::All);
+    }
+    out
+}
+
 /// Fetch a portal URL, Chess-Results page, `.zip` archive, or pasted `.pgn` URL and return all downloadable PGN links found.
 pub fn fetch_portal_pgn_links(portal_url: &str) -> Result<Vec<DiscoveredPgnLink>> {
     let trimmed = portal_url.trim();
@@ -1855,6 +2389,16 @@ pub fn fetch_portal_pgn_links(portal_url: &str) -> Result<Vec<DiscoveredPgnLink>
             }
         }
         return Ok(cr_links);
+    }
+
+    if let Some((_, host, _)) = url_scheme_and_origin(&normalized)
+        && (host.eq_ignore_ascii_case("4ncl.co.uk")
+            || host.eq_ignore_ascii_case("www.4ncl.co.uk"))
+    {
+        let four_ncl = parse_4ncl_pgn_archive(&text, &normalized);
+        if !four_ncl.is_empty() {
+            return Ok(four_ncl);
+        }
     }
 
     let mut links = discover_html_pgn_links(&text, &normalized);
@@ -2105,7 +2649,11 @@ fn fetch_html(url: &str) -> Result<String> {
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
-    match http_agent().get(url).call() {
+    match http_agent()
+        .get(url)
+        .set("Accept-Language", "en-US,en;q=0.9")
+        .call()
+    {
         Ok(resp) => {
             let mut reader = resp.into_reader();
             let mut out = Vec::new();
@@ -2159,51 +2707,123 @@ fn decode_web_text(raw: &[u8]) -> String {
     String::from_utf8_lossy(&utf8).into_owned()
 }
 
-fn decode_entities(text: &str) -> String {
-    let basic = text
-        .replace("&amp;", "&")
-        .replace("&#038;", "&")
-        .replace("&#38;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#039;", "'")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&ndash;", "-")
-        .replace("&mdash;", "-")
-        .replace("&auml;", "ä")
-        .replace("&ouml;", "ö")
-        .replace("&uuml;", "ü")
-        .replace("&Auml;", "Ä")
-        .replace("&Ouml;", "Ö")
-        .replace("&Uuml;", "Ü")
-        .replace("&szlig;", "ß");
-    if !basic.contains("&#") {
-        return basic;
+fn named_html_entity(name: &str) -> Option<&'static str> {
+    match name {
+        "amp" => Some("&"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        "nbsp" => Some(" "),
+        "ndash" => Some("-"),
+        "mdash" => Some("-"),
+        "lsquo" => Some("'"),
+        "rsquo" => Some("'"),
+        "sbquo" => Some("'"),
+        "ldquo" => Some("\""),
+        "rdquo" => Some("\""),
+        "bdquo" => Some("\""),
+        "laquo" => Some("«"),
+        "raquo" => Some("»"),
+        "hellip" => Some("…"),
+        "deg" => Some("°"),
+        "middot" => Some("·"),
+        "bull" => Some("•"),
+        "copy" => Some("©"),
+        "reg" => Some("®"),
+        "euro" => Some("€"),
+        "frac12" => Some("½"),
+        "frac14" => Some("¼"),
+        "frac34" => Some("¾"),
+        "auml" => Some("ä"),
+        "ouml" => Some("ö"),
+        "uuml" => Some("ü"),
+        "Auml" => Some("Ä"),
+        "Ouml" => Some("Ö"),
+        "Uuml" => Some("Ü"),
+        "szlig" => Some("ß"),
+        "aacute" => Some("á"),
+        "eacute" => Some("é"),
+        "iacute" => Some("í"),
+        "oacute" => Some("ó"),
+        "uacute" => Some("ú"),
+        "yacute" => Some("ý"),
+        "Aacute" => Some("Á"),
+        "Eacute" => Some("É"),
+        "Iacute" => Some("Í"),
+        "Oacute" => Some("Ó"),
+        "Uacute" => Some("Ú"),
+        "Yacute" => Some("Ý"),
+        "agrave" => Some("à"),
+        "egrave" => Some("è"),
+        "igrave" => Some("ì"),
+        "ograve" => Some("ò"),
+        "ugrave" => Some("ù"),
+        "Agrave" => Some("À"),
+        "Egrave" => Some("È"),
+        "Igrave" => Some("Ì"),
+        "Ograve" => Some("Ò"),
+        "Ugrave" => Some("Ù"),
+        "acirc" => Some("â"),
+        "ecirc" => Some("ê"),
+        "icirc" => Some("î"),
+        "ocirc" => Some("ô"),
+        "ucirc" => Some("û"),
+        "Acirc" => Some("Â"),
+        "Ecirc" => Some("Ê"),
+        "Icirc" => Some("Î"),
+        "Ocirc" => Some("Ô"),
+        "Ucirc" => Some("Û"),
+        "ccedil" => Some("ç"),
+        "Ccedil" => Some("Ç"),
+        "ntilde" => Some("ñ"),
+        "Ntilde" => Some("Ñ"),
+        "aring" => Some("å"),
+        "Aring" => Some("Å"),
+        "oslash" => Some("ø"),
+        "Oslash" => Some("Ø"),
+        "aelig" => Some("æ"),
+        "AElig" => Some("Æ"),
+        "scaron" => Some("š"),
+        "Scaron" => Some("Š"),
+        "zcaron" => Some("ž"),
+        "Zcaron" => Some("Ž"),
+        _ => None,
     }
-    let mut out = String::with_capacity(basic.len());
-    let mut rest = basic.as_str();
-    while let Some(idx) = rest.find("&#") {
+}
+
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('&') {
         out.push_str(&rest[..idx]);
-        let after = &rest[idx + 2..];
+        let after = &rest[idx + 1..];
         if let Some(semi) = after.find(';')
             && semi > 0
-            && semi <= 8
+            && semi <= 10
         {
             let body = &after[..semi];
-            let code = if let Some(hex) = body.strip_prefix(['x', 'X']) {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
-                body.parse::<u32>().ok()
-            };
-            if let Some(ch) = code.and_then(char::from_u32) {
-                out.push(ch);
+            if let Some(num) = body.strip_prefix('#') {
+                let code = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    num.parse::<u32>().ok()
+                };
+                if let Some(ch) = code.and_then(char::from_u32) {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            } else if let Some(rep) = named_html_entity(body) {
+                out.push_str(rep);
                 rest = &after[semi + 1..];
                 continue;
             }
         }
-        out.push_str("&#");
+        out.push('&');
         rest = after;
     }
     out.push_str(rest);
@@ -2548,6 +3168,37 @@ pub fn parse_ligamanager_downloads(html: &str) -> LigaManagerDownloads {
     }
 }
 
+fn extract_selected_select_option(html: &str, select_id: &str) -> Option<(String, String)> {
+    let lower = html.to_ascii_lowercase();
+    let marker = format!("id=\"{select_id}\"");
+    let start = lower.find(&marker)?;
+    let end = lower[start..].find("</select>").map(|e| start + e)?;
+    let block = &html[start..end];
+    let block_lower = block.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = block_lower[pos..].find("<option") {
+        let opt_start = pos + rel;
+        let Some(gt_rel) = block[opt_start..].find('>') else {
+            break;
+        };
+        let tag_inner = &block[opt_start + 7..opt_start + gt_rel];
+        let body_start = opt_start + gt_rel + 1;
+        let close_rel = block_lower[body_start..]
+            .find("</option>")
+            .or_else(|| block_lower[body_start..].find("<option"))
+            .unwrap_or(block.len() - body_start);
+        if tag_inner.to_ascii_lowercase().contains("selected") {
+            let val = attr_value(tag_inner, "value").unwrap_or_default();
+            let label = strip_tags(&block[body_start..body_start + close_rel]);
+            if !val.is_empty() && !label.is_empty() {
+                return Some((val, label));
+            }
+        }
+        pos = body_start + close_rel;
+    }
+    None
+}
+
 fn extract_select_options(html: &str, select_id: &str) -> Vec<(String, String)> {
     let lower = html.to_ascii_lowercase();
     let marker = format!("id=\"{select_id}\"");
@@ -2694,18 +3345,22 @@ pub fn filter_dsb_leagues<'a>(
 #[must_use]
 pub fn parse_dsb_league_pgn(html: &str, season_prefix: &str) -> Option<DsbLeaguePgn> {
     let lower = html.to_ascii_lowercase();
-    let mut league_name = String::new();
-    if let Some(h2_at) = lower.find("<h2")
+    let mut league_name = extract_selected_select_option(html, "auswahl_liga")
+        .map(|(_, label)| label)
+        .unwrap_or_default();
+    if league_name.is_empty()
+        && let Some(h2_at) = lower.find("<h2")
         && let Some(gt) = html[h2_at..].find('>')
         && let Some(end_rel) = lower[h2_at + gt + 1..].find("</h2>")
     {
-        league_name = strip_tags(&html[h2_at + gt + 1..h2_at + gt + 1 + end_rel]);
+        let h2 = strip_tags(&html[h2_at + gt + 1..h2_at + gt + 1 + end_rel]);
+        if !h2.to_ascii_lowercase().starts_with("ligen:") {
+            league_name = h2;
+        }
     }
     if league_name.is_empty() {
-        for (val, label) in extract_select_options(html, "auswahl_liga") {
-            let idx = lower.find(&val.to_ascii_lowercase());
-            let _ = idx;
-            if !label.is_empty() && league_name.is_empty() {
+        for (_, label) in extract_select_options(html, "auswahl_liga") {
+            if !label.is_empty() {
                 league_name = label;
                 break;
             }
@@ -2716,8 +3371,13 @@ pub fn parse_dsb_league_pgn(html: &str, season_prefix: &str) -> Option<DsbLeague
         let path_only = href.split('?').next().unwrap_or(&href);
         if path_only.to_ascii_lowercase().ends_with(".pgn") {
             let pgn_url = resolve_dsb_relative_url(season_prefix, &href);
-            let tail_end = (pos + 220).min(html.len());
-            let tail_text = strip_tags(&html[pos..tail_end]);
+            let tail_cap = (pos + 220).min(html.len());
+            let para_end = lower[pos..tail_cap]
+                .find("</p>")
+                .or_else(|| lower[pos..tail_cap].find("</div>"))
+                .or_else(|| lower[pos..tail_cap].find("</li>"))
+                .map_or(tail_cap, |rel| pos + rel);
+            let tail_text = strip_tags(&html[pos..para_end]);
             let last_modified = tail_text
                 .find("letzte Änderung")
                 .map(|i| tail_text[i..].trim().to_string());
@@ -2824,6 +3484,156 @@ pub fn resolve_league_url(input: &str) -> Result<ResolvedLeagueUrl> {
     }
 }
 
+/// Directory for cached league listings and PGN downloads
+/// (`$XDG_CACHE_HOME/brett/league_cache` or `~/.cache/brett/league_cache`).
+#[must_use]
+pub fn league_cache_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join("brett-test-league-cache")
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return dir.join("brett").join("league_cache");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return home.join(".cache").join("brett").join("league_cache");
+        }
+        std::env::temp_dir().join("brett").join("league_cache")
+    }
+}
+
+fn cache_key_hash(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn season_cache_ttl(season: Option<LeagueSeason>) -> Duration {
+    match season {
+        Some(LeagueSeason::Split(y)) if y < current_split_season_start_year() => {
+            Duration::from_secs(30 * 24 * 3600)
+        }
+        _ => Duration::from_secs(2 * 3600),
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_cache_atomic(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = parent.join(format!(
+        "{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("cache"),
+        std::process::id()
+    ));
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn read_cached_json(key: &str, max_age: Duration) -> Option<Value> {
+    let path = league_cache_dir().join(format!("{}.json", cache_key_hash(key)));
+    let meta = fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    if age > max_age {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let saved_at = val.get("saved_at").and_then(Value::as_u64).unwrap_or(0);
+    if saved_at > 0 && now_unix_secs().saturating_sub(saved_at) > max_age.as_secs() {
+        return None;
+    }
+    val.get("payload").cloned()
+}
+
+fn write_cached_json(key: &str, payload: &Value) {
+    let path = league_cache_dir().join(format!("{}.json", cache_key_hash(key)));
+    let wrapped = json!({
+        "saved_at": now_unix_secs(),
+        "key": key,
+        "payload": payload,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&wrapped) {
+        write_cache_atomic(&path, &bytes);
+    }
+}
+
+fn read_cached_bytes(key: &str, ext: &str, max_age: Duration) -> Option<Vec<u8>> {
+    let path = league_cache_dir().join(format!("{}.{ext}", cache_key_hash(key)));
+    let meta = fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    if age > max_age {
+        return None;
+    }
+    fs::read(&path).ok()
+}
+
+fn write_cached_bytes(key: &str, ext: &str, bytes: &[u8]) {
+    let path = league_cache_dir().join(format!("{}.{ext}", cache_key_hash(key)));
+    write_cache_atomic(&path, bytes);
+}
+
+/// Remove ephemeral downloaded PGN files (and temp files / expired directory JSON)
+/// from `league_cache_dir()` so unused league downloads never pile up after the
+/// Leagues & Portals window closes.
+pub fn clear_ephemeral_pgn_cache() {
+    let dir = league_cache_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let max_json_age = Duration::from_secs(24 * 3600);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "pgn" || name.contains(".tmp.") {
+            let _ = fs::remove_file(&path);
+        } else if ext == "json"
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age > max_json_age)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub fn fetch_ligamanager_directory(season: Option<&str>) -> Result<LigaManagerDirectory> {
     let url = match season.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => format!("{LIGAMANAGER_BASE_URL}/{s}/gesamt"),
@@ -2834,6 +3644,64 @@ pub fn fetch_ligamanager_directory(season: Option<&str>) -> Result<LigaManagerDi
     if dir.leagues.is_empty() {
         bail!("No leagues found in LigaManager directory at {url}");
     }
+    Ok(dir)
+}
+
+pub fn fetch_ligamanager_directory_cached(
+    season: LeagueSeason,
+    force_refresh: bool,
+) -> Result<LigaManagerDirectory> {
+    let slug = season.ligamanager_slug();
+    let cache_key = format!("lm-dir:{}", slug.as_deref().unwrap_or("current"));
+    let ttl = season_cache_ttl(Some(season));
+    if !force_refresh
+        && let Some(val) = read_cached_json(&cache_key, ttl)
+        && let (Some(cur), Some(seasons_arr), Some(leagues_arr)) = (
+            val.get("current_season").and_then(Value::as_str),
+            val.get("seasons").and_then(Value::as_array),
+            val.get("leagues").and_then(Value::as_array),
+        )
+    {
+        let seasons: Vec<String> = seasons_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let leagues: Vec<LigaManagerLeague> = leagues_arr
+            .iter()
+            .filter_map(|item| {
+                Some(LigaManagerLeague {
+                    district: item.get("district")?.as_str()?.to_string(),
+                    name: item.get("name")?.as_str()?.to_string(),
+                    path_prefix: item.get("path_prefix")?.as_str()?.to_string(),
+                    teams_searchable: item
+                        .get("teams_searchable")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+            })
+            .collect();
+        if !leagues.is_empty() {
+            return Ok(LigaManagerDirectory {
+                current_season: cur.to_string(),
+                seasons,
+                leagues,
+            });
+        }
+    }
+    let dir = fetch_ligamanager_directory(slug.as_deref())?;
+    let payload = json!({
+        "current_season": dir.current_season,
+        "seasons": dir.seasons,
+        "leagues": dir.leagues.iter().map(|l| json!({
+            "district": l.district,
+            "name": l.name,
+            "path_prefix": l.path_prefix,
+            "teams_searchable": l.teams_searchable,
+        })).collect::<Vec<_>>(),
+    });
+    write_cached_json(&cache_key, &payload);
     Ok(dir)
 }
 
@@ -2863,12 +3731,90 @@ pub fn fetch_dsb_directory(season_prefix: &str) -> Result<DsbDirectory> {
     Ok(dir)
 }
 
+pub fn fetch_dsb_directory_cached(
+    season_prefix: &str,
+    force_refresh: bool,
+) -> Result<DsbDirectory> {
+    let prefix = season_prefix.trim_start_matches('/');
+    let cache_key = format!("dsb-dir:{prefix}");
+    let ttl = if prefix.is_empty() {
+        Duration::from_secs(2 * 3600)
+    } else {
+        Duration::from_secs(30 * 24 * 3600)
+    };
+    if !force_refresh
+        && let Some(val) = read_cached_json(&cache_key, ttl)
+        && let (Some(seasons_arr), Some(leagues_arr)) = (
+            val.get("seasons").and_then(Value::as_array),
+            val.get("leagues").and_then(Value::as_array),
+        )
+    {
+        let seasons: Vec<DsbSeasonEntry> = seasons_arr
+            .iter()
+            .filter_map(|s| {
+                Some(DsbSeasonEntry {
+                    label: s.get("label")?.as_str()?.to_string(),
+                    prefix: s.get("prefix")?.as_str()?.to_string(),
+                })
+            })
+            .collect();
+        let leagues: Vec<DsbLeagueEntry> = leagues_arr
+            .iter()
+            .filter_map(|l| {
+                Some(DsbLeagueEntry {
+                    code: l.get("code")?.as_str()?.to_string(),
+                    name: l.get("name")?.as_str()?.to_string(),
+                })
+            })
+            .collect();
+        if !leagues.is_empty() {
+            return Ok(DsbDirectory { seasons, leagues });
+        }
+    }
+    let dir = fetch_dsb_directory(prefix)?;
+    let payload = json!({
+        "seasons": dir.seasons.iter().map(|s| json!({
+            "label": s.label,
+            "prefix": s.prefix,
+        })).collect::<Vec<_>>(),
+        "leagues": dir.leagues.iter().map(|l| json!({
+            "code": l.code,
+            "name": l.name,
+        })).collect::<Vec<_>>(),
+    });
+    write_cached_json(&cache_key, &payload);
+    Ok(dir)
+}
+
 pub fn fetch_dsb_league_pgn(season_prefix: &str, league_code: &str) -> Result<DsbLeaguePgn> {
     let prefix = season_prefix.trim_start_matches('/');
     let url = format!("{DSB_BASE_URL}/{prefix}bedh.php?liga={league_code}");
     let html = fetch_html(&url)?;
     parse_dsb_league_pgn(&html, prefix)
         .ok_or_else(|| anyhow!("No PGN download link found on DSB Ergebnisdienst page {url}"))
+}
+
+/// Resolve the DSB `season_prefix` matching `season` using DSB's own season picker.
+pub fn resolve_dsb_season_prefix_for_season(
+    season: LeagueSeason,
+    force_refresh: bool,
+) -> Result<String> {
+    let Some(target_start) = season.effective_start_year() else {
+        return Ok(String::new());
+    };
+    let dir = fetch_dsb_directory_cached("", force_refresh)?;
+    let needle_full = format!("{target_start}/{}", target_start + 1);
+    let needle_short = format!("{target_start}/{:02}", (target_start + 1) % 100);
+    let needle_dash = format!("{target_start}-{:02}", (target_start + 1) % 100);
+    if let Some(found) = dir.seasons.iter().find(|s| {
+        s.label.contains(&needle_full)
+            || s.label.contains(&needle_short)
+            || s.prefix.contains(&needle_dash)
+            || s.prefix.contains(&format!("{target_start}"))
+    }) {
+        return Ok(found.prefix.clone());
+    }
+    Ok(String::new())
 }
 
 /// Parse Chess-Results `TurnierSuche.aspx` result rows (`<tr class="CRg1|CRg2">`).
@@ -2956,19 +3902,19 @@ pub fn parse_chess_results_search_results(
     out
 }
 
-/// Query Chess-Results `TurnierSuche.aspx` for all tournaments matching federation,
-/// tournament type, optional PGN availability filter, and name substring.
-pub fn fetch_chess_results_tournaments(
+fn fetch_chess_results_tournaments_once(
+    mirror_host: &str,
     fed: &str,
     tour_type: ChessResultsTournamentType,
     only_with_games: bool,
     name_filter: &str,
+    season: LeagueSeason,
     max_rows_code: &str,
 ) -> Result<Vec<ChessResultsTournament>> {
-    let url = "https://s1.chess-results.com/TurnierSuche.aspx?lan=1";
+    let url = format!("https://{mirror_host}/TurnierSuche.aspx?lan=1");
     let agent = http_agent();
     let get_resp = agent
-        .get(url)
+        .get(&url)
         .call()
         .with_context(|| format!("fetching Chess-Results directory {url}"))?;
     let mut cookies = Vec::new();
@@ -2984,6 +3930,9 @@ pub fn fetch_chess_results_tournaments(
     std::io::Read::read_to_end(&mut reader, &mut html_bytes)
         .with_context(|| format!("reading Chess-Results directory {url}"))?;
     let html = decode_web_text(&html_bytes);
+    if looks_like_cloudflare_challenge(&html) {
+        bail!("Chess-Results blocked automated search behind Cloudflare.");
+    }
 
     let (mut form_fields, _) = collect_chess_results_form_inputs(&html);
     if !form_fields
@@ -3014,19 +3963,25 @@ pub fn fetch_chess_results_tournaments(
         &mut form_fields,
         "ctl00$P1$combo_anzahl_zeilen",
         if max_rows_code.is_empty() {
-            "1"
+            "3"
         } else {
             max_rows_code
         },
     );
+    if let Some((from_date, to_date)) = season.cr_date_bounds() {
+        set_field(&mut form_fields, "ctl00$P1$txt_von_tag", &from_date);
+        set_field(&mut form_fields, "ctl00$P1$txt_bis_tag", &to_date);
+    }
     set_field(&mut form_fields, "ctl00$P1$txt_bez", name_filter.trim());
     if only_with_games {
         set_field(&mut form_fields, "ctl00$P1$cbox_partien_vorhanden", "on");
+    } else {
+        form_fields.retain(|(k, _)| k != "ctl00$P1$cbox_partien_vorhanden");
     }
     set_field(&mut form_fields, "ctl00$P1$cb_suchen", "Search");
 
-    let post_url = extract_form_action(&html, url);
-    let mut req = agent.post(&post_url).set("Referer", url);
+    let post_url = extract_form_action(&html, &url);
+    let mut req = agent.post(&post_url).set("Referer", &url);
     if !cookies.is_empty() {
         req = req.set("Cookie", &cookies.join("; "));
     }
@@ -3045,7 +4000,126 @@ pub fn fetch_chess_results_tournaments(
     if looks_like_cloudflare_challenge(&resp_html) {
         bail!("Chess-Results blocked automated search behind Cloudflare.");
     }
-    Ok(parse_chess_results_search_results(&resp_html, &post_url))
+    let mut parsed = parse_chess_results_search_results(&resp_html, &post_url);
+    parsed.retain(|t| season.matches_tournament(&t.start_date, &t.end_date, &t.title));
+    Ok(parsed)
+}
+
+/// Query Chess-Results `TurnierSuche.aspx` for all tournaments matching federation,
+/// tournament type, optional PGN availability filter, name substring, and season,
+/// with mirror fallback (`s1` -> `s2`) and persistent disk caching.
+pub fn fetch_chess_results_tournaments_for_season(
+    fed: &str,
+    tour_type: ChessResultsTournamentType,
+    only_with_games: bool,
+    name_filter: &str,
+    season: LeagueSeason,
+    max_rows_code: &str,
+    force_refresh: bool,
+) -> Result<Vec<ChessResultsTournament>> {
+    let rows_code = if max_rows_code.is_empty() {
+        "3"
+    } else {
+        max_rows_code
+    };
+    let cache_key = format!(
+        "cr-dir:{}:{}:{}:{}:{}:{}",
+        fed.trim().to_ascii_uppercase(),
+        tour_type.code(),
+        only_with_games,
+        name_filter.trim().to_ascii_lowercase(),
+        season.storage_key(),
+        rows_code
+    );
+    let ttl = season_cache_ttl(Some(season));
+    if !force_refresh
+        && let Some(val) = read_cached_json(&cache_key, ttl)
+        && let Some(arr) = val.as_array()
+    {
+        let items: Vec<ChessResultsTournament> = arr
+            .iter()
+            .filter_map(|v| {
+                Some(ChessResultsTournament {
+                    tnr: v.get("tnr")?.as_str()?.to_string(),
+                    title: v.get("title")?.as_str()?.to_string(),
+                    fed: v.get("fed").and_then(Value::as_str).unwrap_or("").to_string(),
+                    last_update: v
+                        .get("last_update")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    start_date: v
+                        .get("start_date")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    end_date: v
+                        .get("end_date")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    bulk_pgn_url: v.get("bulk_pgn_url")?.as_str()?.to_string(),
+                })
+            })
+            .collect();
+        return Ok(items);
+    }
+
+    let mut last_err = None;
+    for host in ["s1.chess-results.com", "s2.chess-results.com"] {
+        match fetch_chess_results_tournaments_once(
+            host,
+            fed,
+            tour_type,
+            only_with_games,
+            name_filter,
+            season,
+            rows_code,
+        ) {
+            Ok(items) => {
+                let payload = Value::Array(
+                    items
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "tnr": t.tnr,
+                                "title": t.title,
+                                "fed": t.fed,
+                                "last_update": t.last_update,
+                                "start_date": t.start_date,
+                                "end_date": t.end_date,
+                                "bulk_pgn_url": t.bulk_pgn_url,
+                            })
+                        })
+                        .collect(),
+                );
+                write_cached_json(&cache_key, &payload);
+                return Ok(items);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("Chess-Results search failed.")))
+}
+
+/// Query Chess-Results `TurnierSuche.aspx` for all tournaments matching federation,
+/// tournament type, optional PGN availability filter, and name substring.
+pub fn fetch_chess_results_tournaments(
+    fed: &str,
+    tour_type: ChessResultsTournamentType,
+    only_with_games: bool,
+    name_filter: &str,
+    max_rows_code: &str,
+) -> Result<Vec<ChessResultsTournament>> {
+    fetch_chess_results_tournaments_for_season(
+        fed,
+        tour_type,
+        only_with_games,
+        name_filter,
+        LeagueSeason::All,
+        max_rows_code,
+        false,
+    )
 }
 
 /// Filter parsed league PGN games by optional comma/semicolon-separated player or
@@ -3102,12 +4176,40 @@ pub fn parse_league_pgn_bytes(raw: &[u8], filter_expr: &str) -> Result<Vec<Game>
     Ok(filter_league_games(games, filter_expr))
 }
 
-fn download_raw_league_games(pgn_url: &str) -> Result<Vec<Game>> {
+pub fn download_raw_league_games_cached(
+    pgn_url: &str,
+    season_hint: Option<LeagueSeason>,
+    force_refresh: bool,
+) -> Result<Vec<Game>> {
+    if let Some(spec) = pgn_url.strip_prefix(FOUR_NCL_DIV_PREFIX)
+        && let Some((all_url, event_filter)) = spec.split_once('#')
+    {
+        let mut all_games = download_raw_league_games_cached(all_url, season_hint, force_refresh)?;
+        let wanted = event_filter.trim().to_ascii_lowercase();
+        all_games.retain(|g| {
+            let ev = g.event().trim().to_ascii_lowercase();
+            ev == wanted || ev.contains(&wanted)
+        });
+        return Ok(all_games);
+    }
+    let ttl = season_cache_ttl(season_hint);
+    let cache_key = format!("league-pgn:{pgn_url}");
+    if !force_refresh
+        && let Some(cached) = read_cached_bytes(&cache_key, "pgn", ttl)
+        && let Ok(games) = parse_pgn(&cached)
+        && !games.is_empty()
+    {
+        return Ok(games);
+    }
     if let Some(page_url) = pgn_url.strip_prefix(CHESS_RESULTS_POST_PREFIX) {
         let raw = download_chess_results_pgn_post(page_url)?;
         let unpacked = unpack_pgn_or_zip(&raw)?;
         let utf8 = decode_pgn_bytes_utf8(&unpacked);
-        return parse_pgn(&utf8);
+        let games = parse_pgn(&utf8)?;
+        if !games.is_empty() {
+            write_cached_bytes(&cache_key, "pgn", &utf8);
+        }
+        return Ok(games);
     }
     let normalized = normalize_chess_results_url(pgn_url);
     let raw = fetch_bytes(&normalized)?;
@@ -3122,7 +4224,15 @@ fn download_raw_league_games(pgn_url: &str) -> Result<Vec<Game>> {
     }
     let unpacked = unpack_pgn_or_zip(&raw)?;
     let utf8 = decode_pgn_bytes_utf8(&unpacked);
-    parse_pgn(&utf8)
+    let games = parse_pgn(&utf8)?;
+    if !games.is_empty() {
+        write_cached_bytes(&cache_key, "pgn", &utf8);
+    }
+    Ok(games)
+}
+
+fn download_raw_league_games(pgn_url: &str) -> Result<Vec<Game>> {
+    download_raw_league_games_cached(pgn_url, None, false)
 }
 
 pub fn download_and_parse_league_pgn(
@@ -3157,6 +4267,8 @@ pub struct LeagueRosterIndex {
     pub source_url: String,
     pub title: String,
     pub games: Vec<Game>,
+    /// Canonical `(white_club, black_club)` resolved for each game in `games`.
+    pub game_clubs: Vec<(Option<String>, Option<String>)>,
     pub players: Vec<LeaguePlayerEntry>,
     pub clubs: Vec<LeagueClubEntry>,
     pub rounds: Vec<u16>,
@@ -3177,39 +4289,325 @@ pub fn parse_game_round_number(game: &Game) -> Option<u16> {
 }
 
 #[must_use]
-pub fn extract_game_clubs(game: &Game) -> (Option<String>, Option<String>) {
+pub fn parse_game_board_number(game: &Game) -> Option<u16> {
+    let raw = game.header("Round")?.trim();
+    let (_, board_part) = raw.split_once('.')?;
+    let digits: String = board_part
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u16>().ok().filter(|&n| n > 0)
+}
+
+fn strip_dsb_event_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.splitn(3, ' ');
+    let Some(code) = parts.next() else {
+        return trimmed;
+    };
+    let Some(season_tok) = parts.next() else {
+        return trimmed;
+    };
+    let Some(rest) = parts.next() else {
+        return trimmed;
+    };
+    let is_league_code = (2..=8).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+    let is_split_digits = season_tok.len() == 4
+        && season_tok.bytes().all(|b| b.is_ascii_digit())
+        && season_tok[..2]
+            .parse::<u32>()
+            .ok()
+            .zip(season_tok[2..].parse::<u32>().ok())
+            .is_some_and(|(a, b)| (10..=40).contains(&a) && b == (a + 1) % 100);
+    if is_league_code && is_split_digits && !rest.trim().is_empty() {
+        rest.trim()
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RawGameTeams {
+    Explicit {
+        white: Option<String>,
+        black: Option<String>,
+    },
+    EventMatch {
+        home: String,
+        away: String,
+        event_byte_len: usize,
+        event_char_len: usize,
+        has_dsb_prefix: bool,
+    },
+    None,
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoardColorRule {
+    HomeWhiteAll,
+    HomeWhiteOdd,
+    HomeBlackOdd,
+}
+
+impl BoardColorRule {
+    fn resolve(self, home: &str, away: &str, board: Option<u16>) -> (String, String) {
+        let swap = match self {
+            Self::HomeWhiteAll => false,
+            Self::HomeWhiteOdd => board.is_some_and(|b| b % 2 == 0),
+            Self::HomeBlackOdd => board.is_some_and(|b| b % 2 == 1),
+        };
+        if swap {
+            (away.to_string(), home.to_string())
+        } else {
+            (home.to_string(), away.to_string())
+        }
+    }
+}
+
+fn extract_raw_game_teams(game: &Game) -> RawGameTeams {
     let clean = |s: Option<&str>| -> Option<String> {
         let t = s?.trim();
         if t.is_empty() || t == "?" || t == "-" {
             None
         } else {
-            Some(t.to_string())
+            Some(strip_dsb_event_prefix(t).to_string())
         }
     };
     let wt = clean(game.header("WhiteTeam"));
     let bt = clean(game.header("BlackTeam"));
     if wt.is_some() || bt.is_some() {
-        return (wt, bt);
+        return RawGameTeams::Explicit {
+            white: wt,
+            black: bt,
+        };
     }
     let ev = game.event().trim();
     if !ev.is_empty() && ev != "?" {
+        let event_byte_len = ev.len();
+        let event_char_len = ev.chars().count();
+        let has_dsb_prefix = strip_dsb_event_prefix(ev) != ev;
         if let Some((l, r)) = ev.split_once(" - ") {
-            let l = l.trim();
-            let r = r.trim();
+            let l = strip_dsb_event_prefix(l);
+            let r = strip_dsb_event_prefix(r);
             if !l.is_empty() && !r.is_empty() {
-                return (Some(l.to_string()), Some(r.to_string()));
+                return RawGameTeams::EventMatch {
+                    home: l.to_string(),
+                    away: r.to_string(),
+                    event_byte_len,
+                    event_char_len,
+                    has_dsb_prefix,
+                };
             }
         }
         if let Some((l, r)) = ev.split_once('-') {
-            let l = l.trim();
-            let r = r.trim();
+            let l = strip_dsb_event_prefix(l);
+            let r = strip_dsb_event_prefix(r);
             // Avoid splitting hyphenated single tokens like "Baden-Baden" unless multiple words exist.
             if !l.is_empty() && !r.is_empty() && (l.contains(' ') || r.contains(' ')) {
-                return (Some(l.to_string()), Some(r.to_string()));
+                return RawGameTeams::EventMatch {
+                    home: l.to_string(),
+                    away: r.to_string(),
+                    event_byte_len,
+                    event_char_len,
+                    has_dsb_prefix,
+                };
             }
         }
     }
-    (None, None)
+    RawGameTeams::None
+}
+
+fn canonicalize_event_match_teams(games: &[Game], raw_teams: &mut [RawGameTeams]) {
+    let mut non_truncated: BTreeSet<String> = BTreeSet::new();
+    for rt in raw_teams.iter() {
+        match rt {
+            RawGameTeams::Explicit { white, black } => {
+                if let Some(w) = white {
+                    non_truncated.insert(w.clone());
+                }
+                if let Some(b) = black {
+                    non_truncated.insert(b.clone());
+                }
+            }
+            RawGameTeams::EventMatch {
+                home,
+                away,
+                event_byte_len,
+                event_char_len,
+                ..
+            } => {
+                non_truncated.insert(home.clone());
+                if *event_byte_len < 39 && *event_char_len < 39 {
+                    non_truncated.insert(away.clone());
+                }
+            }
+            RawGameTeams::None => {}
+        }
+    }
+
+    let mut team_players: HashMap<String, HashSet<String>> = HashMap::new();
+    for (game, rt) in games.iter().zip(raw_teams.iter()) {
+        let w = game.white().trim();
+        let b = game.black().trim();
+        let insert_for = |map: &mut HashMap<String, HashSet<String>>, club: &str| {
+            let entry = map.entry(club.to_string()).or_default();
+            if !w.is_empty() && w != "?" {
+                entry.insert(w.to_string());
+            }
+            if !b.is_empty() && b != "?" {
+                entry.insert(b.to_string());
+            }
+        };
+        match rt {
+            RawGameTeams::Explicit { white, black } => {
+                if let Some(c) = white {
+                    insert_for(&mut team_players, c);
+                }
+                if let Some(c) = black {
+                    insert_for(&mut team_players, c);
+                }
+            }
+            RawGameTeams::EventMatch { home, away, .. } => {
+                insert_for(&mut team_players, home);
+                insert_for(&mut team_players, away);
+            }
+            RawGameTeams::None => {}
+        }
+    }
+
+    let mut canonical_map: HashMap<String, String> = HashMap::new();
+    for rt in raw_teams.iter() {
+        let RawGameTeams::EventMatch {
+            away,
+            event_byte_len,
+            event_char_len,
+            ..
+        } = rt
+        else {
+            continue;
+        };
+        let maybe_truncated =
+            *event_byte_len >= 39 || *event_char_len >= 39 || !non_truncated.contains(away);
+        if !maybe_truncated || canonical_map.contains_key(away) || away.chars().count() < 4 {
+            continue;
+        }
+        let away_lower = away.to_lowercase();
+        let candidates: Vec<&String> = non_truncated
+            .iter()
+            .filter(|full| full.len() > away.len() && full.to_lowercase().starts_with(&away_lower))
+            .collect();
+        if candidates.len() == 1 {
+            canonical_map.insert(away.clone(), candidates[0].clone());
+        } else if candidates.len() > 1
+            && let Some(short_players) = team_players.get(away)
+        {
+            let mut scored: Vec<(&String, usize)> = candidates
+                .iter()
+                .map(|&cand| {
+                    let shared = team_players
+                        .get(cand)
+                        .map(|pset| pset.intersection(short_players).count())
+                        .unwrap_or(0);
+                    (cand, shared)
+                })
+                .collect();
+            scored.sort_by_key(|a| std::cmp::Reverse(a.1));
+            if scored[0].1 > 0 && scored.get(1).is_none_or(|second| second.1 < scored[0].1) {
+                canonical_map.insert(away.clone(), scored[0].0.clone());
+            }
+        }
+    }
+
+    for rt in raw_teams.iter_mut() {
+        if let RawGameTeams::EventMatch { home, away, .. } = rt {
+            if let Some(full) = canonical_map.get(home) {
+                *home = full.clone();
+            }
+            if let Some(full) = canonical_map.get(away) {
+                *away = full.clone();
+            }
+        }
+    }
+}
+
+fn infer_board_color_rule(games: &[Game], raw_teams: &[RawGameTeams]) -> BoardColorRule {
+    let mut has_dsb_board = false;
+    let mut has_event_match = false;
+    for (game, rt) in games.iter().zip(raw_teams.iter()) {
+        if let RawGameTeams::EventMatch { has_dsb_prefix, .. } = rt {
+            has_event_match = true;
+            if *has_dsb_prefix && parse_game_board_number(game).is_some() {
+                has_dsb_board = true;
+            }
+        }
+    }
+    if !has_event_match {
+        return BoardColorRule::HomeWhiteAll;
+    }
+
+    let score_rule = |rule: BoardColorRule| -> (usize, usize) {
+        let mut player_clubs: HashMap<&str, HashSet<String>> = HashMap::new();
+        for (game, rt) in games.iter().zip(raw_teams.iter()) {
+            let (wc, bc) = match rt {
+                RawGameTeams::Explicit { white, black } => (white.clone(), black.clone()),
+                RawGameTeams::EventMatch { home, away, .. } => {
+                    let (w, b) = rule.resolve(home, away, parse_game_board_number(game));
+                    (Some(w), Some(b))
+                }
+                RawGameTeams::None => (None, None),
+            };
+            let wp = game.white().trim();
+            if !wp.is_empty()
+                && wp != "?"
+                && let Some(c) = wc
+            {
+                player_clubs.entry(wp).or_default().insert(c);
+            }
+            let bp = game.black().trim();
+            if !bp.is_empty()
+                && bp != "?"
+                && let Some(c) = bc
+            {
+                player_clubs.entry(bp).or_default().insert(c);
+            }
+        }
+        let total_extra: usize = player_clubs
+            .values()
+            .map(|s| s.len().saturating_sub(1))
+            .sum();
+        let multi_players: usize = player_clubs.values().filter(|s| s.len() > 1).count();
+        (total_extra, multi_players)
+    };
+
+    let mut rules = if has_dsb_board {
+        [
+            BoardColorRule::HomeBlackOdd,
+            BoardColorRule::HomeWhiteOdd,
+            BoardColorRule::HomeWhiteAll,
+        ]
+    } else {
+        [
+            BoardColorRule::HomeWhiteAll,
+            BoardColorRule::HomeBlackOdd,
+            BoardColorRule::HomeWhiteOdd,
+        ]
+    };
+    rules.sort_by_key(|&r| score_rule(r));
+    rules[0]
+}
+
+#[must_use]
+pub fn extract_game_clubs(game: &Game) -> (Option<String>, Option<String>) {
+    match extract_raw_game_teams(game) {
+        RawGameTeams::Explicit { white, black } => (white, black),
+        RawGameTeams::EventMatch { home, away, .. } => (Some(home), Some(away)),
+        RawGameTeams::None => (None, None),
+    }
 }
 
 #[must_use]
@@ -3250,7 +4648,7 @@ pub fn build_league_roster_index(
     games: Vec<Game>,
 ) -> LeagueRosterIndex {
     struct PlayerAcc {
-        clubs: BTreeSet<String>,
+        clubs: BTreeMap<String, usize>,
         games: usize,
         elo: Option<u16>,
         rounds: BTreeSet<u16>,
@@ -3261,16 +4659,31 @@ pub fn build_league_roster_index(
         rounds: BTreeSet<u16>,
     }
 
+    let mut raw_teams: Vec<RawGameTeams> = games.iter().map(extract_raw_game_teams).collect();
+    canonicalize_event_match_teams(&games, &mut raw_teams);
+    let board_rule = infer_board_color_rule(&games, &raw_teams);
+    let game_clubs: Vec<(Option<String>, Option<String>)> = games
+        .iter()
+        .zip(raw_teams.iter())
+        .map(|(game, rt)| match rt {
+            RawGameTeams::Explicit { white, black } => (white.clone(), black.clone()),
+            RawGameTeams::EventMatch { home, away, .. } => {
+                let (w, b) = board_rule.resolve(home, away, parse_game_board_number(game));
+                (Some(w), Some(b))
+            }
+            RawGameTeams::None => (None, None),
+        })
+        .collect();
+
     let mut player_map: BTreeMap<String, PlayerAcc> = BTreeMap::new();
     let mut club_map: BTreeMap<String, ClubAcc> = BTreeMap::new();
     let mut all_rounds = BTreeSet::new();
 
-    for game in &games {
+    for (game, (wc, bc)) in games.iter().zip(game_clubs.iter()) {
         let round = parse_game_round_number(game);
         if let Some(r) = round {
             all_rounds.insert(r);
         }
-        let (wc, bc) = extract_game_clubs(game);
         let sides = [
             (
                 game.white().trim(),
@@ -3286,14 +4699,14 @@ pub fn build_league_roster_index(
         for (pname, club_opt, elo_opt) in sides {
             if !pname.is_empty() && pname != "?" {
                 let acc = player_map.entry(pname.to_string()).or_insert_with(|| PlayerAcc {
-                    clubs: BTreeSet::new(),
+                    clubs: BTreeMap::new(),
                     games: 0,
                     elo: None,
                     rounds: BTreeSet::new(),
                 });
                 acc.games += 1;
                 if let Some(c) = club_opt {
-                    acc.clubs.insert(c.to_string());
+                    *acc.clubs.entry(c.to_string()).or_insert(0) += 1;
                 }
                 if let Some(elo) = elo_opt {
                     acc.elo = Some(acc.elo.map_or(elo, |prev| prev.max(elo)));
@@ -3316,20 +4729,20 @@ pub fn build_league_roster_index(
                 }
             }
         }
-        match (wc, bc) {
-            (Some(w), Some(b)) if w.eq_ignore_ascii_case(&b) => {
-                if let Some(c) = club_map.get_mut(&w) {
+        match (wc.as_deref(), bc.as_deref()) {
+            (Some(w), Some(b)) if w.eq_ignore_ascii_case(b) => {
+                if let Some(c) = club_map.get_mut(w) {
                     c.games += 1;
                 }
             }
             (w_opt, b_opt) => {
                 if let Some(w) = w_opt
-                    && let Some(c) = club_map.get_mut(&w)
+                    && let Some(c) = club_map.get_mut(w)
                 {
                     c.games += 1;
                 }
                 if let Some(b) = b_opt
-                    && let Some(c) = club_map.get_mut(&b)
+                    && let Some(c) = club_map.get_mut(b)
                 {
                     c.games += 1;
                 }
@@ -3339,12 +4752,16 @@ pub fn build_league_roster_index(
 
     let players = player_map
         .into_iter()
-        .map(|(name, acc)| LeaguePlayerEntry {
-            name,
-            clubs: acc.clubs.into_iter().collect(),
-            games: acc.games,
-            elo: acc.elo,
-            rounds: acc.rounds.into_iter().collect(),
+        .map(|(name, acc)| {
+            let mut clubs_vec: Vec<(String, usize)> = acc.clubs.into_iter().collect();
+            clubs_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            LeaguePlayerEntry {
+                name,
+                clubs: clubs_vec.into_iter().map(|(c, _)| c).collect(),
+                games: acc.games,
+                elo: acc.elo,
+                rounds: acc.rounds.into_iter().collect(),
+            }
         })
         .collect();
     let clubs = club_map
@@ -3361,6 +4778,7 @@ pub fn build_league_roster_index(
         source_url,
         title,
         games,
+        game_clubs,
         players,
         clubs,
         rounds: all_rounds.into_iter().collect(),
@@ -3409,7 +4827,11 @@ pub fn filter_roster_game_indices(
                 return Some(idx);
             }
             if !selected_clubs.is_empty() {
-                let (wc, bc) = extract_game_clubs(g);
+                let (wc, bc) = roster
+                    .game_clubs
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| extract_game_clubs(g));
                 if wc.as_deref().is_some_and(|c| selected_clubs.contains(c))
                     || bc.as_deref().is_some_and(|c| selected_clubs.contains(c))
                 {
@@ -3417,12 +4839,19 @@ pub fn filter_roster_game_indices(
                 }
             }
             if !clauses.is_empty() {
+                let (wc, bc) = roster
+                    .game_clubs
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| extract_game_clubs(g));
                 let hay = format!(
-                    "{} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {} {}",
                     w,
                     b,
                     g.header("WhiteTeam").unwrap_or(""),
                     g.header("BlackTeam").unwrap_or(""),
+                    wc.as_deref().unwrap_or(""),
+                    bc.as_deref().unwrap_or(""),
                     g.event(),
                     g.header("Site").unwrap_or(""),
                 )
@@ -3466,6 +4895,1138 @@ pub fn fetch_league_roster_index(pgn_url: &str, title: &str) -> Result<LeagueRos
         title.to_string(),
         games,
     ))
+}
+
+pub fn fetch_league_roster_index_cached(
+    pgn_url: &str,
+    title: &str,
+    season_hint: Option<LeagueSeason>,
+    force_refresh: bool,
+) -> Result<LeagueRosterIndex> {
+    let games = download_raw_league_games_cached(pgn_url, season_hint, force_refresh)?;
+    Ok(build_league_roster_index(
+        pgn_url.to_string(),
+        title.to_string(),
+        games,
+    ))
+}
+
+/// Target action attached to a leaf inside [`LeagueTreeNode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeagueLeafAction {
+    LigaManager {
+        path_prefix: String,
+    },
+    Dsb {
+        season_prefix: String,
+        league_code: String,
+    },
+    ChessResults {
+        bulk_pgn_url: String,
+        tnr: String,
+    },
+    LichessBroadcast {
+        tour_id: String,
+        all_pgn_url: String,
+    },
+    PortalLink {
+        pgn_url: String,
+        initial_round: Option<u16>,
+    },
+}
+
+impl LeagueLeafAction {
+    #[must_use]
+    pub fn favorite_ref(&self) -> (&'static str, String) {
+        match self {
+            Self::LigaManager { path_prefix } => ("ligamanager", path_prefix.clone()),
+            Self::Dsb { league_code, .. } => ("dsb", league_code.clone()),
+            Self::ChessResults { bulk_pgn_url, .. } => ("chess_results", bulk_pgn_url.clone()),
+            Self::LichessBroadcast { all_pgn_url, .. } => ("broadcast", all_pgn_url.clone()),
+            Self::PortalLink { pgn_url, .. } => ("portal", pgn_url.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeagueTreeLeaf {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub full_title: String,
+    pub search_keywords: String,
+    pub action: LeagueLeafAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeagueTreeNode {
+    pub id: String,
+    pub label: String,
+    pub priority: i32,
+    pub children: Vec<LeagueTreeNode>,
+    pub leaves: Vec<LeagueTreeLeaf>,
+}
+
+impl LeagueTreeNode {
+    #[must_use]
+    pub fn leaf_count(&self) -> usize {
+        self.leaves.len()
+            + self
+                .children
+                .iter()
+                .map(Self::leaf_count)
+                .sum::<usize>()
+    }
+
+    #[must_use]
+    pub fn has_sub_branches(&self) -> bool {
+        !self.children.is_empty()
+    }
+
+    pub fn collect_branch_ids(&self, out: &mut Vec<String>) {
+        out.push(self.id.clone());
+        for child in &self.children {
+            child.collect_branch_ids(out);
+        }
+    }
+
+    #[must_use]
+    pub fn all_branch_ids(roots: &[Self]) -> Vec<String> {
+        let mut out = Vec::new();
+        for root in roots {
+            root.collect_branch_ids(&mut out);
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn filter_tree(roots: &[Self], query: &str) -> Vec<Self> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return roots.to_vec();
+        }
+        roots
+            .iter()
+            .filter_map(|node| node.filter_node(&terms, false))
+            .collect()
+    }
+
+    fn filter_node(&self, terms: &[String], ancestor_matched: bool) -> Option<Self> {
+        let branch_matches = ancestor_matched
+            || {
+                let hay = self.label.to_lowercase();
+                terms.iter().all(|t| hay.contains(t))
+            };
+        let children: Vec<Self> = self
+            .children
+            .iter()
+            .filter_map(|c| c.filter_node(terms, branch_matches))
+            .collect();
+        let leaves: Vec<LeagueTreeLeaf> = self
+            .leaves
+            .iter()
+            .filter(|l| {
+                branch_matches || {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        l.label, l.subtitle, l.full_title, l.search_keywords
+                    )
+                    .to_lowercase();
+                    terms.iter().all(|t| hay.contains(t))
+                }
+            })
+            .cloned()
+            .collect();
+        if children.is_empty() && leaves.is_empty() {
+            None
+        } else {
+            Some(Self {
+                id: self.id.clone(),
+                label: self.label.clone(),
+                priority: self.priority,
+                children,
+                leaves,
+            })
+        }
+    }
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            let j0 = j;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na: u64 = a[i0..i].parse().unwrap_or(0);
+            let nb: u64 = b[j0..j].parse().unwrap_or(0);
+            let ord = na.cmp(&nb).then_with(|| (i - i0).cmp(&(j - j0)));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ca = (ab[i] as char).to_ascii_lowercase();
+            let cb = (bb[j] as char).to_ascii_lowercase();
+            let ord = ca.cmp(&cb).then_with(|| ab[i].cmp(&bb[j]));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+fn strip_ligamanager_code(raw: &str) -> (Option<u32>, String) {
+    let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']').trim();
+    let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len >= 3 {
+        let code = trimmed[..digits_len].parse::<u32>().ok();
+        let rest = trimmed[digits_len..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == ':')
+            .trim();
+        let clean = if rest.is_empty() {
+            trimmed.to_string()
+        } else {
+            rest.to_string()
+        };
+        return (code, clean);
+    }
+    (None, trimmed.to_string())
+}
+
+fn ligamanager_bsb_tier(name: &str) -> (&'static str, i32) {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("bundesliga") {
+        ("Bundesliga", 5)
+    } else if lower.contains("oberliga") {
+        ("Oberliga", 10)
+    } else if lower.contains("regionalliga") {
+        ("Regionalliga", 15)
+    } else if lower.contains("landesliga") {
+        ("Landesliga", 20)
+    } else if lower.contains("frauen") || lower.contains("damen") {
+        ("Frauen", 25)
+    } else if lower.contains("jugend") || lower.starts_with("u1") || lower.starts_with("u2") {
+        ("Jugend", 30)
+    } else if lower.contains("pokal") {
+        ("Pokal", 35)
+    } else {
+        ("Weitere Ligen", 40)
+    }
+}
+
+fn bezirk_tier_from_league_name(name: &str) -> (&'static str, i32) {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("oberliga") {
+        ("Oberliga", 5)
+    } else if lower.contains("landesliga") {
+        ("Landesliga", 10)
+    } else if lower.contains("bezirksoberliga") || lower == "bol" {
+        ("Bezirksoberliga", 15)
+    } else if lower.contains("bezirksliga") {
+        ("Bezirksliga", 20)
+    } else if lower.contains("bezirksklasse") {
+        ("Bezirksklasse", 25)
+    } else if lower.contains("kreisliga") {
+        ("Kreisliga", 30)
+    } else if lower.contains("kreisklasse") {
+        ("Kreisklasse", 35)
+    } else if lower.contains("a-klasse") {
+        ("A-Klasse", 40)
+    } else if lower.contains("b-klasse") {
+        ("B-Klasse", 45)
+    } else if lower.contains("c-klasse") {
+        ("C-Klasse", 50)
+    } else if lower.contains("d-klasse") {
+        ("D-Klasse", 55)
+    } else if lower.contains("jugend") || lower.contains("u1") || lower.contains("u2") {
+        ("Jugend", 60)
+    } else if lower.contains("pokal") {
+        ("Pokal", 65)
+    } else {
+        ("Sonstige Ligen", 70)
+    }
+}
+
+fn known_bavarian_bezirk_name(bezirk_code: u32) -> &'static str {
+    match bezirk_code {
+        210 => "Mittelfranken",
+        220 => "Niederbayern",
+        230 => "München",
+        240 => "Oberbayern",
+        250 => "Oberfranken",
+        260 => "Oberpfalz",
+        270 => "Schwaben",
+        280 => "Unterfranken",
+        _ => "Bezirk",
+    }
+}
+
+/// Extract a clean sibling stem + qualifier from a leaf label, e.g.
+/// `Landesliga A` + `Landesliga B` -> stem `Landesliga`,
+/// `2. Bundesliga Ost` + `2. Bundesliga West` -> stem `2. Bundesliga`,
+/// `Kreisliga Nord 1` + `Kreisliga Nord 2` -> stem `Kreisliga Nord`.
+fn split_sibling_stem(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let last = words[words.len() - 1]
+        .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '-' | '–'));
+    let lower_last = last.to_ascii_lowercase();
+    let qualifier_word = |w: &str| -> bool {
+        let wl = w.to_ascii_lowercase();
+        matches!(
+            wl.as_str(),
+            "a" | "b"
+                | "c"
+                | "d"
+                | "e"
+                | "f"
+                | "g"
+                | "h"
+                | "i"
+                | "ii"
+                | "iii"
+                | "iv"
+                | "v"
+                | "vi"
+                | "ost"
+                | "west"
+                | "nord"
+                | "sued"
+                | "süd"
+                | "mitte"
+                | "east"
+                | "north"
+                | "south"
+                | "central"
+                | "center"
+                | "centre"
+                | "nordost"
+                | "nordwest"
+                | "suedost"
+                | "südost"
+                | "suedwest"
+                | "südwest"
+        ) || (wl.len() <= 2 && wl.bytes().all(|b| b.is_ascii_digit()))
+    };
+
+    if qualifier_word(last) {
+        // Check if previous word is `Gruppe` / `Staffel` / `Group` / `Pool` / `Div.` / `Zone`.
+        if words.len() >= 3 {
+            let prev = words[words.len() - 2]
+                .trim_matches(|c: char| matches!(c, '.' | ':' | '-' | '('))
+                .to_ascii_lowercase();
+            if matches!(
+                prev.as_str(),
+                "gruppe" | "gr" | "group" | "groupe" | "grp" | "staffel" | "pool" | "zone" | "div" | "division" | "series" | "serie" | "poule"
+            ) {
+                let stem = words[..words.len() - 2].join(" ");
+                if !stem.is_empty() {
+                    return Some(stem);
+                }
+            }
+        }
+        let stem = words[..words.len() - 1].join(" ");
+        if !stem.is_empty() {
+            return Some(stem);
+        }
+    }
+    let _ = lower_last;
+    None
+}
+
+fn collapse_sibling_stems(node: &mut LeagueTreeNode) {
+    for child in &mut node.children {
+        collapse_sibling_stems(child);
+    }
+    node.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+    if node.leaves.len() < 2 {
+        return;
+    }
+    let mut stem_groups: BTreeMap<String, Vec<LeagueTreeLeaf>> = BTreeMap::new();
+    let mut ungrouped: Vec<LeagueTreeLeaf> = Vec::new();
+    for leaf in std::mem::take(&mut node.leaves) {
+        if let Some(stem) = split_sibling_stem(&leaf.label) {
+            stem_groups.entry(stem).or_default().push(leaf);
+        } else {
+            ungrouped.push(leaf);
+        }
+    }
+    let multi_group = stem_groups.len() > 1 || !ungrouped.is_empty();
+    let node_lower = node.label.to_ascii_lowercase();
+    for (stem, mut group) in stem_groups {
+        let stem_lower = stem.to_ascii_lowercase();
+        let redundant_single_stem =
+            !multi_group && (stem_lower == node_lower || stem_lower.ends_with(&node_lower));
+        if group.len() >= 2 && !redundant_single_stem {
+            group.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+            let child_id = format!("{}/stem:{}", node.id, stem.to_ascii_lowercase());
+            if let Some(existing) = node
+                .children
+                .iter_mut()
+                .find(|c| c.label.eq_ignore_ascii_case(&stem))
+            {
+                existing.leaves.extend(group);
+                existing.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+            } else {
+                node.children.push(LeagueTreeNode {
+                    id: child_id,
+                    label: stem,
+                    priority: 50,
+                    children: Vec::new(),
+                    leaves: group,
+                });
+            }
+        } else {
+            ungrouped.extend(group);
+        }
+    }
+    ungrouped.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+    node.leaves = ungrouped;
+    node.children
+        .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+}
+
+fn promote_singleton_children(node: &mut LeagueTreeNode) {
+    for child in &mut node.children {
+        promote_singleton_children(child);
+    }
+    let mut kept = Vec::with_capacity(node.children.len());
+    for mut child in std::mem::take(&mut node.children) {
+        if child.children.is_empty() && child.leaves.len() == 1 {
+            node.leaves.extend(child.leaves.drain(..));
+        } else {
+            kept.push(child);
+        }
+    }
+    node.children = kept;
+    node.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+    node.children
+        .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+}
+
+/// Build the clean, hierarchical LigaManager Bayern tree:
+/// removes raw `[200 ...]` / `[210 ...]` numeric codes, groups statewide BSB
+/// leagues cleanly (`Oberliga`, `Landesliga`, ...), and nests `Kreise` (`2X1..2X9`)
+/// under their parent `Bezirk` (`2X0`).
+#[must_use]
+pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNode> {
+    let mut bsb_by_tier: BTreeMap<(i32, String), Vec<LigaManagerLeague>> = BTreeMap::new();
+    let mut bezirke: BTreeMap<u32, (String, BTreeMap<Option<u32>, (String, Vec<LigaManagerLeague>)>)> =
+        BTreeMap::new();
+    let mut uncoded_districts: BTreeMap<String, Vec<LigaManagerLeague>> = BTreeMap::new();
+
+    for l in leagues {
+        let (code_opt, clean_district) = strip_ligamanager_code(&l.district);
+        match code_opt {
+            Some(200) => {
+                let (tier, prio) = ligamanager_bsb_tier(&l.name);
+                bsb_by_tier
+                    .entry((prio, tier.to_string()))
+                    .or_default()
+                    .push(l.clone());
+            }
+            Some(code) if (210..=299).contains(&code) => {
+                let bezirk_code = (code / 10) * 10;
+                let entry = bezirke.entry(bezirk_code).or_insert_with(|| {
+                    let b_name = if code == bezirk_code {
+                        clean_district.clone()
+                    } else {
+                        known_bavarian_bezirk_name(bezirk_code).to_string()
+                    };
+                    (b_name, BTreeMap::new())
+                });
+                if code == bezirk_code && !clean_district.is_empty() {
+                    entry.0 = clean_district.clone();
+                }
+                let sub_key = if code == bezirk_code { None } else { Some(code) };
+                let sub_label = if code == bezirk_code {
+                    "Bezirksebene".to_string()
+                } else {
+                    clean_district
+                        .strip_prefix("Kreis ")
+                        .unwrap_or(&clean_district)
+                        .to_string()
+                };
+                let sub = entry.1.entry(sub_key).or_insert_with(|| (sub_label, Vec::new()));
+                sub.1.push(l.clone());
+            }
+            _ => {
+                let key = if clean_district.is_empty() {
+                    "Bayerischer Schachbund".to_string()
+                } else {
+                    clean_district
+                };
+                uncoded_districts.entry(key).or_default().push(l.clone());
+            }
+        }
+    }
+
+    let make_leaf = |l: &LigaManagerLeague, sub: &str| LeagueTreeLeaf {
+        id: format!("lm:{}", l.path_prefix),
+        label: strip_season_from_title(&l.name),
+        subtitle: sub.to_string(),
+        full_title: l.name.clone(),
+        search_keywords: l.teams_searchable.clone(),
+        action: LeagueLeafAction::LigaManager {
+            path_prefix: l.path_prefix.clone(),
+        },
+    };
+
+    let mut roots: Vec<LeagueTreeNode> = Vec::new();
+    for ((prio, tier), items) in bsb_by_tier {
+        let mut node = LeagueTreeNode {
+            id: format!("lm-bsb:{}", tier.to_ascii_lowercase()),
+            label: tier.clone(),
+            priority: prio,
+            children: Vec::new(),
+            leaves: items
+                .iter()
+                .map(|l| make_leaf(l, "Bayerischer Schachbund"))
+                .collect(),
+        };
+        collapse_sibling_stems(&mut node);
+        roots.push(node);
+    }
+
+    for (b_code, (b_name, sub_map)) in bezirke {
+        let mut bezirk_node = LeagueTreeNode {
+            id: format!("lm-bezirk:{b_code}"),
+            label: b_name.clone(),
+            priority: 100 + (b_code as i32),
+            children: Vec::new(),
+            leaves: Vec::new(),
+        };
+        for (sub_code_opt, (sub_label, items)) in sub_map {
+            if sub_code_opt.is_none() {
+                let mut tier_map: BTreeMap<(i32, String), Vec<LigaManagerLeague>> = BTreeMap::new();
+                for l in items {
+                    let (t, p) = bezirk_tier_from_league_name(&l.name);
+                    tier_map.entry((p, t.to_string())).or_default().push(l);
+                }
+                for ((prio, t_label), t_items) in tier_map {
+                    let mut tier_node = LeagueTreeNode {
+                        id: format!("lm-bezirk:{b_code}:{}", t_label.to_ascii_lowercase()),
+                        label: t_label,
+                        priority: prio,
+                        children: Vec::new(),
+                        leaves: t_items.iter().map(|l| make_leaf(l, &b_name)).collect(),
+                    };
+                    collapse_sibling_stems(&mut tier_node);
+                    if tier_node.children.is_empty() && tier_node.leaves.len() == 1 {
+                        bezirk_node.leaves.extend(tier_node.leaves);
+                    } else {
+                        bezirk_node.children.push(tier_node);
+                    }
+                }
+            } else {
+                let mut k_node = LeagueTreeNode {
+                    id: format!(
+                        "lm-kreis:{}:{}",
+                        b_code,
+                        sub_code_opt.unwrap_or(0)
+                    ),
+                    label: format!("Kreis {sub_label}"),
+                    priority: 80 + sub_code_opt.unwrap_or(0) as i32,
+                    children: Vec::new(),
+                    leaves: items.iter().map(|l| make_leaf(l, &sub_label)).collect(),
+                };
+                collapse_sibling_stems(&mut k_node);
+                bezirk_node.children.push(k_node);
+            }
+        }
+        bezirk_node
+            .children
+            .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+        bezirk_node.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+        roots.push(bezirk_node);
+    }
+
+    for (d_name, items) in uncoded_districts {
+        let mut node = LeagueTreeNode {
+            id: format!("lm-dist:{}", d_name.to_ascii_lowercase()),
+            label: d_name.clone(),
+            priority: 500,
+            children: Vec::new(),
+            leaves: items.iter().map(|l| make_leaf(l, &d_name)).collect(),
+        };
+        collapse_sibling_stems(&mut node);
+        roots.push(node);
+    }
+
+    roots.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+    roots
+}
+
+/// Build hierarchical DSB Ergebnisdienst tree (1./2. Bundesliga, Frauen, Oberligen, Regional).
+#[must_use]
+pub fn build_dsb_tree(season_prefix: &str, leagues: &[DsbLeagueEntry]) -> Vec<LeagueTreeNode> {
+    let mut groups: BTreeMap<(i32, &'static str), Vec<&DsbLeagueEntry>> = BTreeMap::new();
+    for l in leagues {
+        let lower = l.name.to_ascii_lowercase();
+        let bucket = if lower.contains("frauen") && lower.contains("bundesliga") {
+            (20, "Frauen-Bundesliga")
+        } else if lower.contains("2.") && lower.contains("bundesliga") {
+            (10, "2. Bundesliga")
+        } else if lower.contains("bundesliga") {
+            (5, "1. Bundesliga")
+        } else if lower.contains("oberliga") {
+            (30, "Oberligen")
+        } else if lower.contains("landesliga")
+            || lower.contains("verbandsliga")
+            || lower.contains("regionalliga")
+        {
+            (40, "Regional- & Landesligen")
+        } else {
+            (50, "Pokal & Weitere")
+        };
+        groups.entry(bucket).or_default().push(l);
+    }
+
+    groups
+        .into_iter()
+        .map(|((prio, title), items)| {
+            let mut node = LeagueTreeNode {
+                id: format!("dsb:{}", title.to_ascii_lowercase()),
+                label: title.to_string(),
+                priority: prio,
+                children: Vec::new(),
+                leaves: items
+                    .into_iter()
+                    .map(|l| LeagueTreeLeaf {
+                        id: format!("dsb:{season_prefix}:{}", l.code),
+                        label: strip_season_from_title(&l.name),
+                        subtitle: String::new(),
+                        full_title: l.name.clone(),
+                        search_keywords: l.code.clone(),
+                        action: LeagueLeafAction::Dsb {
+                            season_prefix: season_prefix.to_string(),
+                            league_code: l.code.clone(),
+                        },
+                    })
+                    .collect(),
+            };
+            collapse_sibling_stems(&mut node);
+            node
+        })
+        .collect()
+}
+
+fn aut_bundesland_and_tier(title: &str) -> (Option<(&'static str, i32)>, (&'static str, i32)) {
+    let lower = title.to_ascii_lowercase();
+    let norm = deunicode::deunicode(title).to_ascii_lowercase();
+
+    // National Austrian leagues check first
+    if norm.contains("1. bundesliga") || norm.contains("1.bundesliga") {
+        if !norm.contains("frauen") && !norm.contains("damen") {
+            return (None, ("1. Bundesliga", 5));
+        }
+    }
+    if norm.contains("2. bundesliga") || norm.contains("2.bundesliga") {
+        if !norm.contains("frauen") && !norm.contains("damen") {
+            return (None, ("2. Bundesliga", 10));
+        }
+    }
+    if (norm.contains("frauen") || norm.contains("damen")) && norm.contains("bundesliga") {
+        return (None, ("Frauenbundesliga", 15));
+    }
+
+    let bundesland = if norm.contains("wien") || norm.contains("wr.") || norm.contains("vienna") {
+        Some(("Wien", 30))
+    } else if norm.contains("niederosterreich")
+        || norm.contains("no ")
+        || norm.starts_with("no ")
+        || norm.contains(" no-")
+        || lower.contains("nö")
+        || norm.contains("industrieviertel")
+        || norm.contains("mostviertel")
+        || norm.contains("waldviertel")
+        || norm.contains("weinviertel")
+    {
+        Some(("Niederösterreich", 31))
+    } else if norm.contains("burgenland") || norm.contains("bgld") {
+        Some(("Burgenland", 32))
+    } else if norm.contains("oberosterreich")
+        || lower.contains("oö")
+        || norm.contains(" oo ")
+        || norm.contains("muhlviertel")
+        || norm.contains("innviertel")
+        || norm.contains("hausruck")
+        || norm.contains("traunviertel")
+    {
+        Some(("Oberösterreich", 33))
+    } else if norm.contains("salzburg")
+        || norm.contains("sbg")
+        || norm.contains("flachgau")
+        || norm.contains("pongau")
+        || norm.contains("pinzgau")
+        || norm.contains("lungau")
+    {
+        Some(("Salzburg", 34))
+    } else if norm.contains("tirol") || norm.contains("innsbruck") {
+        Some(("Tirol", 35))
+    } else if norm.contains("vorarlberg") || norm.contains("vbg") {
+        Some(("Vorarlberg", 36))
+    } else if norm.contains("steiermark")
+        || norm.contains("stmk")
+        || norm.contains("steirische")
+        || norm.contains("graz")
+    {
+        Some(("Steiermark", 37))
+    } else if norm.contains("karnten")
+        || lower.contains("kärnten")
+        || norm.contains("ktn")
+        || norm.contains("klagenfurt")
+        || norm.contains("villach")
+    {
+        Some(("Kärnten", 38))
+    } else {
+        None
+    };
+
+    let tier = if norm.contains("landesliga") || norm.contains("ll ") || norm.ends_with(" ll") {
+        ("Landesliga", 10)
+    } else if norm.contains("regionalliga") {
+        ("Regionalliga", 15)
+    } else if norm.contains("oberliga") {
+        ("Oberliga", 20)
+    } else if norm.contains("unterliga") {
+        ("Unterliga", 25)
+    } else if norm.contains("stadtliga") {
+        ("Stadtliga", 30)
+    } else if norm.contains("gebietsliga") {
+        ("Gebietsliga", 32)
+    } else if norm.contains("bezirksliga") {
+        ("Bezirksliga", 35)
+    } else if norm.contains("kreisliga") {
+        ("Kreisliga", 38)
+    } else if norm.contains("1. klasse") || norm.contains("1.klasse") {
+        ("1. Klasse", 40)
+    } else if norm.contains("2. klasse") || norm.contains("2.klasse") {
+        ("2. Klasse", 42)
+    } else if norm.contains("3. klasse") || norm.contains("3.klasse") {
+        ("3. Klasse", 44)
+    } else if norm.contains("4. klasse") || norm.contains("4.klasse") {
+        ("4. Klasse", 46)
+    } else if norm.contains("jugend")
+        || norm.contains("schuler")
+        || norm.contains("u1")
+        || norm.contains("u2")
+        || norm.contains("nachwuchs")
+    {
+        ("Jugend", 60)
+    } else if norm.contains("cup") || norm.contains("pokal") {
+        ("Cup & Pokal", 70)
+    } else if bundesland.is_none()
+        && (norm.contains("staatsmeisterschaft")
+            || norm.contains("oesb")
+            || norm.contains("österreichische")
+            || norm.contains("osterreichische")
+            || norm.contains("bundes"))
+    {
+        ("Staatsmeisterschaft & Bundesebene", 18)
+    } else if bundesland.is_some() {
+        ("Weitere Landesbewerbe", 80)
+    } else {
+        ("Opens & Turniere", 90)
+    };
+
+    (bundesland, tier)
+}
+
+fn generic_tier_for_country(fed: &str, title: &str) -> (&'static str, i32) {
+    let norm = deunicode::deunicode(title).to_ascii_lowercase();
+    let fed_upper = fed.trim().to_ascii_uppercase();
+    if fed_upper == "SUI" {
+        if norm.contains("nationalliga a") || norm.contains("nla") {
+            return ("Nationalliga A", 5);
+        }
+        if norm.contains("nationalliga b") || norm.contains("nlb") {
+            return ("Nationalliga B", 10);
+        }
+        if norm.contains("1. liga") || norm.contains("1.liga") {
+            return ("1. Liga", 15);
+        }
+        if norm.contains("2. liga") || norm.contains("2.liga") {
+            return ("2. Liga", 20);
+        }
+        if norm.contains("3. liga") || norm.contains("3.liga") {
+            return ("3. Liga", 25);
+        }
+        if norm.contains("sgm") || norm.contains("bundesliga") {
+            return ("SGM (Gruppenmeisterschaft)", 28);
+        }
+    }
+    if norm.contains("extraliga")
+        || norm.contains("ekstraliga")
+        || norm.contains("superliga")
+        || norm.contains("superleague")
+        || norm.contains("meesterklasse")
+        || norm.contains("top 16")
+        || norm.contains("top16")
+        || norm.contains("elitserien")
+        || norm.contains("eliteserien")
+        || norm.contains("premijer")
+        || norm.contains("1. bundesliga")
+        || norm.contains("division 1")
+        || norm.contains("div. 1")
+        || norm.contains("division a")
+        || norm.contains("nationale 1")
+        || norm.contains("serie a")
+        || norm.contains("premier")
+    {
+        return ("Top Division", 5);
+    }
+    if norm.contains("2. bundesliga")
+        || norm.contains("1. liga")
+        || norm.contains("i liga")
+        || norm.contains("i. liga")
+        || norm.contains("prva liga")
+        || norm.contains("nationale 2")
+        || norm.contains("1e klasse")
+        || norm.contains("division 2")
+        || norm.contains("div. 2")
+        || norm.contains("division b")
+        || norm.contains("serie b")
+    {
+        return ("2nd Division", 15);
+    }
+    if norm.contains("2. liga")
+        || norm.contains("ii liga")
+        || norm.contains("ii. liga")
+        || norm.contains("druga liga")
+        || norm.contains("oberliga")
+        || norm.contains("nationale 3")
+        || norm.contains("2e klasse")
+        || norm.contains("division 3")
+        || norm.contains("div. 3")
+    {
+        return ("3rd Division & Regional", 25);
+    }
+    if norm.contains("women")
+        || norm.contains("frauen")
+        || norm.contains("damen")
+        || norm.contains("feminin")
+        || norm.contains("femenin")
+        || norm.contains("kobiety")
+    {
+        return ("Women", 35);
+    }
+    if norm.contains("junior")
+        || norm.contains("youth")
+        || norm.contains("jugend")
+        || norm.contains("u1")
+        || norm.contains("u2")
+        || norm.contains("cadets")
+    {
+        return ("Youth & Junior", 45);
+    }
+    if norm.contains("cup") || norm.contains("pokal") || norm.contains("copa") || norm.contains("coupe")
+    {
+        return ("Cup", 55);
+    }
+    if norm.contains("championship")
+        || norm.contains("meisterschaft")
+        || norm.contains("campeonato")
+        || norm.contains("mistrzostwa")
+        || norm.contains("championnat")
+    {
+        return ("Championships", 60);
+    }
+    ("Leagues & Opens", 80)
+}
+
+fn make_cr_leaf(t: &ChessResultsTournament) -> LeagueTreeLeaf {
+    let clean = strip_season_from_title(&t.title);
+    let mut parts = Vec::new();
+    if !t.start_date.is_empty() {
+        parts.push(t.start_date.clone());
+    }
+    if !t.last_update.is_empty() {
+        parts.push(format!("upd {}", t.last_update));
+    }
+    LeagueTreeLeaf {
+        id: format!("cr:{}", t.tnr),
+        label: clean,
+        subtitle: parts.join(" · "),
+        full_title: t.title.clone(),
+        search_keywords: format!("{} {}", t.fed, t.tnr),
+        action: LeagueLeafAction::ChessResults {
+            bulk_pgn_url: t.bulk_pgn_url.clone(),
+            tnr: t.tnr.clone(),
+        },
+    }
+}
+
+/// Build a hierarchical league tree for any Chess-Results federation.
+/// Austria (`AUT`) gets national tiers (`1. Bundesliga`, `2. Bundesliga -> Ost/Mitte/West`,
+/// `Frauenbundesliga`, `Staatsmeisterschaft`) plus all 9 `Bundesländer` subdivided into
+/// inner tiers & sibling stems (e.g. `Landesliga -> Landesliga A & B`); all other
+/// countries receive national-tier classification plus sibling-stem auto-grouping.
+#[must_use]
+pub fn build_chess_results_tree(
+    fed: &str,
+    items: &[ChessResultsTournament],
+) -> Vec<LeagueTreeNode> {
+    let fed_upper = fed.trim().to_ascii_uppercase();
+    if fed_upper == "AUT" {
+        let mut national: BTreeMap<(i32, &'static str), Vec<&ChessResultsTournament>> =
+            BTreeMap::new();
+        let mut by_land: BTreeMap<
+            (i32, &'static str),
+            BTreeMap<(i32, &'static str), Vec<&ChessResultsTournament>>,
+        > = BTreeMap::new();
+
+        for item in items {
+            let (land_opt, (tier_label, tier_prio)) = aut_bundesland_and_tier(&item.title);
+            if let Some((land_name, land_prio)) = land_opt {
+                by_land
+                    .entry((land_prio, land_name))
+                    .or_default()
+                    .entry((tier_prio, tier_label))
+                    .or_default()
+                    .push(item);
+            } else {
+                national
+                    .entry((tier_prio, tier_label))
+                    .or_default()
+                    .push(item);
+            }
+        }
+
+        let mut roots = Vec::new();
+        for ((prio, label), list) in national {
+            let mut node = LeagueTreeNode {
+                id: format!("aut-nat:{}", label.to_ascii_lowercase()),
+                label: label.to_string(),
+                priority: prio,
+                children: Vec::new(),
+                leaves: list.into_iter().map(make_cr_leaf).collect(),
+            };
+            collapse_sibling_stems(&mut node);
+            roots.push(node);
+        }
+
+        for ((land_prio, land_name), tier_map) in by_land {
+            let mut land_node = LeagueTreeNode {
+                id: format!("aut-bl:{}", land_name.to_ascii_lowercase()),
+                label: land_name.to_string(),
+                priority: land_prio,
+                children: Vec::new(),
+                leaves: Vec::new(),
+            };
+            for ((t_prio, t_label), list) in tier_map {
+                let mut tier_node = LeagueTreeNode {
+                    id: format!(
+                        "aut-bl:{}:{}",
+                        land_name.to_ascii_lowercase(),
+                        t_label.to_ascii_lowercase()
+                    ),
+                    label: t_label.to_string(),
+                    priority: t_prio,
+                    children: Vec::new(),
+                    leaves: list.into_iter().map(make_cr_leaf).collect(),
+                };
+                collapse_sibling_stems(&mut tier_node);
+                land_node.children.push(tier_node);
+            }
+            promote_singleton_children(&mut land_node);
+            roots.push(land_node);
+        }
+        roots.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+        return roots;
+    }
+
+    let mut tiers: BTreeMap<(i32, &'static str), Vec<&ChessResultsTournament>> = BTreeMap::new();
+    for item in items {
+        let (tier_label, prio) = generic_tier_for_country(&fed_upper, &item.title);
+        tiers.entry((prio, tier_label)).or_default().push(item);
+    }
+
+    tiers
+        .into_iter()
+        .map(|((prio, label), list)| {
+            let mut node = LeagueTreeNode {
+                id: format!("cr-tier:{fed_upper}:{}", label.to_ascii_lowercase()),
+                label: label.to_string(),
+                priority: prio,
+                children: Vec::new(),
+                leaves: list.into_iter().map(make_cr_leaf).collect(),
+            };
+            collapse_sibling_stems(&mut node);
+            node
+        })
+        .collect()
+}
+
+/// Build a clean hierarchical tree for Lichess Broadcast tours, optionally filtered by season.
+#[must_use]
+pub fn build_broadcast_tree_for_season(
+    tours: &[LichessBroadcastTour],
+    season: LeagueSeason,
+) -> Vec<LeagueTreeNode> {
+    let target_start = season.effective_start_year();
+    let mut live_or_upcoming = Vec::new();
+    let mut completed = Vec::new();
+    for tour in tours {
+        if let Some(target_y) = target_start
+            && let Some(LeagueSeason::Split(tour_y)) = tour.inferred_season()
+            && tour_y != target_y
+        {
+            continue;
+        }
+        let is_live = tour.rounds.iter().any(|r| r.ongoing);
+        let subtitle = match (&tour.location, &tour.info) {
+            (Some(loc), Some(info)) => format!("{loc} · {info}"),
+            (Some(loc), None) => loc.clone(),
+            (None, Some(info)) => info.clone(),
+            (None, None) => String::new(),
+        };
+        let label = if target_start.is_none() {
+            tour.name.clone()
+        } else {
+            strip_season_from_title(&tour.name)
+        };
+        let leaf = LeagueTreeLeaf {
+            id: format!("bc:{}", tour.id),
+            label,
+            subtitle,
+            full_title: tour.name.clone(),
+            search_keywords: tour.location.clone().unwrap_or_default(),
+            action: LeagueLeafAction::LichessBroadcast {
+                tour_id: tour.id.clone(),
+                all_pgn_url: tour.all_pgn_url.clone(),
+            },
+        };
+        if is_live {
+            live_or_upcoming.push(leaf);
+        } else {
+            completed.push(leaf);
+        }
+    }
+    let mut out = Vec::new();
+    if !live_or_upcoming.is_empty() {
+        out.push(LeagueTreeNode {
+            id: "bc:live".to_string(),
+            label: "Live now".to_string(),
+            priority: 5,
+            children: Vec::new(),
+            leaves: live_or_upcoming,
+        });
+    }
+    if !completed.is_empty() {
+        let mut node = LeagueTreeNode {
+            id: "bc:tours".to_string(),
+            label: "Broadcasts & Leagues".to_string(),
+            priority: 10,
+            children: Vec::new(),
+            leaves: completed,
+        };
+        collapse_sibling_stems(&mut node);
+        out.push(node);
+    }
+    out
+}
+
+/// Build a clean hierarchical tree for Lichess Broadcast tours (all seasons).
+#[must_use]
+pub fn build_broadcast_tree(tours: &[LichessBroadcastTour]) -> Vec<LeagueTreeNode> {
+    build_broadcast_tree_for_season(tours, LeagueSeason::All)
+}
+
+/// Build a clean hierarchical tree for scanned regional HTML portal PGN links,
+/// filtering 4NCL season links when a specific `LeagueSeason` is selected.
+#[must_use]
+pub fn build_portal_tree_for_season(
+    links: &[DiscoveredPgnLink],
+    season: LeagueSeason,
+) -> Vec<LeagueTreeNode> {
+    let target_start = season.effective_start_year();
+    let has_season_tags = links
+        .iter()
+        .any(|l| detect_split_season_in_text(&l.source_label).is_some());
+    let mut groups: BTreeMap<String, Vec<LeagueTreeLeaf>> = BTreeMap::new();
+    for link in links {
+        if has_season_tags
+            && let Some(target_y) = target_start
+            && let Some(link_y) = detect_split_season_in_text(&link.source_label)
+            && link_y != target_y
+        {
+            continue;
+        }
+        let cat = if link.source_label.trim().is_empty() {
+            "PGN Links".to_string()
+        } else if has_season_tags && detect_split_season_in_text(&link.source_label).is_some() {
+            if target_start.is_some() {
+                "4NCL Divisions".to_string()
+            } else {
+                format!("Season {}", link.source_label)
+            }
+        } else {
+            link.source_label.clone()
+        };
+        let label = if target_start.is_none() && has_season_tags {
+            link.title.clone()
+        } else {
+            strip_season_from_title(&link.title)
+        };
+        groups.entry(cat).or_default().push(LeagueTreeLeaf {
+            id: format!("portal:{}", link.pgn_url),
+            label,
+            subtitle: if has_season_tags {
+                String::new()
+            } else {
+                link.source_label.clone()
+            },
+            full_title: link.title.clone(),
+            search_keywords: link.pgn_url.clone(),
+            action: LeagueLeafAction::PortalLink {
+                pgn_url: link.pgn_url.clone(),
+                initial_round: link.initial_round,
+            },
+        });
+    }
+    groups
+        .into_iter()
+        .map(|(label, leaves)| {
+            let mut node = LeagueTreeNode {
+                id: format!("portal-cat:{}", label.to_ascii_lowercase()),
+                label,
+                priority: 10,
+                children: Vec::new(),
+                leaves,
+            };
+            if !has_season_tags {
+                collapse_sibling_stems(&mut node);
+            }
+            node
+        })
+        .collect()
+}
+
+/// Build a clean hierarchical tree for scanned regional HTML portal PGN links.
+#[must_use]
+pub fn build_portal_tree(links: &[DiscoveredPgnLink]) -> Vec<LeagueTreeNode> {
+    build_portal_tree_for_season(links, LeagueSeason::All)
 }
 
 #[cfg(test)]
@@ -3650,6 +6211,13 @@ mod provider_portal_tests {
     #[test]
     fn catalog_filters_regional_and_international_providers() {
         let all = filter_providers("");
+        assert_eq!(
+            all.iter()
+                .find(|p| p.country_code == "GER")
+                .map(|p| p.id),
+            Some("dsb-ergebnisdienst"),
+            "Germany should lead with national DSB Ergebnisdienst, not regional Bavaria"
+        );
         assert!(all.iter().any(|p| p.id == "ligamanager-bayern"));
         assert!(all.iter().any(|p| p.id == "dsb-ergebnisdienst"));
         assert!(all.iter().any(|p| p.id == "lichess-broadcasts"));
@@ -3661,11 +6229,162 @@ mod provider_portal_tests {
 
         let bundesliga = filter_providers("bundesliga");
         assert!(bundesliga.iter().any(|p| p.id == "dsb-ergebnisdienst"));
-        assert!(bundesliga.iter().any(|p| p.id == "schachbundesliga"));
 
         let austria = filter_providers("austria");
         assert!(austria.iter().any(|p| p.id == "chess-results-aut"));
         assert!(!all.iter().any(|p| p.url.contains("chess.at")));
+
+        // Countries with no published league PGNs must not clutter the catalog.
+        for empty_cc in ["BEL", "SCO", "WLS", "IRL", "LIE", "LUX", "FIN"] {
+            assert!(
+                !all.iter().any(|p| p.country_code == empty_cc),
+                "unexpected country without PGN leagues: {empty_cc}"
+            );
+        }
+
+        let countries: BTreeSet<&str> = all
+            .iter()
+            .filter(|p| !p.country_code.is_empty())
+            .map(|p| p.country_code)
+            .collect();
+        assert!(
+            countries.len() >= 25,
+            "expected >= 25 verified country federations, got {}",
+            countries.len()
+        );
+    }
+
+    #[test]
+    fn season_helper_strips_years_filters_tournaments_and_computes_bounds() {
+        let cur = current_split_season_start_year();
+        assert!(cur >= 2024);
+        let past = LeagueSeason::Split(2023);
+        assert_eq!(past.label(), "2023/24");
+        assert_eq!(past.ligamanager_slug().as_deref(), Some("2023-2024"));
+        assert_eq!(
+            past.cr_date_bounds(),
+            Some(("2023-07-01".to_string(), "2024-08-31".to_string()))
+        );
+        assert!(past.matches_tournament("2023/10/14", "2024/03/22", "1. Bundesliga 2023/2024"));
+        assert!(!past.matches_tournament("2025/10/14", "2026/03/22", "1. Bundesliga 2025/2026"));
+
+        assert_eq!(strip_season_from_title("1. BUNDESLIGA AUT 2026/2027"), "1. BUNDESLIGA AUT");
+        assert_eq!(strip_season_from_title("Oberliga Saison 2025/26"), "Oberliga");
+        assert_eq!(
+            LeagueSeason::from_storage_key(&LeagueSeason::Split(2024).storage_key()),
+            LeagueSeason::Split(2024)
+        );
+    }
+
+    #[test]
+    fn austria_tree_groups_national_bundesliga_and_all_bundeslaender_hierarchically() {
+        let cr_item = |tnr: &str, title: &str| ChessResultsTournament {
+            tnr: tnr.to_string(),
+            title: title.to_string(),
+            fed: "AUT".to_string(),
+            last_update: "1d".to_string(),
+            start_date: "2025/10/01".to_string(),
+            end_date: "2026/04/01".to_string(),
+            bulk_pgn_url: format!("brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr={tnr}"),
+        };
+        let items = vec![
+            cr_item("1", "1. Bundesliga AUT 2025/2026"),
+            cr_item("2", "2. Bundesliga Ost 2025/2026"),
+            cr_item("3", "2. Bundesliga Mitte 2025/2026"),
+            cr_item("4", "2. Bundesliga West 2025/2026"),
+            cr_item("5", "Wiener Landesliga A 2025/2026"),
+            cr_item("6", "Wiener Landesliga B 2025/2026"),
+            cr_item("7", "Wiener 1. Klasse A 2025/2026"),
+            cr_item("8", "NÖ Landesliga 2025/2026"),
+            cr_item("9", "Steirische Landesliga 2025/2026"),
+        ];
+        let tree = build_chess_results_tree("AUT", &items);
+        let top_labels: Vec<&str> = tree.iter().map(|n| n.label.as_str()).collect();
+        assert!(top_labels.contains(&"1. Bundesliga"));
+        assert!(top_labels.contains(&"2. Bundesliga"));
+        assert!(top_labels.contains(&"Wien"));
+        assert!(top_labels.contains(&"Niederösterreich"));
+        assert!(top_labels.contains(&"Steiermark"));
+
+        let bl2 = tree.iter().find(|n| n.label == "2. Bundesliga").unwrap();
+        assert_eq!(bl2.leaf_count(), 3);
+
+        let wien = tree.iter().find(|n| n.label == "Wien").unwrap();
+        let ll = wien.children.iter().find(|n| n.label == "Landesliga").unwrap();
+        assert_eq!(ll.leaves.len(), 2);
+        let mut branch_ids = Vec::new();
+        wien.collect_branch_ids(&mut branch_ids);
+        assert!(branch_ids.contains(&wien.id));
+        assert!(branch_ids.contains(&ll.id));
+    }
+
+    #[test]
+    fn ligamanager_tree_strips_numeric_codes_and_nests_kreise_under_bezirke() {
+        let lm_items = vec![
+            LigaManagerLeague {
+                district: "200 Bayerischer Schachbund e.V.".to_string(),
+                name: "Oberliga".to_string(),
+                path_prefix: "/bsb/2025-2026/oberliga".to_string(),
+                teams_searchable: "SC Erlangen 1 SK Passau 1".to_string(),
+            },
+            LigaManagerLeague {
+                district: "210 Mittelfranken".to_string(),
+                name: "Bezirksliga 1".to_string(),
+                path_prefix: "/mfr/2025-2026/bl1".to_string(),
+                teams_searchable: String::new(),
+            },
+            LigaManagerLeague {
+                district: "211 Kreis Mittelfranken-Nord".to_string(),
+                name: "Kreisliga A".to_string(),
+                path_prefix: "/mfrn/2025-2026/kla".to_string(),
+                teams_searchable: String::new(),
+            },
+        ];
+        let tree = build_ligamanager_tree(&lm_items);
+        let oberliga = tree.iter().find(|n| n.label == "Oberliga").expect("clean Oberliga node");
+        assert_eq!(oberliga.leaves[0].label, "Oberliga");
+        assert!(!tree.iter().any(|n| n.label.contains("200")));
+        let mfr = tree.iter().find(|n| n.label == "Mittelfranken").expect("clean Mittelfranken");
+        assert!(mfr.children.iter().any(|c| c.label.contains("Mittelfranken-Nord")));
+        let by_club = LeagueTreeNode::filter_tree(&tree, "Erlangen");
+        assert_eq!(by_club.len(), 1);
+        assert_eq!(by_club[0].label, "Oberliga");
+    }
+
+    #[test]
+    fn non_dach_countries_group_tiers_and_collapse_sibling_stems() {
+        let cr = |tnr: &str, fed: &str, title: &str| ChessResultsTournament {
+            tnr: tnr.to_string(),
+            title: title.to_string(),
+            fed: fed.to_string(),
+            last_update: String::new(),
+            start_date: "2025/10/01".to_string(),
+            end_date: "2026/05/01".to_string(),
+            bulk_pgn_url: format!("brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr={tnr}"),
+        };
+        let sui = build_chess_results_tree(
+            "SUI",
+            &[
+                cr("10", "SUI", "SMM Nationalliga A 2025"),
+                cr("11", "SUI", "SMM Nationalliga B Ost 2025"),
+                cr("12", "SUI", "SMM Nationalliga B West 2025"),
+            ],
+        );
+        assert!(sui.iter().any(|n| n.label == "Nationalliga A"));
+        let nlb = sui.iter().find(|n| n.label == "Nationalliga B").unwrap();
+        assert_eq!(nlb.leaf_count(), 2);
+
+        let fra = build_chess_results_tree(
+            "FRA",
+            &[
+                cr("20", "FRA", "Nationale 1 Groupe A 2025/2026"),
+                cr("21", "FRA", "Nationale 1 Groupe B 2025/2026"),
+            ],
+        );
+        let top = fra.iter().find(|n| n.label == "Top Division").unwrap();
+        assert_eq!(top.children.len(), 1);
+        assert_eq!(top.children[0].label, "Nationale 1");
+        assert_eq!(top.children[0].leaves.len(), 2);
     }
 
     #[test]
@@ -4207,5 +6926,414 @@ mod provider_portal_tests {
             println!("PGN Mentor sample '{}': {} games", sample_zip.title, m_total);
             assert!(m_total > 0);
         }
+    }
+
+    #[test]
+    fn parses_dsb_real_selected_option_and_strips_dsb_club_prefixes() {
+        let html = r#"<html><body>
+            <h2>Ligen: 2026/27</h2>
+            <select name="auswahl_liga" id="auswahl_liga">
+              <option value="bedh.php?liga=bl">Bundesliga</option>
+              <option value="bedh.php?liga=olob" selected="selected">2. Oberliga Ost A</option>
+            </select>
+            <p><a href="./pgn/olob2627.pgn?v=1796224086">Download der Partien (PGN)</a> - letzte Änderung 02.12.26 16:08</p>
+            <p>Ligen: Mannschaft</p>
+        </body></html>"#;
+        let pgn = parse_dsb_league_pgn(html, "").unwrap();
+        assert_eq!(pgn.league_name, "2. Oberliga Ost A");
+        assert_eq!(
+            pgn.last_modified.as_deref(),
+            Some("letzte Änderung 02.12.26 16:08")
+        );
+
+        let game_str = r#"[Event "OLOB 2627 SK Dessau 93 - SG 1871 Löberitz"]
+[White "Mierins, Emils Janis"]
+[Black "Becker, Michael"]
+[Result "1-0"]
+
+1. e4 c5 1-0
+
+[Event "BL 2627 SC 1957 Bad Königshofen - OSG Baden-Baden"]
+[White "A"]
+[Black "B"]
+[Result "1/2-1/2"]
+
+1. d4 d5 1/2-1/2
+"#;
+        let games = parse_pgn(game_str.as_bytes()).unwrap();
+        assert_eq!(
+            extract_game_clubs(&games[0]),
+            (Some("SK Dessau 93".to_string()), Some("SG 1871 Löberitz".to_string()))
+        );
+        assert_eq!(
+            extract_game_clubs(&games[1]),
+            (
+                Some("SC 1957 Bad Königshofen".to_string()),
+                Some("OSG Baden-Baden".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn broadcast_season_filtering_separates_smm_and_meesterklasse_years() {
+        let tours = vec![
+            LichessBroadcastTour {
+                id: "smm26".into(),
+                name: "Swiss National League A 2026 (SMM NLA)".into(),
+                location: None,
+                info: None,
+                dates: vec![1_773_576_900_000, 1_791_710_100_000], // Mar–Oct 2026
+                all_pgn_url: "https://lichess.org/api/broadcast/smm26.pgn".into(),
+                rounds: vec![],
+            },
+            LichessBroadcastTour {
+                id: "smm23".into(),
+                name: "SMM Nationalliga 2023 NLA".into(),
+                location: None,
+                info: None,
+                dates: vec![1_681_641_000_000, 1_697_360_400_000], // Apr–Oct 2023
+                all_pgn_url: "https://lichess.org/api/broadcast/smm23.pgn".into(),
+                rounds: vec![],
+            },
+            LichessBroadcastTour {
+                id: "nl26".into(),
+                name: "Dutch Meesterklasse 2026-2027".into(),
+                location: None,
+                info: None,
+                dates: vec![1_789_815_600_000, 1_807_959_600_000],
+                all_pgn_url: "https://lichess.org/api/broadcast/nl26.pgn".into(),
+                rounds: vec![],
+            },
+            LichessBroadcastTour {
+                id: "nl25".into(),
+                name: "Dutch Meesterklasse 2025/26".into(),
+                location: None,
+                info: None,
+                dates: vec![1_758_366_000_000, 1_775_905_200_000],
+                all_pgn_url: "https://lichess.org/api/broadcast/nl25.pgn".into(),
+                rounds: vec![],
+            },
+        ];
+        assert_eq!(tours[0].inferred_season(), Some(LeagueSeason::Split(2026)));
+        assert_eq!(tours[1].inferred_season(), Some(LeagueSeason::Split(2023)));
+        assert_eq!(tours[2].inferred_season(), Some(LeagueSeason::Split(2026)));
+        assert_eq!(tours[3].inferred_season(), Some(LeagueSeason::Split(2025)));
+
+        let tree_26 = build_broadcast_tree_for_season(&tours, LeagueSeason::Split(2026));
+        let titles_26: Vec<&str> = tree_26
+            .iter()
+            .flat_map(|n| n.leaves.iter().map(|l| l.full_title.as_str()))
+            .collect();
+        assert_eq!(
+            titles_26,
+            vec![
+                "Dutch Meesterklasse 2026-2027",
+                "Swiss National League A 2026 (SMM NLA)",
+            ]
+        );
+
+        let tree_all = build_broadcast_tree_for_season(&tours, LeagueSeason::All);
+        let labels_all: Vec<&str> = tree_all
+            .iter()
+            .flat_map(|n| {
+                n.leaves
+                    .iter()
+                    .chain(n.children.iter().flat_map(|c| c.leaves.iter()))
+                    .map(|l| l.label.as_str())
+            })
+            .collect();
+        assert!(labels_all.contains(&"Dutch Meesterklasse 2026-2027"));
+        assert!(labels_all.contains(&"Dutch Meesterklasse 2025/26"));
+    }
+
+    #[test]
+    fn parses_4ncl_pgn_archive_seasons_and_divisions() {
+        let html = r#"<html><body>
+            <a href="https://www.4ncl.co.uk/pgn/2627/otb/4NCLotb2627all.pgn">All</a>
+            <a href="https://www.4ncl.co.uk/replay/2627/otb/div1.htm">Div 1</a>
+            <a href="https://www.4ncl.co.uk/replay/2627/otb/div2.htm">Div 2</a>
+            <a href="https://www.4ncl.co.uk/pgn/2526/otb/4NCLotb2526all.pgn">All 25/26</a>
+            <a href="https://www.4ncl.co.uk/replay/2526/otb/div1.htm">Div 1</a>
+        </body></html>"#;
+        let links = parse_4ncl_pgn_archive(html, "https://4ncl.co.uk/pgn-replay.htm");
+        assert!(links.iter().any(|l| l.title.contains("All Divisions (2026/27)")));
+        assert!(links.iter().any(|l| {
+            l.pgn_url == "brett-4ncl-div:https://www.4ncl.co.uk/pgn/2627/otb/4NCLotb2627all.pgn#4NCL Division One"
+        }));
+        let seasons = available_4ncl_seasons(&links);
+        assert!(seasons.contains(&LeagueSeason::Split(2025)));
+        assert!(seasons.contains(&LeagueSeason::All));
+
+        let tree_25 = build_portal_tree_for_season(&links, LeagueSeason::Split(2025));
+        assert_eq!(tree_25.len(), 1);
+        assert!(tree_25[0]
+            .leaves
+            .iter()
+            .all(|l| l.full_title.contains("2025/26")));
+    }
+
+    #[test]
+    fn clear_ephemeral_pgn_cache_removes_pgn_and_tmp_only() {
+        let dir = league_cache_dir();
+        let _ = fs::create_dir_all(&dir);
+        let pgn_path = dir.join("test_ephemeral_cleanup.pgn");
+        let tmp_path = dir.join("test_ephemeral.tmp.999");
+        let json_path = dir.join("test_ephemeral_dir.json");
+        fs::write(&pgn_path, b"[Event \"Test\"]\n1. e4 e5 *\n").unwrap();
+        fs::write(&tmp_path, b"tmp").unwrap();
+        fs::write(&json_path, b"{}").unwrap();
+        clear_ephemeral_pgn_cache();
+        assert!(!pgn_path.exists());
+        assert!(!tmp_path.exists());
+        assert!(json_path.exists());
+        let _ = fs::remove_file(&json_path);
+    }
+
+    #[test]
+    #[ignore = "live network catalog verification"]
+    fn live_verify_league_catalog() {
+        // 1. Germany DSB
+        let dsb_dir = fetch_dsb_directory("").expect("DSB directory");
+        assert!(!dsb_dir.leagues.is_empty());
+        let dsb_pgn = fetch_dsb_league_pgn("", "olob").expect("DSB olob");
+        assert_eq!(dsb_pgn.league_name, "2. Oberliga Ost A");
+        let dsb_games = download_raw_league_games_cached(&dsb_pgn.pgn_url, None, true).expect("DSB PGN");
+        assert!(!dsb_games.is_empty());
+        println!("VERIFIED DSB olob: {} ({} games)", dsb_pgn.league_name, dsb_games.len());
+
+        // 2. Germany LigaManager Bayern
+        let lm_dir = fetch_ligamanager_directory(None).expect("LM directory");
+        let ol = lm_dir
+            .leagues
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case("Oberliga"))
+            .expect("LM Oberliga");
+        let lm_dl = fetch_ligamanager_downloads(&ol.path_prefix).expect("LM downloads");
+        let lm_url = lm_dl.all_pgn_url.as_deref().unwrap();
+        let lm_games = download_raw_league_games_cached(lm_url, None, true).expect("LM PGN");
+        assert!(!lm_games.is_empty());
+        println!("VERIFIED LigaManager Oberliga: {} games", lm_games.len());
+
+        // 3. UK 4NCL archive + Division 1 filter
+        let ncl = fetch_portal_pgn_links("https://4ncl.co.uk/pgn-replay.htm").expect("4NCL archive");
+        assert!(ncl.len() >= 6, "expected >= 6 4NCL season/division links, got {}", ncl.len());
+        let div1 = ncl
+            .iter()
+            .find(|l| l.title.contains("Division 1") && l.source_label == "2026/27")
+            .expect("4NCL Div 1 2026/27");
+        let div1_games = download_raw_league_games_cached(&div1.pgn_url, None, true).expect("4NCL Div 1 PGN");
+        assert!(!div1_games.is_empty());
+        println!("VERIFIED 4NCL Div 1 (2026/27): {} games", div1_games.len());
+
+        // 4. Lichess Broadcast national leagues
+        for p in PROVIDER_CATALOG
+            .iter()
+            .filter(|p| p.kind == ProviderKind::LichessBroadcast && p.default_query.is_some())
+        {
+            let q = p.default_query.unwrap();
+            let tours = fetch_lichess_broadcasts(30, Some(q)).unwrap_or_else(|e| {
+                panic!("Lichess broadcast '{}' ({q}) failed: {e}", p.id);
+            });
+            assert!(!tours.is_empty(), "Lichess broadcast '{}' ({q}) returned 0 tours", p.id);
+            println!("VERIFIED Lichess '{}': {} tours (first: {})", p.id, tours.len(), tours[0].name);
+        }
+
+        // 5. Chess-Results country portals (spot-check every region)
+        for p in PROVIDER_CATALOG
+            .iter()
+            .filter(|p| p.kind == ProviderKind::ChessResultsFederation && !p.country_code.is_empty())
+        {
+            let (fed, ttype) = parse_cr_default_query(p.default_query);
+            let list = fetch_chess_results_tournaments_for_season(
+                &fed,
+                ttype,
+                true,
+                "",
+                LeagueSeason::Current,
+                "1",
+                true,
+            )
+            .unwrap_or_else(|e| panic!("CR '{}' ({fed}) failed: {e}", p.id));
+            println!(
+                "CHECKED CR '{}' ({fed}): {} tournaments (sample: {:?})",
+                p.id,
+                list.len(),
+                list.first().map(|t| &t.title)
+            );
+        }
+        clear_ephemeral_pgn_cache();
+    }
+
+    #[test]
+    fn canonicalizes_truncated_dsb_clubs_and_infers_alternating_board_colors() {
+        let pgn = r#"[Event "BL 2627 SV Erkenschwick 1923 - FC St. Pauli"]
+[Round "1.1"]
+[White "Baidetskyi, Valentin"]
+[Black "Erk, Player One"]
+[Result "1/2-1/2"]
+
+1. e4 e5 1/2-1/2
+
+[Event "BL 2627 SV Erkenschwick 1923 - FC St. Pauli"]
+[Round "1.2"]
+[White "Erk, Player Two"]
+[Black "Eljanov, Pavel"]
+[Result "0-1"]
+
+1. d4 d5 0-1
+
+[Event "BL 2627 SC Viernheim - SV Erkenschwick 1"]
+[Round "2.1"]
+[White "Erk, Player One"]
+[Black "Viern, Player One"]
+[Result "1-0"]
+
+1. c4 e5 1-0
+
+[Event "BL 2627 SC Viernheim - SV Erkenschwick 1"]
+[Round "2.2"]
+[White "Viern, Player Two"]
+[Black "Erk, Player Two"]
+[Result "1-0"]
+
+1. Nf3 Nf6 1-0
+
+[Event "BL 2627 SV Werder Bremen - SV Erkenschwi"]
+[Round "3.1"]
+[White "Erk, Player One"]
+[Black "Werder, Player One"]
+[Result "0-1"]
+
+1. e4 c5 0-1
+
+[Event "BL 2627 SV Werder Bremen - SV Erkenschwi"]
+[Round "3.2"]
+[White "Werder, Player Two"]
+[Black "Erk, Player Two"]
+[Result "1/2-1/2"]
+
+1. d4 Nf6 1/2-1/2
+
+[Event "BL 2627 FC St. Pauli - SC Viernheim"]
+[Round "3.1"]
+[White "Viern, Player One"]
+[Black "Baidetskyi, Valentin"]
+[Result "1-0"]
+
+1. e4 e5 1-0
+
+[Event "BL 2627 SV Werder Bremen - FC St. Pauli"]
+[Round "2.2"]
+[White "Werder, Player Two"]
+[Black "Eljanov, Pavel"]
+[Result "1-0"]
+
+1. e4 e5 1-0
+"#;
+        let games = parse_pgn(pgn.as_bytes()).unwrap();
+        let roster = build_league_roster_index(
+            "https://ergebnisdienst.schachbund.de/pgn/bl2627.pgn".to_string(),
+            "Bundesliga".to_string(),
+            games,
+        );
+        let club_names: Vec<&str> = roster.clubs.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            club_names,
+            vec![
+                "FC St. Pauli",
+                "SC Viernheim",
+                "SV Erkenschwick 1923",
+                "SV Werder Bremen",
+            ]
+        );
+        for p in &roster.players {
+            assert_eq!(
+                p.clubs.len(),
+                1,
+                "expected single club for {}, got {:?}",
+                p.name,
+                p.clubs
+            );
+        }
+        let erk1 = roster
+            .players
+            .iter()
+            .find(|p| p.name == "Erk, Player One")
+            .unwrap();
+        assert_eq!(erk1.clubs, vec!["SV Erkenschwick 1923"]);
+        let erk2 = roster
+            .players
+            .iter()
+            .find(|p| p.name == "Erk, Player Two")
+            .unwrap();
+        assert_eq!(erk2.clubs, vec!["SV Erkenschwick 1923"]);
+        let baid = roster
+            .players
+            .iter()
+            .find(|p| p.name == "Baidetskyi, Valentin")
+            .unwrap();
+        assert_eq!(baid.clubs, vec!["FC St. Pauli"]);
+
+        let mut sel_clubs = BTreeSet::new();
+        sel_clubs.insert("SV Erkenschwick 1923".to_string());
+        let indices = filter_roster_game_indices(&roster, &BTreeSet::new(), &sel_clubs, "", "");
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn infers_home_white_odd_board_rule_when_matches_use_that_convention() {
+        let pgn = r#"[Event "Team A - Team B"]
+[Round "1.1"]
+[White "A1"]
+[Black "B1"]
+[Result "1-0"]
+
+1. e4 e5 1-0
+
+[Event "Team A - Team B"]
+[Round "1.2"]
+[White "B2"]
+[Black "A2"]
+[Result "0-1"]
+
+1. e4 e5 0-1
+
+[Event "Team B - Team C"]
+[Round "2.1"]
+[White "B1"]
+[Black "C1"]
+[Result "1-0"]
+
+1. e4 e5 1-0
+
+[Event "Team C - Team A"]
+[Round "3.2"]
+[White "A2"]
+[Black "C2"]
+[Result "1-0"]
+
+1. e4 e5 1-0
+"#;
+        let games = parse_pgn(pgn.as_bytes()).unwrap();
+        let roster = build_league_roster_index(
+            "https://example.org/league.pgn".to_string(),
+            "League".to_string(),
+            games,
+        );
+        for p in &roster.players {
+            assert_eq!(p.clubs.len(), 1, "{} had {:?}", p.name, p.clubs);
+        }
+        assert_eq!(
+            roster.players.iter().find(|p| p.name == "A1").unwrap().clubs,
+            vec!["Team A"]
+        );
+        assert_eq!(
+            roster.players.iter().find(|p| p.name == "A2").unwrap().clubs,
+            vec!["Team A"]
+        );
+        assert_eq!(
+            roster.players.iter().find(|p| p.name == "B2").unwrap().clubs,
+            vec!["Team B"]
+        );
     }
 }

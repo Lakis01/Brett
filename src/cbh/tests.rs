@@ -1212,3 +1212,52 @@ fn game_record_meta_medals_vcs_and_scan_mainline_positions_match_load() {
         .unwrap();
     assert_eq!(early, vec![0, 1, 2]);
 }
+
+#[test]
+fn classic_cbh_reads_guiding_text_selects_single_block_and_exposes_record_mapping() {
+    let dir = TempDir::new();
+    let stem = dir.path().join("mini_text");
+
+    let title_en = "Wijk Reports";
+    let html_en = "<html lang=\"en\"><body><p>English report</p></body></html>";
+    let html_de = "<html lang=\"de\"><body><p>Deutscher Bericht</p></body></html>";
+    let mut text_body = Vec::new();
+    text_body.extend_from_slice(&[3, 0]);
+    text_body.extend_from_slice(&1u16.to_le_bytes());
+    text_body.extend_from_slice(&0u16.to_le_bytes());
+    text_body.extend_from_slice(&(title_en.len() as u16).to_le_bytes());
+    text_body.extend_from_slice(title_en.as_bytes());
+    text_body.push(0x01);
+    text_body.extend_from_slice(&2u32.to_le_bytes());
+    text_body.push(1);
+    text_body.extend_from_slice(&(html_de.len() as u32).to_le_bytes());
+    text_body.extend_from_slice(html_de.as_bytes());
+    text_body.push(0);
+    text_body.extend_from_slice(&(html_en.len() as u32).to_le_bytes());
+    text_body.extend_from_slice(html_en.as_bytes());
+
+    let text_offset = 10u32;
+    let mut cbg = vec![0u8; text_offset as usize];
+    cbg.extend_from_slice(&(text_body.len() as u32).to_be_bytes());
+    cbg.extend_from_slice(&text_body);
+    fs::write(stem.with_extension("cbg"), &cbg).unwrap();
+
+    // Record 0 (header), Record 1 (guiding text pointing at text_offset).
+    let mut cbh = vec![0u8; super::RECORD_SIZE * 2];
+    cbh[3..5].copy_from_slice(&(super::RECORD_SIZE as u16).to_be_bytes());
+    let r1 = &mut cbh[super::RECORD_SIZE..super::RECORD_SIZE * 2];
+    r1[0] = 0b11; // valid + text flag
+    r1[1..5].copy_from_slice(&text_offset.to_be_bytes());
+    // tournament id = 0 in bytes 7..10
+    fs::write(stem.with_extension("cbh"), &cbh).unwrap();
+
+    let lib = CbhLibrary::open(stem.with_extension("cbh")).unwrap();
+    assert_eq!(lib.text_record_ids(), vec![1]);
+    assert_eq!(lib.text_tournament_id(1).unwrap(), 0);
+    assert!(!lib.is_game_record(1));
+    let html_selected = crate::library::GameLibrary::guiding_text_html(&lib, 1).unwrap();
+    assert_eq!(html_selected.len(), 1);
+    assert!(html_selected[0].contains("English report"));
+    let fallback_title = crate::library::GameLibrary::guiding_text_title(&lib, 1).unwrap();
+    assert_eq!(fallback_title, "Wijk Reports");
+}

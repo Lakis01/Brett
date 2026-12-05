@@ -3269,6 +3269,64 @@ fn names_compatible(a_raw: &str, a_key: &str, b_raw: &str, b_key: &str) -> bool 
         || given_name_prefix_match(&a_fold, &b_fold)
 }
 
+/// Whether `game` involves `target_key` / `target_name` on White or Black,
+/// accounting for umlauts, German digraphs, and abbreviated given names common in
+/// league & TWIC PGNs.
+#[must_use]
+pub fn game_involves_player(game: &Game, target_key: &str, target_name: &str) -> bool {
+    let tkey = if target_key.trim().is_empty() {
+        player_key(target_name).unwrap_or_default()
+    } else {
+        target_key.trim().to_string()
+    };
+    for side_raw in [game.white().trim(), game.black().trim()] {
+        if side_raw.is_empty() || side_raw == "?" {
+            continue;
+        }
+        let s_key = player_key(side_raw).unwrap_or_default();
+        if !tkey.is_empty() && s_key == tkey {
+            return true;
+        }
+        if !target_name.trim().is_empty()
+            && names_compatible(side_raw, &s_key, target_name.trim(), &tkey)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize whichever side of `game` matches `target_key`/`target_name` to `canonical_name`
+/// so merged preparation books unify spelling variants cleanly.
+pub fn canonicalize_matching_player_side(
+    game: &mut Game,
+    target_key: &str,
+    target_name: &str,
+    canonical_name: &str,
+) {
+    let tkey = if target_key.trim().is_empty() {
+        player_key(target_name).unwrap_or_default()
+    } else {
+        target_key.trim().to_string()
+    };
+    let w_raw = game.white().trim().to_string();
+    let w_key = player_key(&w_raw).unwrap_or_default();
+    if (!tkey.is_empty() && w_key == tkey)
+        || (!target_name.trim().is_empty()
+            && names_compatible(&w_raw, &w_key, target_name.trim(), &tkey))
+    {
+        game.set_header("White", canonical_name.to_string());
+    }
+    let b_raw = game.black().trim().to_string();
+    let b_key = player_key(&b_raw).unwrap_or_default();
+    if (!tkey.is_empty() && b_key == tkey)
+        || (!target_name.trim().is_empty()
+            && names_compatible(&b_raw, &b_key, target_name.trim(), &tkey))
+    {
+        game.set_header("Black", canonical_name.to_string());
+    }
+}
+
 fn richer_header_value(current: &str, candidate: &str) -> bool {
     if candidate.trim().is_empty() || candidate.trim() == "?" {
         return false;
@@ -7928,6 +7986,31 @@ mod tests {
             hits,
             vec![exact, mid_games_high_elo, mid_games_low_elo, low_games]
         );
+    }
+
+    #[test]
+    fn game_involves_player_handles_umlaut_and_initials() {
+        let mut games = crate::domain::parse_pgn(
+            br#"[Event "1. Bundesliga"]
+[White "Mueller, T."]
+[Black "Carlsen, Magnus"]
+[Result "0-1"]
+
+1. e4 e5 0-1
+"#,
+        )
+        .unwrap();
+        let target_key = player_key("Müller, Thomas").unwrap();
+        assert!(game_involves_player(&games[0], &target_key, "Müller, Thomas"));
+        assert!(!game_involves_player(&games[0], &player_key("Nakamura, Hikaru").unwrap(), "Nakamura, Hikaru"));
+        canonicalize_matching_player_side(
+            &mut games[0],
+            &target_key,
+            "Müller, Thomas",
+            "Müller, Thomas",
+        );
+        assert_eq!(games[0].white(), "Müller, Thomas");
+        assert_eq!(games[0].black(), "Carlsen, Magnus");
     }
 
     #[test]

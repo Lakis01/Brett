@@ -40,6 +40,7 @@ pub use writer::{
     merge_updates_into_2cbh, write_database, write_database_with_options,
 };
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -59,6 +60,8 @@ const LID_FIRST: usize = 0xB8;
 const LID_STRIDE: usize = 0x108A;
 const LID_EVENT: usize = 0x400;
 const LID_SOURCE: usize = 0x860;
+/// Single-string title block used by text records (`0xE76` section 5 start + `0x0C` header prefix).
+const LID_TEXT_TITLE: usize = 0xE82;
 pub(crate) const START_ID_BASE: u32 = 0xFC40;
 const SEARCH_CACHE_MAX_GAMES: usize = 1_000_000;
 
@@ -502,17 +505,52 @@ impl TwoCbhFile {
             .iter()
             .map(|byte| byte.to_ascii_lowercase())
             .collect::<Vec<u8>>();
-        let mut start = 0usize;
-        let mut found = false;
-        for needle in [b"<!doctype".as_slice(), b"<html".as_slice()] {
-            if let Some(at) = find_subslice(&lower, needle)
-                && (!found || at < start)
-            {
-                start = at;
-                found = true;
+        // Stop cleanly at NUL or the first closing `</html>` so multi-language
+        // or trailing binary padding in `.2cbg` text records isn't duplicated.
+        let mut html_blocks: Vec<&[u8]> = Vec::new();
+        let mut scan = 0usize;
+        while scan < lower.len() {
+            let doctype_at = find_subslice(&lower[scan..], b"<!doctype").map(|r| scan + r);
+            let html_at = find_subslice(&lower[scan..], b"<html").map(|r| scan + r);
+            let start = match (doctype_at, html_at) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            let close_end = find_subslice(&lower[start..], b"</html>")
+                .map(|r| start + r + b"</html>".len())
+                .unwrap_or_else(|| {
+                    bytes[start..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map(|r| start + r)
+                        .unwrap_or(bytes.len())
+                });
+            let block = &bytes[start..close_end];
+            if !block.is_empty() {
+                html_blocks.push(block);
             }
+            if close_end <= start {
+                break;
+            }
+            scan = close_end;
         }
-        let slice = if found { &bytes[start..] } else { bytes };
+        let slice = if let Some(first) = html_blocks.first().copied() {
+            // If multiple language variants exist, prefer an English/neutral block when detectable.
+            html_blocks
+                .iter()
+                .copied()
+                .find(|blk| {
+                    let s = decode_text(blk);
+                    let l = s.to_ascii_lowercase();
+                    !l.contains("lang=\"de\"") && !l.contains("lang=\"fr\"")
+                })
+                .unwrap_or(first)
+        } else {
+            let nul_end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            &bytes[..nul_end]
+        };
         Ok(decode_text(slice))
     }
 
@@ -628,11 +666,13 @@ pub struct TwoCbhLibrary {
     file: TwoCbhFile,
     names: Arc<NameBase>,
     entries: Vec<Entry>,
+    text_ids: Vec<u32>,
     games: Vec<IndexedGame>,
     file_len: u64,
     indexed_in: Duration,
     accelerator: Option<TwoCbhAccelerator>,
     tournament_cache: OnceLock<Option<Vec<MegaTournamentCategory>>>,
+    text_event_index: OnceLock<HashMap<String, Vec<(String, u32)>>>,
 }
 
 impl TwoCbhLibrary {
@@ -667,6 +707,7 @@ impl TwoCbhLibrary {
         let build_eager = total <= 250_000;
         let build_search = total <= SEARCH_CACHE_MAX_GAMES;
         let mut entries = Vec::with_capacity(total.min(12_000_000));
+        let mut text_ids = Vec::new();
         let mut games = if build_eager {
             Vec::with_capacity(total)
         } else {
@@ -677,7 +718,11 @@ impl TwoCbhLibrary {
         for id in 1..file.count {
             let record = file.record(id)?;
             let kind = record[0];
-            if kind & 1 == 0 || kind & 2 != 0 {
+            if kind & 2 != 0 {
+                text_ids.push(id);
+                continue;
+            }
+            if kind & 1 == 0 {
                 continue;
             }
             entries.push(Entry {
@@ -745,11 +790,13 @@ impl TwoCbhLibrary {
             file,
             names,
             entries,
+            text_ids,
             games,
             file_len,
             indexed_in: started.elapsed(),
             accelerator,
             tournament_cache: OnceLock::new(),
+            text_event_index: OnceLock::new(),
         })
     }
 
@@ -894,14 +941,15 @@ impl TwoCbhLibrary {
             .clone()
     }
 
-    /// All one-based text record ids in this database.
+    /// All one-based text record ids in this database (cached at open).
     pub fn text_record_ids(&self) -> Vec<u32> {
-        self.file.text_record_ids()
+        self.text_ids.clone()
     }
 
-    /// Title of a text record, if present.
+    /// Title of a text record, if present (reuses in-memory `.2lid`).
     pub fn text_title(&self, id: u32) -> Option<String> {
-        self.file.text_title(id).ok()
+        let (_, title_id) = self.file.text_ids(id).ok()?;
+        Some(self.names.text_title(title_id))
     }
 
     /// Raw HTML of a text record, if present.
@@ -909,28 +957,43 @@ impl TwoCbhLibrary {
         self.file.text_html(id).ok()
     }
 
-    /// Text record whose event matches `(event, site)`, if any. Compares
-    /// against the record's `.2lid` event names.
+    fn text_event_map(&self) -> &HashMap<String, Vec<(String, u32)>> {
+        self.text_event_index.get_or_init(|| {
+            let mut map: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+            for &id in &self.text_ids {
+                if id == 1 {
+                    continue;
+                }
+                let Ok((event_id, _)) = self.file.text_ids(id) else {
+                    continue;
+                };
+                let (place, title) = self.names.event(event_id);
+                let title_lc = title.trim().to_lowercase();
+                if title_lc.is_empty() || title_lc == "?" {
+                    continue;
+                }
+                let place_lc = place.trim().to_lowercase();
+                map.entry(title_lc).or_default().push((place_lc, id));
+            }
+            map
+        })
+    }
+
+    /// Text record whose event matches `(event, site)`, if any. Cached O(1) lookup
+    /// against pre-indexed `.2lid` event names (without reopening `.2lid`).
     pub fn find_text_for_event(&self, event: &str, site: &str) -> Option<u32> {
         let want_event = event.trim().to_lowercase();
         let want_site = site.trim().to_lowercase();
         if want_event.is_empty() || want_event == "?" {
             return None;
         }
-        for id in self.text_record_ids() {
-            if id == 1 {
-                continue;
-            }
-            let Ok((place, title)) = self.file.text_event(id) else {
-                continue;
-            };
-            if title.trim().to_lowercase() == want_event
-                && (want_site.is_empty() || place.trim().to_lowercase() == want_site)
-            {
-                return Some(id);
+        let candidates = self.text_event_map().get(&want_event)?;
+        if !want_site.is_empty() && want_site != "?" {
+            if let Some((_, id)) = candidates.iter().find(|(p, _)| p == &want_site) {
+                return Some(*id);
             }
         }
-        None
+        candidates.first().map(|(_, id)| *id)
     }
 
     /// Whether a one-based `.2cbh` record id holds a game.
@@ -1619,7 +1682,7 @@ impl GameLibrary for TwoCbhLibrary {
         &self,
         event: &str,
         site: &str,
-        _year: Option<u32>,
+        year: Option<u32>,
     ) -> Option<Vec<usize>> {
         let accelerator = self.accelerator.as_ref()?;
         let mut indices = Vec::new();
@@ -1631,11 +1694,28 @@ impl GameLibrary for TwoCbhLibrary {
         if indices.is_empty() {
             return None;
         }
-        // Touch the accelerator so a present-but-unusable sidecar still
-        // counts as wired rather than silently scanned.
         let _ = accelerator.block_count();
         indices.sort_unstable();
         indices.dedup();
+        if let Some(want_year) = year {
+            let filtered: Vec<usize> = indices
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    let Some(entry) = self.entries.get(index) else {
+                        return false;
+                    };
+                    let Ok(record) = self.file.record(entry.id) else {
+                        return true;
+                    };
+                    let game_year = (le_u32(&record[0xbc..0xc0]) >> 9) & 0xfff;
+                    game_year == 0 || game_year == want_year
+                })
+                .collect();
+            if !filtered.is_empty() {
+                return Some(filtered);
+            }
+        }
         Some(indices)
     }
 
@@ -1744,6 +1824,7 @@ pub(crate) struct NameBase {
     stride: usize,
     event_offset: usize,
     source_offset: usize,
+    text_title_offset: usize,
 }
 
 impl NameBase {
@@ -1755,6 +1836,7 @@ impl NameBase {
                 stride: LID_STRIDE,
                 event_offset: LID_EVENT,
                 source_offset: LID_SOURCE,
+                text_title_offset: LID_TEXT_TITLE,
             });
         }
         let bytes = map_file(path, "2CBH names")?;
@@ -1764,13 +1846,14 @@ impl NameBase {
 
         let first = be_u32(&bytes[0..4]) as usize;
         let num_sections = be_u32(&bytes[4..8]) as usize;
-        let (first_offset, stride, event_offset, source_offset) = if first >= 8
+        let (first_offset, stride, event_offset, source_offset, text_title_offset) = if first >= 8
             && (1..=32).contains(&num_sections)
             && bytes.len() >= 8 + num_sections * 20
         {
             let mut running_offset = 0usize;
             let mut event_off = LID_EVENT;
             let mut source_off = LID_SOURCE;
+            let mut text_title_off = LID_TEXT_TITLE;
             let mut total_stride = 0usize;
             for i in 0..num_sections {
                 let sec_desc = 8 + i * 20;
@@ -1779,6 +1862,10 @@ impl NameBase {
                     event_off = running_offset;
                 } else if i == 2 {
                     source_off = running_offset;
+                } else if i == 5 {
+                    // Text-record title block starts 0x0C bytes into section 5
+                    // (0xE76 + 0x0C = 0xE82 on standard 6-section .2lid files).
+                    text_title_off = running_offset.saturating_add(0x0C);
                 }
                 running_offset = running_offset.saturating_add(sec_size);
                 total_stride = total_stride.saturating_add(sec_size);
@@ -1796,9 +1883,16 @@ impl NameBase {
                 },
                 event_off,
                 source_off,
+                text_title_off,
             )
         } else {
-            (LID_FIRST, LID_STRIDE, LID_EVENT, LID_SOURCE)
+            (
+                LID_FIRST,
+                LID_STRIDE,
+                LID_EVENT,
+                LID_SOURCE,
+                LID_TEXT_TITLE,
+            )
         };
 
         Ok(Self {
@@ -1807,6 +1901,7 @@ impl NameBase {
             stride,
             event_offset,
             source_offset,
+            text_title_offset,
         })
     }
 
@@ -1865,10 +1960,9 @@ impl NameBase {
         (bytes.len() - self.first_offset).div_ceil(self.stride)
     }
 
-    /// Single-string title block used by text records (offset `0xE82`):
-    /// `le_u32` length followed by bytes.
+    /// Single-string title block used by text records (parsed from section 5
+    /// or default `0xE82`): `le_u32` length followed by bytes.
     pub(crate) fn text_title(&self, id: u32) -> String {
-        const TEXT_TITLE_OFFSET: usize = 0xE82;
         const MAX_TITLE: usize = 1 << 20;
         let Some(bytes) = self.bytes.as_ref() else {
             return "?".to_string();
@@ -1879,7 +1973,7 @@ impl NameBase {
         let base = self
             .first_offset
             .saturating_add(id_usize.saturating_mul(self.stride))
-            .saturating_add(TEXT_TITLE_OFFSET);
+            .saturating_add(self.text_title_offset);
         let len = bytes.get(base..base + 4).map(le_u32).unwrap_or(0) as usize;
         if len == 0 || len > MAX_TITLE {
             return "?".to_string();

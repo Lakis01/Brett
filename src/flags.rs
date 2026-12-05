@@ -9,7 +9,6 @@
 //! without a modern flag (`URS`, `YUG`, `GDR`, `TCH`, `SCG`, `FID`) are
 //! not in the atlas and fall back to a muted text pill of the same height.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -39,10 +38,6 @@ pub fn hairline() -> Color32 {
 
 const ATLAS_BYTES: &[u8] = include_bytes!("../assets/flags_4x3.webp");
 const CODES_TEXT: &str = include_str!("../assets/flags_4x3.txt");
-
-thread_local! {
-    static ATLAS_CACHE: RefCell<Option<(usize, TextureHandle)>> = const { RefCell::new(None) };
-}
 
 fn code_index() -> &'static HashMap<String, usize> {
     static MAP: OnceLock<HashMap<String, usize>> = OnceLock::new();
@@ -129,30 +124,15 @@ pub fn uv_lookup(code: &str) -> Option<Rect> {
     uv_for_code(code)
 }
 
-fn texture_id(ctx_ptr: usize) -> Option<TextureHandle> {
-    ATLAS_CACHE.with(|cache| {
-        if let Some((ptr, handle)) = &*cache.borrow()
-            && *ptr == ctx_ptr
-        {
-            return Some(handle.clone());
-        }
-        None
-    })
-}
-
-fn store_texture(ctx_ptr: usize, handle: &TextureHandle) {
-    ATLAS_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((ctx_ptr, handle.clone()));
-    });
-}
-
 /// Load (or reuse) the atlas texture for this context.
 ///
 /// Decodes the bundled WebP once via `image::load_from_memory` and uploads
-/// it as `brett-flags` with linear sampling.
+/// it as `brett-flags` with linear sampling. Cached in `ctx`'s temp data so
+/// cloning `Context` across painters/viewports never re-allocates or drops
+/// the handle mid-frame.
 pub fn texture(ctx: &Context) -> Option<TextureHandle> {
-    let ptr = ctx as *const Context as usize;
-    if let Some(handle) = texture_id(ptr) {
+    let cache_id = egui::Id::from(egui::ViewportId::from_hash_of("brett-flags-atlas-handle"));
+    if let Some(handle) = ctx.data_mut(|d| d.get_temp::<TextureHandle>(cache_id)) {
         return Some(handle);
     }
     let image = image::load_from_memory(ATLAS_BYTES).ok()?.to_rgba8();
@@ -160,7 +140,7 @@ pub fn texture(ctx: &Context) -> Option<TextureHandle> {
     let pixels = image.into_raw();
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
     let handle = ctx.load_texture("brett-flags", color_image, TextureOptions::LINEAR);
-    store_texture(ptr, &handle);
+    ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
     Some(handle)
 }
 
@@ -737,5 +717,15 @@ mod tests {
         assert!((alb.min.y - afg.min.y).abs() < 1e-6, "first row shares y");
         assert!(alb.min.x > afg.min.x, "second column is right of first");
         assert!(beh.min.y > afg.min.y, "later row is lower");
+    }
+
+    #[test]
+    fn atlas_texture_reuses_same_id_across_cloned_context_handles() {
+        let ctx = Context::default();
+        let c1 = ctx.clone();
+        let c2 = ctx.clone();
+        let t1 = texture(&c1).expect("flag atlas loads");
+        let t2 = texture(&c2).expect("flag atlas reuses handle across cloned Context");
+        assert_eq!(t1.id(), t2.id());
     }
 }

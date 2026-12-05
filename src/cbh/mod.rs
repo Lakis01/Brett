@@ -24,10 +24,12 @@ pub use writer::{
     existing_companion_files, write_database, write_database_with_options,
 };
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -35,6 +37,7 @@ use memmap2::Mmap;
 
 use crate::domain::Game;
 use crate::library::{GameLibrary, GameRecordMeta, IndexedGame, SharedStr, SourceMeta, StringPool};
+use crate::twocbh::{MegaTournamentCategory, parse_mega_tournament_index};
 
 /// Above this size the per-game lowercase search cache costs more memory than
 /// it saves. Searches then inspect the interned headers on demand.
@@ -82,6 +85,8 @@ pub struct CbhLibrary {
     games: Vec<IndexedGame>,
     /// One-based record ids whose flag bit 1 marks a guiding text.
     text_ids: Vec<u32>,
+    tournament_cache: OnceLock<Option<Vec<MegaTournamentCategory>>>,
+    text_event_index: OnceLock<HashMap<String, Vec<(String, u32)>>>,
     indexed_in: Duration,
 }
 
@@ -256,6 +261,8 @@ impl CbhLibrary {
             entries,
             games,
             text_ids,
+            tournament_cache: OnceLock::new(),
+            text_event_index: OnceLock::new(),
             indexed_in: started.elapsed(),
         })
     }
@@ -440,6 +447,22 @@ impl CbhLibrary {
         Ok(game)
     }
 
+    /// Read a single 46-byte `.cbh` header record by 1-based id via targeted seek.
+    fn read_cbh_record(&self, record_id: u32) -> Result<[u8; RECORD_SIZE]> {
+        if record_id == 0 {
+            bail!("ChessBase record 0 is the database header");
+        }
+        let mut file = File::open(&self.cbh_path)
+            .with_context(|| format!("opening {}", self.cbh_path.display()))?;
+        let offset = u64::from(record_id) * RECORD_SIZE as u64;
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seeking record {record_id} in {}", self.cbh_path.display()))?;
+        let mut record = [0u8; RECORD_SIZE];
+        file.read_exact(&mut record)
+            .with_context(|| format!("ChessBase text record {record_id} is truncated"))?;
+        Ok(record)
+    }
+
     /// One-based text record ids (flag bit 1 set).
     pub fn text_record_ids(&self) -> Vec<u32> {
         self.text_ids.clone()
@@ -447,12 +470,7 @@ impl CbhLibrary {
 
     /// Tournament id of a text record (`be_u24` at header bytes 7..10).
     pub fn text_tournament_id(&self, record_id: u32) -> Result<u32> {
-        let bytes = fs::read(&self.cbh_path)
-            .with_context(|| format!("reading {}", self.cbh_path.display()))?;
-        let at = record_id as usize * RECORD_SIZE;
-        let record = bytes
-            .get(at..at + RECORD_SIZE)
-            .with_context(|| format!("ChessBase text record {record_id} is truncated"))?;
+        let record = self.read_cbh_record(record_id)?;
         if record[0] & 2 == 0 {
             bail!("ChessBase record {record_id} is not a text record");
         }
@@ -461,12 +479,7 @@ impl CbhLibrary {
 
     /// Raw guiding-text payload of a text record: `(titles, html_blocks)`.
     pub fn guiding_text(&self, record_id: u32) -> Result<(Vec<String>, Vec<String>)> {
-        let bytes = fs::read(&self.cbh_path)
-            .with_context(|| format!("reading {}", self.cbh_path.display()))?;
-        let at = record_id as usize * RECORD_SIZE;
-        let record = bytes
-            .get(at..at + RECORD_SIZE)
-            .with_context(|| format!("ChessBase text record {record_id} is truncated"))?;
+        let record = self.read_cbh_record(record_id)?;
         if record[0] & 2 == 0 {
             bail!("ChessBase record {record_id} is not a text record");
         }
@@ -475,9 +488,57 @@ impl CbhLibrary {
             Some(wide) => wide.text_offset(record_id, short)?,
             None => u64::from(short),
         };
-        let bytes = fs::read(&self.cbg_path)
-            .with_context(|| format!("reading {}", self.cbg_path.display()))?;
-        parse_classic_guiding_record(&bytes, offset)
+        if let Some(mmap) = &self.cbg_mmap {
+            return parse_classic_guiding_record(mmap, offset);
+        }
+        let mut file = File::open(&self.cbg_path)
+            .with_context(|| format!("opening {}", self.cbg_path.display()))?;
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seeking text record {record_id} at {offset}"))?;
+        let mut head = [0u8; 8];
+        file.read_exact(&mut head)
+            .with_context(|| format!("ChessBase text record at {offset} is truncated"))?;
+        let total_len =
+            (u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & 0x7fff_ffff) as usize;
+        if head[4] != 3 || head[5] != 0 || total_len < 4 || total_len > MAX_MOVE_RECORD {
+            bail!("ChessBase text record at {offset} is malformed");
+        }
+        let mut record_bytes = vec![0u8; 4 + total_len];
+        record_bytes[..8].copy_from_slice(&head);
+        file.read_exact(&mut record_bytes[8..])
+            .with_context(|| format!("reading ChessBase text record at {offset}"))?;
+        parse_classic_guiding_record(&record_bytes, 0)
+    }
+
+    /// Tournament index categories from slot 1 if present on classic CBH.
+    pub fn tournament_categories(&self) -> Option<Vec<MegaTournamentCategory>> {
+        self.tournament_cache
+            .get_or_init(|| {
+                if !self.text_ids.contains(&1) {
+                    return None;
+                }
+                let (_, blocks) = self.guiding_text(1).ok()?;
+                let html = blocks.first()?;
+                let categories = parse_mega_tournament_index(html);
+                (!categories.is_empty()).then_some(categories)
+            })
+            .clone()
+    }
+
+    pub fn is_game_record(&self, record_id: u32) -> bool {
+        self.entries
+            .binary_search_by_key(&record_id, |entry| entry.id)
+            .is_ok()
+    }
+
+    pub fn record_id_for_index(&self, index: usize) -> Option<u32> {
+        self.entries.get(index).map(|entry| entry.id)
+    }
+
+    pub fn game_index_for_record(&self, record_id: u32) -> Option<usize> {
+        self.entries
+            .binary_search_by_key(&record_id, |entry| entry.id)
+            .ok()
     }
 
     /// Games linked to the player named `name`, via the `.cbp` AVL search
@@ -500,25 +561,44 @@ impl CbhLibrary {
         Some((id, entities.tournament_game_count(id)))
     }
 
-    /// Text record whose tournament matches `(event, site)`, if any.
+    fn text_event_map(&self) -> &HashMap<String, Vec<(String, u32)>> {
+        self.text_event_index.get_or_init(|| {
+            let mut map: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+            let Ok(entities) = Entities::open(&self.cbh_path.with_extension("")) else {
+                return map;
+            };
+            for &id in &self.text_ids {
+                if id == 1 {
+                    continue;
+                }
+                let Ok(tournament_id) = self.text_tournament_id(id) else {
+                    continue;
+                };
+                let title = entities.tournament_title(tournament_id).trim().to_lowercase();
+                if title.is_empty() || title == "?" {
+                    continue;
+                }
+                let place = entities.tournament_place(tournament_id).trim().to_lowercase();
+                map.entry(title).or_default().push((place, id));
+            }
+            map
+        })
+    }
+
+    /// Text record whose tournament matches `(event, site)`, if any. Cached O(1).
     pub fn find_text_for_event(&self, event: &str, site: &str) -> Option<u32> {
-        let entities = Entities::open(&self.cbh_path.with_extension("")).ok()?;
         let want_event = event.trim().to_lowercase();
         let want_site = site.trim().to_lowercase();
         if want_event.is_empty() || want_event == "?" {
             return None;
         }
-        for &id in &self.text_ids {
-            let Ok(tournament_id) = self.text_tournament_id(id) else {
-                continue;
-            };
-            let title = entities.tournament_title(tournament_id).to_lowercase();
-            let place = entities.tournament_place(tournament_id).to_lowercase();
-            if title.trim() == want_event && (want_site.is_empty() || place.trim() == want_site) {
-                return Some(id);
+        let candidates = self.text_event_map().get(&want_event)?;
+        if !want_site.is_empty() && want_site != "?" {
+            if let Some((_, id)) = candidates.iter().find(|(p, _)| p == &want_site) {
+                return Some(*id);
             }
         }
-        None
+        candidates.first().map(|(_, id)| *id)
     }
 }
 
@@ -660,20 +740,50 @@ impl GameLibrary for CbhLibrary {
         CbhLibrary::text_record_ids(self)
     }
 
+    fn tournament_categories(&self) -> Option<Vec<MegaTournamentCategory>> {
+        CbhLibrary::tournament_categories(self)
+    }
+
+    fn source_record_id(&self, index: usize) -> Option<u32> {
+        CbhLibrary::record_id_for_index(self, index)
+    }
+
+    fn source_index_for_record(&self, record_id: u32) -> Option<usize> {
+        CbhLibrary::game_index_for_record(self, record_id)
+    }
+
+    fn is_game_record(&self, record_id: u32) -> bool {
+        CbhLibrary::is_game_record(self, record_id)
+    }
+
     fn guiding_text_title(&self, id: u32) -> Option<String> {
-        let tournament = self.text_tournament_id(id).ok()?;
-        let stem = self.cbh_path.with_extension("");
-        let entities = Entities::open(&stem).ok()?;
-        let title = entities.tournament_title(tournament);
-        let place = entities.tournament_place(tournament);
-        Some(format!("{title} · {place}"))
+        if let Ok(tournament) = self.text_tournament_id(id)
+            && let Ok(entities) = Entities::open(&self.cbh_path.with_extension(""))
+        {
+            let title = entities.tournament_title(tournament);
+            let place = entities.tournament_place(tournament);
+            if title != "?" {
+                return Some(if place != "?" && !place.trim().is_empty() {
+                    format!("{title} · {place}")
+                } else {
+                    title
+                });
+            }
+        }
+        let (titles, _) = self.guiding_text(id).ok()?;
+        titles.into_iter().find(|t| !t.trim().is_empty())
     }
 
     fn guiding_text_html(&self, id: u32) -> Option<Vec<String>> {
-        let (titles, blocks) = self.guiding_text(id).ok()?;
-        let mut html = titles;
-        html.extend(blocks);
-        (!html.is_empty()).then_some(html)
+        let (_, blocks) = self.guiding_text(id).ok()?;
+        let selected = blocks
+            .iter()
+            .find(|b| {
+                let l = b.to_ascii_lowercase();
+                !b.trim().is_empty() && !l.contains("lang=\"de\"") && !l.contains("lang=\"fr\"")
+            })
+            .or_else(|| blocks.iter().find(|b| !b.trim().is_empty()))?;
+        Some(vec![selected.clone()])
     }
 
     fn find_guiding_text(&self, event: &str, site: &str) -> Option<u32> {

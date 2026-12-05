@@ -529,3 +529,78 @@ fn write_bundle_writes_source_and_diagram_files() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn review_report_builds_svg_graph_typst_bundle_and_keeps_source_game_untouched() {
+    let pgn = br#"[Event "Test Match"]
+[White "Alpha, Alice"]
+[Black "Beta, Bob"]
+[WhiteElo "2300"]
+[BlackElo "2250"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 1-0
+"#;
+    let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+    let orig_nodes = game.nodes.len();
+    let mut review = crate::review::ReviewState::new(
+        &game,
+        crate::review::ReviewConfig {
+            limit: crate::engine::SearchLimit::Depth(10),
+        },
+        0,
+    );
+    let mut evals = Vec::new();
+    for i in 0..review.total() {
+        let cp = if i >= 4 { 260 } else { 20 };
+        evals.push(Some(crate::review::Evaluated {
+            eval: Some(crate::engine::Score::Cp(if i % 2 == 0 { cp } else { -cp })),
+            best: Some("g8f6".to_string()),
+            white_cp: Some(cp as f64),
+            pv: vec!["g8f6".to_string(), "d2d3".to_string()],
+            second_eval: None,
+            depth: Some(12),
+            from_cache: false,
+        }));
+    }
+    // Seed via mark_complete_for_test then check eval_graph_svg directly
+    let svg = board::eval_graph_svg(&[(0, 15.0), (2, -45.0), (4, 280.0)], 6);
+    assert!(svg.contains("<svg"));
+    assert!(svg.contains("<polyline"));
+    assert!(svg.contains("+8"));
+
+    review.mark_complete_for_test();
+    let report = build_review_report(&game, &review, meta());
+    assert_eq!(game.nodes.len(), orig_nodes);
+    assert!(report.eval_svg.contains("<svg"));
+
+    let dir = std::env::temp_dir().join(format!(
+        "brett-review-print-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let typ_path = dir.join("review.typ");
+    let bundle = crate::print::typst::write_review_bundle(&typ_path, &report).unwrap();
+    assert!(typ_path.exists());
+    assert!(dir.join("review_diagrams/eval-graph.svg").exists());
+    let src = std::fs::read_to_string(&typ_path).unwrap();
+    assert!(src.contains("review_diagrams/eval-graph.svg"));
+    assert!(src.contains("Alpha, Alice"));
+    assert!(src.contains("Annotated Game Score"));
+
+    if std::process::Command::new("typst")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let pdf_path = dir.join("review.pdf");
+        crate::print::typst::compile_pdf(&bundle.source, &pdf_path)
+            .expect("generated review Typst source should compile cleanly");
+        assert!(pdf_path.exists());
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

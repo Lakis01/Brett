@@ -103,6 +103,46 @@ pub struct Crosstable {
     pub kind: CrosstableKind,
 }
 
+impl Crosstable {
+    /// Returns a concise notice when the loaded database clearly holds only
+    /// part of the event's games (>25% missing Round-Robin pairings or <3 Swiss rounds).
+    #[must_use]
+    pub fn partial_table_notice(&self) -> Option<String> {
+        match &self.kind {
+            CrosstableKind::Match(_) => None,
+            CrosstableKind::RoundRobin(rr) => {
+                let n = rr.players.len();
+                if n < 3 {
+                    return None;
+                }
+                let total_pairs = n * (n - 1) / 2;
+                let mut played_pairs = 0usize;
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        if !rr.matrix[i][j].is_empty() || !rr.matrix[j][i].is_empty() {
+                            played_pairs += 1;
+                        }
+                    }
+                }
+                (played_pairs * 4 < total_pairs * 3).then(|| {
+                    format!("Partial table · {played_pairs}/{total_pairs} pairings in DB")
+                })
+            }
+            CrosstableKind::Swiss(sw) => {
+                let max_rounds = sw
+                    .rows
+                    .iter()
+                    .map(|r| r.wins + r.draws + r.losses)
+                    .max()
+                    .unwrap_or(0);
+                (max_rounds < 3).then(|| {
+                    format!("Partial table · max {max_rounds} round(s) in DB")
+                })
+            }
+        }
+    }
+}
+
 /// Score a result string as `(white_half_points, black_half_points)`.
 fn score_result(result: &str) -> Option<(u8, u8)> {
     match result.trim() {
@@ -621,5 +661,33 @@ mod tests {
         assert!(swiss.rows[0].tpr.is_some());
         // points + SB present
         assert!(swiss.rows[0].sb >= 0.0);
+        // Only 1 round present => partial-table warning appears.
+        assert!(ct.partial_table_notice().is_some());
+
+        let rr_complete = build_crosstable(
+            "Full RR",
+            "City",
+            Some(2024),
+            &[
+                game(0, "A", "B", Some(2600), Some(2600), "1-0", "1"),
+                game(1, "C", "D", Some(2600), Some(2600), "1-0", "1"),
+                game(2, "A", "C", Some(2600), Some(2600), "1/2-1/2", "2"),
+                game(3, "B", "D", Some(2600), Some(2600), "1-0", "2"),
+                game(4, "A", "D", Some(2600), Some(2600), "1-0", "3"),
+                game(5, "B", "C", Some(2600), Some(2600), "1/2-1/2", "3"),
+            ],
+        );
+        assert_eq!(rr_complete.partial_table_notice(), None);
+
+        let rr_sparse = build_crosstable(
+            "Sparse RR",
+            "City",
+            Some(2024),
+            &[
+                game(0, "A", "B", Some(2600), Some(2600), "1-0", "1"),
+                game(1, "C", "D", Some(2600), Some(2600), "1-0", "1"),
+            ],
+        );
+        assert!(rr_sparse.partial_table_notice().is_some());
     }
 }

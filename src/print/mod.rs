@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::chess::{Chess, Color, EnPassantMode, Fen};
+use crate::chess::{Chess, Color, EnPassantMode, Fen, Position, UciMove};
 use crate::domain::{self, Game, Node, PgnEval};
+use crate::engine::Score;
+use crate::review::{Quality, ReviewState, accuracy_summary, compute_takeaways, explain_move};
 
 mod board;
 pub mod typst;
@@ -356,4 +358,328 @@ fn full_move_text(game: &Game, node: usize) -> Option<String> {
     text.push_str(&ply.san);
     append_nags(&mut text, &node.nags);
     Some(text)
+}
+
+/// One critical moment highlighted in a printed Game Review report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPrintMoment {
+    pub move_label: String,
+    pub symbol: String,
+    pub quality_label: String,
+    pub eval_text: String,
+    pub cp_loss: Option<i32>,
+    pub explanation: String,
+    pub best_line: String,
+}
+
+/// Complete printable Game Review report containing summary metrics, an SVG
+/// evaluation chart, key moments, and the annotated game score with diagrams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPrintReport {
+    pub meta: PrintMeta,
+    pub game_doc: PrintDocument,
+    pub white_name: String,
+    pub black_name: String,
+    pub white_elo: Option<String>,
+    pub black_elo: Option<String>,
+    pub event_line: String,
+    pub date: String,
+    pub result: String,
+    pub eco: String,
+    pub book_plies: usize,
+    pub white_accuracy: Option<String>,
+    pub black_accuracy: Option<String>,
+    pub white_acpl: Option<String>,
+    pub black_acpl: Option<String>,
+    pub phase_lines: Vec<(String, String, String)>,
+    pub quality_rows: Vec<(String, String, usize, usize)>,
+    pub takeaways: Vec<(String, String)>,
+    pub eval_svg: String,
+    pub key_moments: Vec<ReviewPrintMoment>,
+}
+
+fn review_quality_nag(quality: Quality) -> Option<u8> {
+    match quality {
+        Quality::Best => Some(1),
+        Quality::Inaccuracy => Some(6),
+        Quality::Mistake => Some(2),
+        Quality::Blunder => Some(4),
+        Quality::Excellent | Quality::Good | Quality::Forced | Quality::Unknown => None,
+    }
+}
+
+fn format_review_eval(score: Option<Score>, turn: Color) -> String {
+    let Some(score) = score else {
+        return "—".to_string();
+    };
+    let white_score = match (score, turn) {
+        (Score::Cp(cp), Color::White) => Score::Cp(cp),
+        (Score::Cp(cp), Color::Black) => Score::Cp(cp.saturating_neg()),
+        (Score::Mate(m), Color::White) => Score::Mate(m),
+        (Score::Mate(m), Color::Black) => Score::Mate(m.saturating_neg()),
+    };
+    match white_score {
+        Score::Mate(m) if m > 0 => format!("#{m}"),
+        Score::Mate(m) => format!("#-{abs}", abs = m.unsigned_abs()),
+        Score::Cp(cp) if cp > 0 => format!("+{:.2}", cp as f64 / 100.0),
+        Score::Cp(cp) => format!("{:.2}", cp as f64 / 100.0),
+    }
+}
+
+fn pv_san_line(game: &Game, move_node: usize, best: Option<&str>, best_pv: &[String]) -> String {
+    let Some(mut pos) = game
+        .nodes
+        .get(move_node)
+        .and_then(|n| n.parent)
+        .and_then(|p| game.nodes.get(p))
+        .map(|n| n.pos.clone())
+    else {
+        return String::new();
+    };
+    let line_source: Vec<&str> = if best_pv.is_empty() {
+        best.into_iter().collect()
+    } else {
+        best_pv.iter().take(4).map(String::as_str).collect()
+    };
+    let mut sans = Vec::new();
+    for uci_str in line_source {
+        let Some(san) = crate::cloud::uci_san(&pos, uci_str) else {
+            break;
+        };
+        sans.push(san);
+        let Ok(uci) = uci_str.parse::<UciMove>() else {
+            break;
+        };
+        let Ok(mv) = uci.to_move(&pos) else {
+            break;
+        };
+        pos = pos.play_unchecked(mv);
+    }
+    sans.join(" ")
+}
+
+/// Build a printable Game Review report from `game` and `review` without
+/// mutating `game`.
+pub fn build_review_report(game: &Game, review: &ReviewState, meta: PrintMeta) -> ReviewPrintReport {
+    let moves = review.moves(game);
+    let summary = accuracy_summary(&moves);
+    let counts = review.quality_counts_by_color(&moves);
+    let tk = compute_takeaways(&moves, &summary);
+    let eval_svg = board::eval_graph_svg(&review.eval_points(), review.total());
+
+    // Clone the game and annotate it for print (NAGs + refutation variations)
+    // without touching the user's open PGN.
+    let mut annotated = game.clone();
+    for mov in &moves {
+        if let Some(nag) = review_quality_nag(mov.quality)
+            && let Some(node) = annotated.nodes.get_mut(mov.node)
+            && !node.nags.contains(&nag)
+        {
+            node.nags.push(nag);
+        }
+        if matches!(mov.quality, Quality::Mistake | Quality::Blunder)
+            && mov.best.as_deref().is_some_and(|b| b != mov.played)
+            && !mov.best_pv.is_empty()
+            && let Some(parent) = annotated.nodes.get(mov.node).and_then(|n| n.parent)
+        {
+            let mut cur = parent;
+            for uci_str in mov.best_pv.iter().take(6) {
+                let pos = annotated.nodes[cur].pos.clone();
+                let Ok(uci) = uci_str.parse::<UciMove>() else {
+                    break;
+                };
+                let Ok(mv) = uci.to_move(&pos) else {
+                    break;
+                };
+                cur = annotated.add_move(cur, mv);
+            }
+        }
+    }
+
+    // Automatically choose up to 6 key positions for inline board diagrams.
+    let mut diagram_candidates: Vec<(usize, i32)> = Vec::new();
+    if let Some(tp) = &tk.turning_point {
+        diagram_candidates.push((tp.node, 10_000));
+    }
+    if let Some(mg) = &tk.missed_or_great {
+        diagram_candidates.push((mg.node, 9_000));
+    }
+    for mov in &moves {
+        if matches!(mov.quality, Quality::Blunder | Quality::Mistake) || mov.is_only_move_great {
+            let weight = mov.cp_loss.unwrap_or(150) + if mov.is_only_move_great { 300 } else { 0 };
+            diagram_candidates.push((mov.node, weight));
+        }
+    }
+    diagram_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut selected_diagrams = BTreeSet::new();
+    for (node, _) in diagram_candidates {
+        if selected_diagrams.len() >= 6 {
+            break;
+        }
+        selected_diagrams.insert(node);
+    }
+
+    let game_doc = build_document_with_depth(&annotated, meta.clone(), &selected_diagrams, true, 1);
+
+    let mut phase_lines = Vec::new();
+    let fmt_pct = |v: Option<f64>| {
+        v.map(|p| format!("{p:.0}%"))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    if summary.white_opening.is_some() || summary.black_opening.is_some() {
+        phase_lines.push((
+            "Opening".to_string(),
+            fmt_pct(summary.white_opening),
+            fmt_pct(summary.black_opening),
+        ));
+    }
+    if summary.white_middlegame.is_some() || summary.black_middlegame.is_some() {
+        phase_lines.push((
+            "Middlegame".to_string(),
+            fmt_pct(summary.white_middlegame),
+            fmt_pct(summary.black_middlegame),
+        ));
+    }
+    if summary.white_endgame.is_some() || summary.black_endgame.is_some() {
+        phase_lines.push((
+            "Endgame".to_string(),
+            fmt_pct(summary.white_endgame),
+            fmt_pct(summary.black_endgame),
+        ));
+    }
+    if summary.white_time_discipline.is_some() || summary.black_time_discipline.is_some() {
+        phase_lines.push((
+            "Time discipline".to_string(),
+            fmt_pct(summary.white_time_discipline),
+            fmt_pct(summary.black_time_discipline),
+        ));
+    }
+
+    let mut quality_rows = Vec::new();
+    if counts.white_great > 0 || counts.black_great > 0 {
+        quality_rows.push((
+            "!".to_string(),
+            "Great / Only move".to_string(),
+            counts.white_great,
+            counts.black_great,
+        ));
+    }
+    for q in [
+        Quality::Best,
+        Quality::Excellent,
+        Quality::Good,
+        Quality::Inaccuracy,
+        Quality::Mistake,
+        Quality::Blunder,
+        Quality::Forced,
+    ] {
+        let wc = counts.white[q.index()];
+        let bc = counts.black[q.index()];
+        if wc > 0 || bc > 0 {
+            quality_rows.push((q.symbol().to_string(), q.label().to_string(), wc, bc));
+        }
+    }
+
+    let mut takeaways = Vec::new();
+    if let Some(tp) = tk.turning_point {
+        takeaways.push((
+            "Turning point".to_string(),
+            format!("{} — {}", tp.move_label, tp.reason),
+        ));
+    }
+    if let Some(mg) = tk.missed_or_great {
+        takeaways.push((
+            "Highlight".to_string(),
+            format!("{} — {}", mg.move_label, mg.reason),
+        ));
+    }
+    if let Some(pnote) = tk.phase_note {
+        takeaways.push(("Phases".to_string(), pnote));
+    }
+    if let Some(cnote) = tk.clock_note {
+        takeaways.push(("Clock".to_string(), cnote));
+    }
+
+    let mut key_moments = Vec::new();
+    for mov in moves.iter().filter(|m| m.is_key_moment()) {
+        let move_label = if mov.color == Color::White {
+            format!("{}. {}", mov.number, mov.san)
+        } else {
+            format!("{}... {}", mov.number, mov.san)
+        };
+        let symbol = if mov.is_only_move_great {
+            "!".to_string()
+        } else {
+            mov.quality.symbol().to_string()
+        };
+        let quality_label = if mov.is_only_move_great {
+            "Great".to_string()
+        } else {
+            mov.quality.label().to_string()
+        };
+        let eval_text = format_review_eval(mov.eval_after, mov.color.other());
+        let explanation = explain_move(mov).unwrap_or_else(|| quality_label.clone());
+        let best_line = if mov.best.as_deref().is_some_and(|b| b != mov.played)
+            && matches!(
+                mov.quality,
+                Quality::Inaccuracy | Quality::Mistake | Quality::Blunder
+            ) {
+            pv_san_line(game, mov.node, mov.best.as_deref(), &mov.best_pv)
+        } else {
+            String::new()
+        };
+        key_moments.push(ReviewPrintMoment {
+            move_label,
+            symbol,
+            quality_label,
+            eval_text,
+            cp_loss: mov.cp_loss.filter(|&l| l > 0),
+            explanation,
+            best_line,
+        });
+    }
+
+    let event_line = ["Event", "Site", "Round"]
+        .iter()
+        .filter_map(|k| game.header(k))
+        .filter(|v| !v.trim().is_empty() && *v != "?")
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    ReviewPrintReport {
+        meta,
+        game_doc,
+        white_name: game.white().to_string(),
+        black_name: game.black().to_string(),
+        white_elo: game
+            .header("WhiteElo")
+            .filter(|s| !s.trim().is_empty() && *s != "?")
+            .map(str::to_string),
+        black_elo: game
+            .header("BlackElo")
+            .filter(|s| !s.trim().is_empty() && *s != "?")
+            .map(str::to_string),
+        event_line,
+        date: game
+            .header("Date")
+            .filter(|s| !s.trim().is_empty() && *s != "????.??.??")
+            .unwrap_or("")
+            .to_string(),
+        result: game.result().to_string(),
+        eco: game
+            .header("ECO")
+            .filter(|s| !s.trim().is_empty() && *s != "?")
+            .unwrap_or("")
+            .to_string(),
+        book_plies: review.book_plies,
+        white_accuracy: summary.white.map(|w| format!("{w:.1}%")),
+        black_accuracy: summary.black.map(|b| format!("{b:.1}%")),
+        white_acpl: summary.white_acpl.map(|a| format!("{a:.0}")),
+        black_acpl: summary.black_acpl.map(|a| format!("{a:.0}")),
+        phase_lines,
+        quality_rows,
+        takeaways,
+        eval_svg,
+        key_moments,
+    }
 }

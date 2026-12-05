@@ -352,6 +352,25 @@ impl EnginePreset {
         }
     }
 
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    #[must_use]
+    pub fn from_config(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Self::Light),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            _ => None,
+        }
+    }
+
     /// Compute `(threads, hash_mb)` tailored to `hw`, keeping Hash at a clean power of 2.
     #[must_use]
     pub fn compute(self, hw: SystemHardware) -> (u32, u32) {
@@ -496,6 +515,60 @@ impl EnginePreset {
                 (idx, t, h)
             })
             .collect()
+    }
+}
+
+/// Depth/speed preset for Game Review.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewPreset {
+    Fast,
+    #[default]
+    Balanced,
+    Thorough,
+    Custom,
+}
+
+impl ReviewPreset {
+    pub const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::Thorough, Self::Custom];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Thorough => "Thorough",
+            Self::Custom => "Custom",
+        }
+    }
+
+    #[must_use]
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Fast => "Quick overview (depth 14, fast turnaround)",
+            Self::Balanced => "Recommended quality (depth 18 with key-moment deepening)",
+            Self::Thorough => "Deep analysis (depth 22 with key-moment deepening)",
+            Self::Custom => "Configure exact per-position time or depth limit",
+        }
+    }
+
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Thorough => "thorough",
+            Self::Custom => "custom",
+        }
+    }
+
+    #[must_use]
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" => Self::Fast,
+            "thorough" => Self::Thorough,
+            "custom" => Self::Custom,
+            _ => Self::Balanced,
+        }
     }
 }
 
@@ -1351,6 +1424,9 @@ pub struct DisplayPrefs {
     /// Preview a move on the board when hovering it in the open game's move
     /// list. Other previews (tree, engine, references) are always enabled.
     pub hover_moves: bool,
+    /// Hover dwell delay in milliseconds (`0..=2000`, default `500`) before
+    /// game-list previews and player-list profile popovers activate.
+    pub hover_preview_delay_ms: u32,
     /// Show player portraits in the board strips when a photo pack is present.
     pub show_player_photos: bool,
     /// Portrait size for board strips and the selected-player header.
@@ -1378,6 +1454,8 @@ pub struct DisplayPrefs {
     pub engine_bar: bool,
     /// Skip leading opening-book moves when running game review.
     pub review_skip_book: bool,
+    /// Send an OS-wide notification when a background game review completes.
+    pub review_notify_os: bool,
     /// Minimum games in the local opening tree or Lichess Masters explorer to
     /// treat a move as book during review (`1..=100`).
     pub review_book_min_games: u32,
@@ -1399,6 +1477,11 @@ pub struct DisplayPrefs {
     pub engine_depth: u32,
     /// Target milliseconds when limit mode is `time`.
     pub engine_time_ms: u64,
+    /// Game review depth/time preset (`fast`, `balanced`, `thorough`, or `custom`).
+    pub review_preset: ReviewPreset,
+    /// Optional engine resource preset override exclusively for Game Review
+    /// (`None` uses the active analysis engine's threads & hash).
+    pub review_engine_preset: Option<EnginePreset>,
     /// When preparation is active, restrict the left game list to games where
     /// the opponent plays the facing colour. The chip offers Show all.
     pub prep_filter_facing_color: bool,
@@ -1427,6 +1510,7 @@ impl Default for DisplayPrefs {
             prep_recent_limit: 10,
             show_empty_pgn_tags: false,
             hover_moves: false,
+            hover_preview_delay_ms: 500,
             show_player_photos: true,
             photo_size: PhotoSize::default(),
             champion_lineage: ChampionLineage::default(),
@@ -1442,6 +1526,7 @@ impl Default for DisplayPrefs {
             prep_filter_facing_color: true,
             category_colors: GameCategoryColors::default(),
             review_skip_book: true,
+            review_notify_os: true,
             review_book_min_games: 3,
             review_book_max_plies: 30,
             trend_window: crate::recent::TrendWindow::default(),
@@ -1451,6 +1536,8 @@ impl Default for DisplayPrefs {
             engine_limit_mode: "infinite".to_string(),
             engine_depth: 25,
             engine_time_ms: 1_500,
+            review_preset: ReviewPreset::Balanced,
+            review_engine_preset: None,
         }
     }
 }
@@ -1595,6 +1682,11 @@ impl DisplayPrefs {
             .get("hover_moves")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let hover_preview_delay_ms = value
+            .get("hover_preview_delay_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(500)
+            .clamp(0, 2_000) as u32;
         let show_player_photos = value
             .get("show_player_photos")
             .and_then(Value::as_bool)
@@ -1650,6 +1742,10 @@ impl DisplayPrefs {
             .get("review_skip_book")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let review_notify_os = value
+            .get("review_notify_os")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let review_book_min_games = value
             .get("review_book_min_games")
             .and_then(Value::as_u64)
@@ -1696,6 +1792,15 @@ impl DisplayPrefs {
             .and_then(Value::as_u64)
             .unwrap_or(1_500)
             .clamp(100, 60_000);
+        let review_preset = value
+            .get("review_preset")
+            .and_then(Value::as_str)
+            .map(ReviewPreset::from_config)
+            .unwrap_or_default();
+        let review_engine_preset = value
+            .get("review_engine_preset")
+            .and_then(Value::as_str)
+            .and_then(EnginePreset::from_config);
         let prep_filter_facing_color = value
             .get("prep_filter_facing_color")
             .and_then(Value::as_bool)
@@ -1765,6 +1870,7 @@ impl DisplayPrefs {
             prep_recent_limit,
             show_empty_pgn_tags,
             hover_moves,
+            hover_preview_delay_ms,
             show_player_photos,
             photo_size,
             champion_lineage,
@@ -1778,6 +1884,7 @@ impl DisplayPrefs {
             show_clocks,
             engine_bar,
             review_skip_book,
+            review_notify_os,
             review_book_min_games,
             review_book_max_plies,
             trend_window,
@@ -1787,6 +1894,8 @@ impl DisplayPrefs {
             engine_limit_mode,
             engine_depth,
             engine_time_ms,
+            review_preset,
+            review_engine_preset,
             prep_filter_facing_color,
             category_colors,
         }
@@ -1867,6 +1976,10 @@ impl DisplayPrefs {
         );
         map.insert("hover_moves".to_string(), json!(self.hover_moves));
         map.insert(
+            "hover_preview_delay_ms".to_string(),
+            json!(self.hover_preview_delay_ms.clamp(0, 2_000)),
+        );
+        map.insert(
             "show_player_photos".to_string(),
             json!(self.show_player_photos),
         );
@@ -1900,6 +2013,7 @@ impl DisplayPrefs {
         map.insert("show_clocks".to_string(), json!(self.show_clocks));
         map.insert("engine_bar".to_string(), json!(self.engine_bar));
         map.insert("review_skip_book".to_string(), json!(self.review_skip_book));
+        map.insert("review_notify_os".to_string(), json!(self.review_notify_os));
         map.insert(
             "review_book_min_games".to_string(),
             json!(self.review_book_min_games),
@@ -1927,6 +2041,16 @@ impl DisplayPrefs {
         );
         map.insert("engine_depth".to_string(), json!(self.engine_depth));
         map.insert("engine_time_ms".to_string(), json!(self.engine_time_ms));
+        map.insert(
+            "review_preset".to_string(),
+            json!(self.review_preset.config_value()),
+        );
+        if let Some(ep) = self.review_engine_preset {
+            map.insert(
+                "review_engine_preset".to_string(),
+                json!(ep.config_value()),
+            );
+        }
         map.insert(
             "prep_filter_facing_color".to_string(),
             json!(self.prep_filter_facing_color),
@@ -2124,6 +2248,187 @@ pub fn display_path() -> Option<PathBuf> {
     config_dir().map(|path| path.join("display.json"))
 }
 
+/// `$XDG_CONFIG_HOME/brett/leagues.json`, or `$HOME/.config/...`.
+pub fn leagues_path() -> Option<PathBuf> {
+    config_dir().map(|path| path.join("leagues.json"))
+}
+
+/// A user-favorited league entry shown at the top of Leagues & Portals and
+/// offered as a quick-pick source in Preparation Setup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FavoriteLeague {
+    pub id: String,
+    pub country_code: String,
+    pub provider_id: String,
+    pub label: String,
+    pub target_kind: String,
+    pub target_ref: String,
+}
+
+impl FavoriteLeague {
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "country_code": self.country_code,
+            "provider_id": self.provider_id,
+            "label": self.label,
+            "target_kind": self.target_kind,
+            "target_ref": self.target_ref,
+        })
+    }
+
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let label = value
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        Some(Self {
+            id,
+            country_code: value
+                .get("country_code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase(),
+            provider_id: value
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            label,
+            target_kind: value
+                .get("target_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            target_ref: value
+                .get("target_ref")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        })
+    }
+}
+
+/// Persistent favorites for the Leagues & Portals browser.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaguePrefs {
+    pub favorite_countries: Vec<String>,
+    pub favorite_leagues: Vec<FavoriteLeague>,
+}
+
+impl LeaguePrefs {
+    pub fn load() -> Self {
+        let Some(path) = leagues_path() else {
+            return Self::default();
+        };
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        match read_with_backup_json(path) {
+            Some(text) => Self::from_json(&text),
+            None => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = leagues_path().context("no XDG config or HOME directory is available")?;
+        write_atomic_with_backup(&path, &self.to_json())
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&json!({
+            "favorite_countries": self.favorite_countries,
+            "favorite_leagues": self.favorite_leagues.iter().map(FavoriteLeague::to_value).collect::<Vec<_>>(),
+        }))
+        .unwrap_or_default()
+    }
+
+    pub fn from_json(text: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return Self::default();
+        };
+        let mut favorite_countries: Vec<String> = Vec::new();
+        if let Some(arr) = value.get("favorite_countries").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(code) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_uppercase)
+                    && !favorite_countries.contains(&code)
+                {
+                    favorite_countries.push(code);
+                }
+            }
+        }
+        let mut favorite_leagues: Vec<FavoriteLeague> = Vec::new();
+        if let Some(arr) = value.get("favorite_leagues").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(entry) = FavoriteLeague::from_value(item)
+                    && !favorite_leagues.iter().any(|l| l.id == entry.id)
+                {
+                    favorite_leagues.push(entry);
+                }
+            }
+        }
+        Self {
+            favorite_countries,
+            favorite_leagues,
+        }
+    }
+
+    #[must_use]
+    pub fn is_favorite_country(&self, code: &str) -> bool {
+        let upper = code.trim().to_ascii_uppercase();
+        !upper.is_empty() && self.favorite_countries.iter().any(|c| c == &upper)
+    }
+
+    pub fn toggle_favorite_country(&mut self, code: &str) -> bool {
+        let upper = code.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.favorite_countries.iter().position(|c| c == &upper) {
+            self.favorite_countries.remove(pos);
+            false
+        } else {
+            self.favorite_countries.push(upper);
+            true
+        }
+    }
+
+    #[must_use]
+    pub fn is_favorite_league(&self, id: &str) -> bool {
+        !id.is_empty() && self.favorite_leagues.iter().any(|l| l.id == id)
+    }
+
+    pub fn toggle_favorite_league(&mut self, league: FavoriteLeague) -> bool {
+        if league.id.trim().is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.favorite_leagues.iter().position(|l| l.id == league.id) {
+            self.favorite_leagues.remove(pos);
+            false
+        } else {
+            self.favorite_leagues.push(league);
+            true
+        }
+    }
+}
+
 pub fn config_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
@@ -2150,6 +2455,7 @@ pub struct SettingsBundle {
     pub references: CloudPrefs,
     pub preparation: PreparationPrefs,
     pub display: DisplayPrefs,
+    pub leagues: LeaguePrefs,
 }
 
 impl SettingsBundle {
@@ -2159,6 +2465,7 @@ impl SettingsBundle {
             references: CloudPrefs::load(),
             preparation: PreparationPrefs::load(),
             display: DisplayPrefs::load(),
+            leagues: LeaguePrefs::load(),
         }
     }
 
@@ -2169,6 +2476,7 @@ impl SettingsBundle {
             "references": serde_json::from_str::<Value>(&self.references.to_json()).unwrap_or(Value::Null),
             "preparation": serde_json::from_str::<Value>(&self.preparation.to_json()).unwrap_or(Value::Null),
             "display": serde_json::from_str::<Value>(&self.display.to_json()).unwrap_or(Value::Null),
+            "leagues": serde_json::from_str::<Value>(&self.leagues.to_json()).unwrap_or(Value::Null),
         }))
         .unwrap_or_default()
     }
@@ -2191,12 +2499,17 @@ impl SettingsBundle {
             .get("display")
             .map(|v| v.to_string())
             .unwrap_or_default();
+        let league_str = value
+            .get("leagues")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
 
         Ok(Self {
             engine: EnginePrefs::from_json(&engine_str),
             references: CloudPrefs::from_json(&ref_str),
             preparation: PreparationPrefs::from_json(&prep_str),
             display: DisplayPrefs::from_json(&disp_str),
+            leagues: LeaguePrefs::from_json(&league_str),
         })
     }
 
@@ -2205,6 +2518,7 @@ impl SettingsBundle {
         self.references.save()?;
         self.preparation.save()?;
         self.display.save()?;
+        self.leagues.save()?;
         Ok(())
     }
 
@@ -2472,6 +2786,7 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             prep_recent_limit: 25,
             show_empty_pgn_tags: true,
             hover_moves: true,
+            hover_preview_delay_ms: 750,
             show_player_photos: false,
             photo_size: PhotoSize::Medium,
             champion_lineage: ChampionLineage::Classical,
@@ -2485,6 +2800,7 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             show_clocks: false,
             engine_bar: false,
             review_skip_book: false,
+            review_notify_os: false,
             review_book_min_games: 5,
             review_book_max_plies: 24,
             trend_window: crate::recent::TrendWindow::SixMonths,
@@ -2496,6 +2812,8 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             engine_time_ms: 2_500,
             prep_filter_facing_color: true,
             category_colors: GameCategoryColors::default(),
+            review_preset: ReviewPreset::Thorough,
+            review_engine_preset: Some(EnginePreset::Performance),
         };
         assert_eq!(DisplayPrefs::from_json(&prefs.to_json()), prefs);
         assert_eq!(DisplayPrefs::from_json("not json"), DisplayPrefs::default());
@@ -2517,6 +2835,15 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
         );
         assert!(!DisplayPrefs::default().show_empty_pgn_tags);
         assert!(!DisplayPrefs::default().hover_moves);
+        assert_eq!(DisplayPrefs::default().hover_preview_delay_ms, 500);
+        assert_eq!(
+            DisplayPrefs::from_json(r#"{"hover_preview_delay_ms":99999}"#).hover_preview_delay_ms,
+            2_000
+        );
+        assert_eq!(
+            DisplayPrefs::from_json(r#"{"hover_preview_delay_ms":0}"#).hover_preview_delay_ms,
+            0
+        );
         assert!(DisplayPrefs::default().show_player_photos);
         assert!(!DisplayPrefs::default().show_nav_buttons);
         assert_eq!(DisplayPrefs::default().touch_mode, TouchMode::Auto);
@@ -2532,6 +2859,7 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
         assert!(!DisplayPrefs::default().show_annotations);
         assert!(DisplayPrefs::default().engine_bar);
         assert!(DisplayPrefs::default().review_skip_book);
+        assert!(DisplayPrefs::default().review_notify_os);
         assert_eq!(DisplayPrefs::default().review_book_min_games, 3);
         assert_eq!(DisplayPrefs::default().review_book_max_plies, 30);
         assert_eq!(
@@ -2709,6 +3037,7 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             },
             preparation: PreparationPrefs::default(),
             display: DisplayPrefs::default(),
+            leagues: LeaguePrefs::default(),
         };
 
         let json = bundle.to_json();
@@ -2780,5 +3109,39 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
         assert_eq!(recovered.last_twic_issue, Some(1660));
         assert_eq!(recovered.default_database_format, "si4");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn league_prefs_round_trip_and_bundle_backward_compatibility() {
+        let mut prefs = LeaguePrefs::default();
+        assert!(prefs.toggle_favorite_country("aut"));
+        assert!(prefs.is_favorite_country("AUT"));
+        assert!(prefs.toggle_favorite_league(FavoriteLeague {
+            id: "cr:1404438".to_string(),
+            country_code: "AUT".to_string(),
+            provider_id: "chess-results-aut".to_string(),
+            label: "1. Bundesliga".to_string(),
+            target_kind: "chess_results".to_string(),
+            target_ref: "brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr=1404438".to_string(),
+        }));
+        assert!(prefs.is_favorite_league("cr:1404438"));
+
+        let parsed = LeaguePrefs::from_json(&prefs.to_json());
+        assert_eq!(parsed, prefs);
+
+        let bundle = SettingsBundle {
+            engine: EnginePrefs::default(),
+            references: CloudPrefs::default(),
+            preparation: PreparationPrefs::default(),
+            display: DisplayPrefs::default(),
+            leagues: prefs.clone(),
+        };
+        let bundle_parsed = SettingsBundle::from_json(&bundle.to_json()).unwrap();
+        assert_eq!(bundle_parsed.leagues, prefs);
+
+        // Old settings bundle JSON without `leagues` defaults cleanly.
+        let legacy = SettingsBundle::from_json(r#"{"version":1,"display":{"show_clocks":false}}"#).unwrap();
+        assert_eq!(legacy.leagues, LeaguePrefs::default());
+        assert!(!legacy.display.show_clocks);
     }
 }

@@ -2,12 +2,15 @@
 //! downloader and ZIP-to-PGN extractor.
 
 use std::collections::{BTreeSet, HashSet};
+use std::fs;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::DeflateDecoder;
+use serde_json::{Value, json};
 
 use crate::domain::{Game, parse_pgn};
 
@@ -639,6 +642,200 @@ where
     Ok(all_games)
 }
 
+/// Time span options for including weekly TWIC archives in Opponent Preparation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TwicPrepSpan {
+    #[default]
+    Last4Weeks,
+    Last13Weeks,
+    Last26Weeks,
+    Last52Weeks,
+    Custom {
+        from: String,
+        to: String,
+    },
+}
+
+impl TwicPrepSpan {
+    pub const PRESETS: [Self; 4] = [
+        Self::Last4Weeks,
+        Self::Last13Weeks,
+        Self::Last26Weeks,
+        Self::Last52Weeks,
+    ];
+
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Last4Weeks => "Last 4 weeks",
+            Self::Last13Weeks => "Last 13 weeks (~3 months)",
+            Self::Last26Weeks => "Last 26 weeks (~6 months)",
+            Self::Last52Weeks => "Last 52 weeks (1 year)",
+            Self::Custom { .. } => "Custom (dates or issues)",
+        }
+    }
+
+    #[must_use]
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::Last4Weeks => "4w".to_string(),
+            Self::Last13Weeks => "13w".to_string(),
+            Self::Last26Weeks => "26w".to_string(),
+            Self::Last52Weeks => "52w".to_string(),
+            Self::Custom { from, to } => format!("custom:{}:{}", from.trim(), to.trim()),
+        }
+    }
+}
+
+/// Resolve concrete TWIC issue numbers for a preparation span given the catalog.
+#[must_use]
+pub fn resolve_prep_issue_numbers(span: &TwicPrepSpan, issues: &[TwicIssue]) -> Vec<u32> {
+    let take_latest = |n: usize| -> Vec<u32> {
+        let mut nums: Vec<u32> = issues.iter().take(n).map(|i| i.number).collect();
+        nums.sort_unstable();
+        nums.dedup();
+        nums
+    };
+    match span {
+        TwicPrepSpan::Last4Weeks => take_latest(4),
+        TwicPrepSpan::Last13Weeks => take_latest(13),
+        TwicPrepSpan::Last26Weeks => take_latest(26),
+        TwicPrepSpan::Last52Weeks => take_latest(52),
+        TwicPrepSpan::Custom { from, to } => {
+            let f_trimmed = from.trim();
+            let t_trimmed = to.trim();
+            // Accept issue-number spec typed into `from` when `to` is blank (e.g. "1640-1655").
+            if t_trimmed.is_empty()
+                && !f_trimmed.is_empty()
+                && parse_date_hint(f_trimmed).is_none()
+                && let Ok(nums) = parse_issue_spec(f_trimmed)
+            {
+                return nums;
+            }
+            let from_d = parse_date_hint(f_trimmed).map(|(_, d)| d);
+            let to_d = parse_date_hint(t_trimmed).map(|(_, d)| d);
+            if from_d.is_none() && to_d.is_none() {
+                return Vec::new();
+            }
+            issues_for_date_range(issues, from_d, to_d)
+        }
+    }
+}
+
+/// Directory for cached TWIC catalog & immutable weekly `.pgn` files
+/// (`$XDG_CACHE_HOME/brett/twic_cache` or `~/.cache/brett/twic_cache`).
+#[must_use]
+pub fn twic_cache_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join("brett-test-twic-cache")
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return dir.join("brett").join("twic_cache");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return home.join(".cache").join("brett").join("twic_cache");
+        }
+        std::env::temp_dir().join("brett").join("twic_cache")
+    }
+}
+
+pub fn fetch_twic_index_cached(force_refresh: bool) -> Result<Vec<TwicIssue>> {
+    let dir = twic_cache_dir();
+    let cache_path = dir.join("index.json");
+    if !force_refresh
+        && let Ok(meta) = fs::metadata(&cache_path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(age) = SystemTime::now().duration_since(modified)
+        && age <= Duration::from_secs(6 * 3600)
+        && let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(arr) = val.as_array()
+    {
+        let parsed: Vec<TwicIssue> = arr
+            .iter()
+            .filter_map(|v| {
+                Some(TwicIssue {
+                    number: v.get("number")?.as_u64()? as u32,
+                    date: v.get("date").and_then(Value::as_str).map(str::to_string),
+                    date_yyyymmdd: v
+                        .get("date_yyyymmdd")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32),
+                    pgn_url: v.get("pgn_url")?.as_str()?.to_string(),
+                })
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+    let issues = fetch_twic_index()?;
+    let payload = Value::Array(
+        issues
+            .iter()
+            .map(|i| {
+                json!({
+                    "number": i.number,
+                    "date": i.date,
+                    "date_yyyymmdd": i.date_yyyymmdd,
+                    "pgn_url": i.pgn_url,
+                })
+            })
+            .collect(),
+    );
+    if fs::create_dir_all(&dir).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&payload)
+    {
+        let tmp = dir.join(format!("index.json.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, &cache_path);
+        }
+    }
+    Ok(issues)
+}
+
+pub fn download_twic_issue_cached(issue_num: u32) -> Result<Vec<Game>> {
+    let dir = twic_cache_dir();
+    let pgn_path = dir.join(format!("twic{issue_num}.pgn"));
+    if let Ok(cached) = fs::read(&pgn_path)
+        && !cached.is_empty()
+    {
+        return parse_pgn(&cached);
+    }
+    let url = twic_issue_pgn_url(issue_num);
+    let resp = twic_agent()
+        .get(&url)
+        .call()
+        .with_context(|| format!("downloading {url}"))?;
+    let mut raw = Vec::new();
+    resp.into_reader()
+        .take(128 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("reading response body for {url}"))?;
+    let pgn_bytes = if url.to_ascii_lowercase().ends_with(".zip") {
+        extract_pgn_from_zip(&raw).with_context(|| format!("extracting ZIP from {url}"))?
+    } else {
+        raw
+    };
+    let parsed = parse_pgn(&pgn_bytes).with_context(|| format!("parsing PGN from {url}"))?;
+    if !parsed.is_empty() && fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join(format!("twic{issue_num}.pgn.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &pgn_bytes).is_ok() {
+            let _ = fs::rename(&tmp, &pgn_path);
+        }
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +1001,65 @@ mod tests {
             1
         );
         assert_eq!(filter_tournaments(&items, None, "wijk").len(), 1);
+    }
+
+    #[test]
+    fn resolve_prep_issue_numbers_handles_presets_dates_and_issue_specs() {
+        let issues = vec![
+            TwicIssue {
+                number: 1672,
+                date: Some("2026-11-23".to_string()),
+                date_yyyymmdd: Some(20_261_123),
+                pgn_url: twic_issue_pgn_url(1672),
+            },
+            TwicIssue {
+                number: 1671,
+                date: Some("2026-11-16".to_string()),
+                date_yyyymmdd: Some(20_261_116),
+                pgn_url: twic_issue_pgn_url(1671),
+            },
+            TwicIssue {
+                number: 1670,
+                date: Some("2026-11-09".to_string()),
+                date_yyyymmdd: Some(20_261_109),
+                pgn_url: twic_issue_pgn_url(1670),
+            },
+            TwicIssue {
+                number: 1669,
+                date: Some("2026-11-02".to_string()),
+                date_yyyymmdd: Some(20_261_102),
+                pgn_url: twic_issue_pgn_url(1669),
+            },
+            TwicIssue {
+                number: 1668,
+                date: Some("2026-10-26".to_string()),
+                date_yyyymmdd: Some(20_261_026),
+                pgn_url: twic_issue_pgn_url(1668),
+            },
+        ];
+        assert_eq!(
+            resolve_prep_issue_numbers(&TwicPrepSpan::Last4Weeks, &issues),
+            vec![1669, 1670, 1671, 1672]
+        );
+        assert_eq!(
+            resolve_prep_issue_numbers(
+                &TwicPrepSpan::Custom {
+                    from: "2026-11-09".to_string(),
+                    to: "2026-11-20".to_string(),
+                },
+                &issues
+            ),
+            vec![1670, 1671]
+        );
+        assert_eq!(
+            resolve_prep_issue_numbers(
+                &TwicPrepSpan::Custom {
+                    from: "1668, 1671-1672".to_string(),
+                    to: String::new(),
+                },
+                &issues
+            ),
+            vec![1668, 1671, 1672]
+        );
     }
 }

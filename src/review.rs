@@ -342,6 +342,10 @@ pub struct ReviewState {
     two_pass_enabled: bool,
     deepen_queue: std::collections::VecDeque<usize>,
     in_deepen_pass: bool,
+    engine_evals_done: usize,
+    ema_secs_per_pos: Option<f64>,
+    current_pos_started: Option<Instant>,
+    deepen_total: usize,
 }
 
 impl ReviewState {
@@ -392,6 +396,10 @@ impl ReviewState {
             two_pass_enabled: false,
             deepen_queue: std::collections::VecDeque::new(),
             in_deepen_pass: false,
+            engine_evals_done: 0,
+            ema_secs_per_pos: None,
+            current_pos_started: None,
+            deepen_total: 0,
         }
     }
 
@@ -617,6 +625,7 @@ impl ReviewState {
                 }
             }
         }
+        self.deepen_total = self.deepen_queue.len();
     }
 
     fn deepen_limit(&self) -> SearchLimit {
@@ -643,6 +652,7 @@ impl ReviewState {
             let position = &self.positions[self.next];
             self.last_info = None;
             self.last_infos.clear();
+            self.current_pos_started = Some(Instant::now());
             self.request = Some(engine.analyze(position.fen.clone(), 2, self.config.limit));
             return true;
         }
@@ -654,9 +664,11 @@ impl ReviewState {
             let position = &self.positions[target_idx];
             self.last_info = None;
             self.last_infos.clear();
+            self.current_pos_started = Some(Instant::now());
             self.request = Some(engine.analyze(position.fen.clone(), 2, self.deepen_limit()));
             return true;
         }
+        self.current_pos_started = None;
         self.running = false;
         false
     }
@@ -676,6 +688,14 @@ impl ReviewState {
     pub fn finish_search(&mut self, request: u64, best: &str) -> bool {
         if self.request != Some(request) {
             return false;
+        }
+        if let Some(started) = self.current_pos_started.take() {
+            let dt = started.elapsed().as_secs_f64().clamp(0.01, 300.0);
+            self.engine_evals_done += 1;
+            self.ema_secs_per_pos = Some(match self.ema_secs_per_pos {
+                Some(prev) => 0.75 * prev + 0.25 * dt,
+                None => dt,
+            });
         }
         let target_idx = if self.in_deepen_pass {
             let Some(idx) = self.deepen_queue.pop_front() else {
@@ -787,6 +807,7 @@ impl ReviewState {
     pub fn cancel(&mut self) {
         self.running = false;
         self.request = None;
+        self.current_pos_started = None;
         self.deepen_queue.clear();
     }
 
@@ -924,6 +945,81 @@ impl ReviewState {
         }
         counts
     }
+
+    /// Position index inside `self.positions` / `self.eval_points()` for `node`.
+    pub fn position_index_for_node(&self, node: usize) -> Option<usize> {
+        self.nodes.iter().position(|&n| n == node)
+    }
+
+    /// Per-color move quality counts (including critical only-move Great finds).
+    pub fn quality_counts_by_color(&self, moves: &[MoveReview]) -> ColorQualityCounts {
+        let mut counts = ColorQualityCounts::default();
+        for mov in moves {
+            match mov.color {
+                Color::White => {
+                    counts.white[mov.quality.index()] += 1;
+                    if mov.is_only_move_great {
+                        counts.white_great += 1;
+                    }
+                }
+                Color::Black => {
+                    counts.black[mov.quality.index()] += 1;
+                    if mov.is_only_move_great {
+                        counts.black_great += 1;
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    /// Continuously updated estimate of remaining review time in seconds.
+    pub fn eta_seconds(&self) -> Option<f64> {
+        if !self.running {
+            return None;
+        }
+        let rem = if self.in_deepen_pass {
+            self.deepen_queue.len()
+        } else {
+            self.evaluated.iter().filter(|e| e.is_none()).count()
+        };
+        if rem == 0 {
+            return Some(0.0);
+        }
+        let per_pos = self.ema_secs_per_pos.or(match self.config.limit {
+            SearchLimit::MoveTime(d) => Some(d.as_secs_f64()),
+            _ => None,
+        })?;
+        let elapsed_cur = self
+            .current_pos_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        Some((per_pos * rem as f64 - elapsed_cur).max(0.5))
+    }
+
+    /// Format an ETA duration cleanly for compact UI badges.
+    pub fn format_eta(secs: f64) -> String {
+        if secs < 1.0 {
+            "< 1s".to_string()
+        } else if secs < 60.0 {
+            format!("~{}s", secs.round() as u64)
+        } else if secs < 3_600.0 {
+            let total = secs.round() as u64;
+            format!("~{}m {:02}s", total / 60, total % 60)
+        } else {
+            let total = secs.round() as u64;
+            format!("~{}h {:02}m", total / 3_600, (total % 3_600) / 60)
+        }
+    }
+}
+
+/// Per-side move quality breakdown for the review summary table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorQualityCounts {
+    pub white: [usize; 8],
+    pub black: [usize; 8],
+    pub white_great: usize,
+    pub black_great: usize,
 }
 
 /// Convert a side-to-move UCI score to White's perspective in centipawns.
@@ -1445,6 +1541,220 @@ fn mean(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
+/// A highlight moment surfaced in the Game Review summary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurningPoint {
+    pub node: usize,
+    pub move_label: String,
+    pub color: Color,
+    pub win_swing: f64,
+    pub reason: String,
+}
+
+/// Concise coaching takeaways synthesized from a reviewed game.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameTakeaways {
+    pub turning_point: Option<TurningPoint>,
+    pub missed_or_great: Option<TurningPoint>,
+    pub phase_note: Option<String>,
+    pub clock_note: Option<String>,
+}
+
+fn move_number_label(mov: &MoveReview) -> String {
+    if mov.color == Color::White {
+        format!("{}. {}", mov.number, mov.san)
+    } else {
+        format!("{}… {}", mov.number, mov.san)
+    }
+}
+
+/// Plain-English coaching explanation for a key moment or mistake.
+#[must_use]
+pub fn explain_move(mov: &MoveReview) -> Option<String> {
+    if mov.is_only_move_great {
+        let mut msg = "Critical only move found — keeps the edge".to_string();
+        if matches!(mov.time_tag, Some(TimeManagementTag::Clutch)) {
+            msg.push_str(" (deep clutch think)");
+        }
+        return Some(msg);
+    }
+
+    let is_error = matches!(
+        mov.quality,
+        Quality::Inaccuracy | Quality::Mistake | Quality::Blunder
+    );
+    if !is_error && mov.time_tag.is_none() {
+        return None;
+    }
+
+    let win_drop = mov
+        .win_before
+        .zip(mov.win_after)
+        .map(|(b, a)| (b - a).max(0.0))
+        .unwrap_or(0.0);
+
+    let mut base = if is_error {
+        if let Some(Score::Mate(m)) = mov.eval_after
+            && m > 0
+        {
+            format!("Allows forced mate in {m}")
+        } else if let Some(Score::Mate(m)) = mov.eval_before
+            && m > 0
+            && !matches!(mov.eval_after, Some(Score::Mate(n)) if n < 0)
+        {
+            format!("Missed forced mate in {m}")
+        } else if let (Some(wb), Some(wa)) = (mov.win_before, mov.win_after) {
+            if wb >= 68.0 && wa <= 45.0 {
+                format!("Gives away a winning position (-{win_drop:.0}% win prob)")
+            } else if wb >= 60.0 && wa < 52.0 {
+                format!("Lets a clear advantage slip (-{win_drop:.0}%)")
+            } else if wb <= 58.0 && wa <= 25.0 {
+                format!("Falls into a losing position (-{win_drop:.0}%)")
+            } else if mov.cp_loss.unwrap_or(0) >= 180 {
+                format!("Major tactical or positional slip (-{win_drop:.0}%)")
+            } else if mov.cp_loss.unwrap_or(0) >= 80 {
+                format!("Costs material or initiative (-{win_drop:.0}%)")
+            } else {
+                format!("Slight inaccuracy (-{win_drop:.0}%)")
+            }
+        } else {
+            match mov.quality {
+                Quality::Blunder => "Critical blunder".to_string(),
+                Quality::Mistake => "Costly mistake".to_string(),
+                _ => "Minor inaccuracy".to_string(),
+            }
+        }
+    } else {
+        match mov.time_tag {
+            Some(TimeManagementTag::Overthink) => {
+                "Long think on a quiet position".to_string()
+            }
+            Some(TimeManagementTag::Clutch) => {
+                "Well-spent time on a critical move".to_string()
+            }
+            Some(TimeManagementTag::Rushed) => "Played quickly in a critical spot".to_string(),
+            Some(TimeManagementTag::TimeTrouble) => "Played under time pressure".to_string(),
+            None => return None,
+        }
+    };
+
+    if is_error && let Some(tag) = mov.time_tag {
+        match tag {
+            TimeManagementTag::Rushed => base.push_str(" · rushed with plenty of clock"),
+            TimeManagementTag::TimeTrouble => base.push_str(" · under clock pressure"),
+            TimeManagementTag::Overthink => base.push_str(" · after a long think"),
+            TimeManagementTag::Clutch => {}
+        }
+    }
+    Some(base)
+}
+
+/// Synthesize high-signal takeaways (turning point, missed chance / best find,
+/// sharpest phase drop, and clock patterns) from graded moves.
+#[must_use]
+pub fn compute_takeaways(moves: &[MoveReview], summary: &AccuracySummary) -> GameTakeaways {
+    let mut best_swing: Option<(usize, f64, &MoveReview)> = None;
+    let mut second_swing: Option<(usize, f64, &MoveReview)> = None;
+    let mut best_great: Option<(f64, &MoveReview)> = None;
+
+    let mut w_rushed = 0usize;
+    let mut b_rushed = 0usize;
+    let mut w_tt = 0usize;
+    let mut b_tt = 0usize;
+
+    for (idx, mov) in moves.iter().enumerate() {
+        match (mov.color, mov.time_tag) {
+            (Color::White, Some(TimeManagementTag::Rushed)) => w_rushed += 1,
+            (Color::Black, Some(TimeManagementTag::Rushed)) => b_rushed += 1,
+            (Color::White, Some(TimeManagementTag::TimeTrouble)) => w_tt += 1,
+            (Color::Black, Some(TimeManagementTag::TimeTrouble)) => b_tt += 1,
+            _ => {}
+        }
+        if mov.is_only_move_great {
+            let crit = mov.criticality.unwrap_or(15.0);
+            if best_great.is_none_or(|(c, _)| crit > c) {
+                best_great = Some((crit, mov));
+            }
+        }
+        let swing = mov
+            .win_before
+            .zip(mov.win_after)
+            .map(|(b, a)| (b - a).max(0.0))
+            .unwrap_or(0.0);
+        if matches!(mov.quality, Quality::Mistake | Quality::Blunder) || swing >= 10.0 {
+            if best_swing.is_none_or(|(_, s, _)| swing > s) {
+                second_swing = best_swing;
+                best_swing = Some((idx, swing, mov));
+            } else if second_swing.is_none_or(|(_, s, _)| swing > s) {
+                second_swing = Some((idx, swing, mov));
+            }
+        }
+    }
+
+    let turning_point = best_swing.map(|(_, swing, mov)| TurningPoint {
+        node: mov.node,
+        move_label: move_number_label(mov),
+        color: mov.color,
+        win_swing: swing,
+        reason: explain_move(mov).unwrap_or_else(|| mov.quality.label().to_string()),
+    });
+
+    let missed_or_great = if let Some((crit, mov)) = best_great {
+        Some(TurningPoint {
+            node: mov.node,
+            move_label: move_number_label(mov),
+            color: mov.color,
+            win_swing: crit,
+            reason: explain_move(mov).unwrap_or_else(|| "Only move found".to_string()),
+        })
+    } else {
+        second_swing.map(|(_, swing, mov)| TurningPoint {
+            node: mov.node,
+            move_label: move_number_label(mov),
+            color: mov.color,
+            win_swing: swing,
+            reason: explain_move(mov).unwrap_or_else(|| mov.quality.label().to_string()),
+        })
+    };
+
+    let mut weakest_phase: Option<(f64, &str, &str, f64)> = None;
+    let candidates = [
+        ("White", "opening", summary.white, summary.white_opening),
+        ("White", "middlegame", summary.white, summary.white_middlegame),
+        ("White", "endgame", summary.white, summary.white_endgame),
+        ("Black", "opening", summary.black, summary.black_opening),
+        ("Black", "middlegame", summary.black, summary.black_middlegame),
+        ("Black", "endgame", summary.black, summary.black_endgame),
+    ];
+    for (side, phase, overall_opt, phase_opt) in candidates {
+        if let (Some(overall), Some(ph)) = (overall_opt, phase_opt) {
+            let gap = overall - ph;
+            if gap >= 8.0 && ph < 85.0 && weakest_phase.is_none_or(|(g, _, _, _)| gap > g) {
+                weakest_phase = Some((gap, side, phase, ph));
+            }
+        }
+    }
+    let phase_note = weakest_phase.map(|(_, side, phase, ph)| {
+        format!("{side}'s {phase} lagged behind at {ph:.0}% accuracy")
+    });
+
+    let mut clock_parts = Vec::new();
+    if w_rushed > 0 || b_rushed > 0 {
+        clock_parts.push(format!("Rushed critical moves: W {w_rushed} · B {b_rushed}"));
+    }
+    if w_tt > 0 || b_tt > 0 {
+        clock_parts.push(format!("Time-trouble errors: W {w_tt} · B {b_tt}"));
+    }
+    let clock_note = (!clock_parts.is_empty()).then(|| clock_parts.join(" | "));
+
+    GameTakeaways {
+        turning_point,
+        missed_or_great,
+        phase_note,
+        clock_note,
+    }
+}
+
 /// Average per-move accuracy across both colors.
 pub fn accuracy(moves: &[MoveReview]) -> Option<f64> {
     let summary = accuracy_summary(moves);
@@ -1869,5 +2179,57 @@ mod tests {
         let summary = summarize_player_clocks(&games, "carlsen magnus").unwrap();
         assert_eq!(summary.clocked_games, 1);
         assert_eq!(summary.prep_exit_move.map(|(m, _)| m), Some(4));
+    }
+
+    #[test]
+    fn review_eta_position_index_and_color_counts_work() {
+        let pgn = br#"[Event "Test"]
+[White "A"]
+[Black "B"]
+
+1. e4 e5 2. Nf3 Nc6 *
+"#;
+        let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+        let mut review = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::MoveTime(std::time::Duration::from_millis(500)),
+            },
+            0,
+        );
+        assert_eq!(review.position_index_for_node(0), Some(0));
+        assert_eq!(review.position_index_for_node(game.mainline()[1]), Some(2));
+        // MoveTime fallback provides an initial ETA even before first finish_search.
+        let initial_eta = review.eta_seconds().expect("initial movetime ETA");
+        assert!(initial_eta >= 2.0);
+
+        review.request = Some(1);
+        review.current_pos_started = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert!(review.finish_search(1, "e2e4"));
+        assert_eq!(review.engine_evals_done, 1);
+        assert!(review.eta_seconds().is_some());
+
+        assert_eq!(ReviewState::format_eta(0.4), "< 1s");
+        assert_eq!(ReviewState::format_eta(14.2), "~14s");
+        assert_eq!(ReviewState::format_eta(125.0), "~2m 05s");
+
+        let moves = vec![
+            MoveReview {
+                color: Color::White,
+                quality: Quality::Best,
+                is_only_move_great: true,
+                ..Default::default()
+            },
+            MoveReview {
+                color: Color::Black,
+                quality: Quality::Blunder,
+                ..Default::default()
+            },
+        ];
+        let counts = review.quality_counts_by_color(&moves);
+        assert_eq!(counts.white[Quality::Best.index()], 1);
+        assert_eq!(counts.white_great, 1);
+        assert_eq!(counts.black[Quality::Blunder.index()], 1);
+        assert_eq!(counts.black_great, 0);
     }
 }

@@ -674,6 +674,96 @@ impl Game {
         id
     }
 
+    /// Merge an updated live snapshot (`fresh`) into `self` non-destructively:
+    /// `fresh`'s mainline moves become `children[0]` along the mainline while
+    /// any user-explored moves, variations, annotations, and shapes remain
+    /// intact as variations (`children[1..]`) or attached metadata.
+    ///
+    /// Returns the node index of the live mainline tip in `self.nodes`.
+    pub fn merge_live_mainline(&mut self, fresh: &Game) -> usize {
+        let same_root = !self.nodes.is_empty()
+            && !fresh.nodes.is_empty()
+            && Fen::from_position(&self.nodes[0].pos, EnPassantMode::Legal)
+                == Fen::from_position(&fresh.nodes[0].pos, EnPassantMode::Legal);
+        if !same_root {
+            *self = fresh.clone();
+            let mut tip = 0usize;
+            while let Some(&next) = self.nodes.get(tip).and_then(|n| n.children.first()) {
+                tip = next;
+            }
+            return tip;
+        }
+
+        for (key, value) in &fresh.headers {
+            if let Some((_, existing)) = self
+                .headers
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            {
+                if existing != value && !value.trim().is_empty() {
+                    *existing = value.clone();
+                }
+            } else {
+                self.headers.push((key.clone(), value.clone()));
+            }
+        }
+
+        if let Some(root_fresh) = fresh.nodes.first() {
+            if self.nodes[0].comment.is_empty() && !root_fresh.comment.is_empty() {
+                self.nodes[0].comment = root_fresh.comment.clone();
+            }
+            if self.nodes[0].eval.is_none() {
+                self.nodes[0].eval = root_fresh.eval;
+            }
+        }
+
+        let mut src = 0usize;
+        let mut dst = 0usize;
+        while let Some(&src_next) = fresh.nodes.get(src).and_then(|n| n.children.first()) {
+            let fresh_child = &fresh.nodes[src_next];
+            let Some(fresh_uci) = fresh_child.mv.as_ref().map(|m| m.uci.as_str()) else {
+                break;
+            };
+            let existing_pos = self.nodes[dst].children.iter().position(|&c| {
+                self.nodes[c]
+                    .mv
+                    .as_ref()
+                    .is_some_and(|m| m.uci == fresh_uci)
+            });
+            let next_dst = if let Some(pos) = existing_pos {
+                let id = if pos == 0 {
+                    self.nodes[dst].children[0]
+                } else {
+                    let id = self.nodes[dst].children.remove(pos);
+                    self.nodes[dst].children.insert(0, id);
+                    id
+                };
+                if fresh_child.clock.is_some() {
+                    self.nodes[id].clock = fresh_child.clock;
+                }
+                if self.nodes[id].eval.is_none() {
+                    self.nodes[id].eval = fresh_child.eval;
+                }
+                if self.nodes[id].comment.is_empty() && !fresh_child.comment.is_empty() {
+                    self.nodes[id].comment = fresh_child.comment.clone();
+                }
+                id
+            } else {
+                let mut cloned = fresh_child.clone();
+                cloned.parent = Some(dst);
+                cloned.children = Vec::new();
+                let new_id = self.nodes.len();
+                self.nodes.push(cloned);
+                self.nodes[dst].children.insert(0, new_id);
+                new_id
+            };
+            src = src_next;
+            dst = next_dst;
+        }
+        self.sync_ply_count_header();
+        dst
+    }
+
     /// Root node of the variation containing `node`, or `None` when `node` lies
     /// on the top-level mainline (or is the root).
     pub fn variation_root(&self, mut node: usize) -> Option<usize> {
@@ -1904,5 +1994,64 @@ mod tests {
         let v2_new = map[v2].unwrap();
         let (parent_new, _) = game.delete_variation(v2_new).unwrap();
         assert_eq!(game.nodes[parent_new].children.len(), 2);
+    }
+
+    #[test]
+    fn merge_live_mainline_preserves_user_variations_and_handles_dgt_corrections() {
+        let mut live = parse_pgn(b"[Result \"*\"]\n\n1. e4 e5 *")
+            .unwrap()
+            .remove(0);
+        let e5_node = live.mainline()[1];
+
+        // User explores 2. Nf3 Nc6 from the live tip, then goes back and explores 2. Bc4.
+        let nf3 = UciMove::from_ascii(b"g1f3")
+            .unwrap()
+            .to_move(&live.nodes[e5_node].pos)
+            .unwrap();
+        let nf3_node = live.add_move(e5_node, nf3);
+        let nc6 = UciMove::from_ascii(b"b8c6")
+            .unwrap()
+            .to_move(&live.nodes[nf3_node].pos)
+            .unwrap();
+        let nc6_node = live.add_move(nf3_node, nc6);
+        live.nodes[nc6_node].comment = "My analysis".to_string();
+
+        let bc4 = UciMove::from_ascii(b"f1c4")
+            .unwrap()
+            .to_move(&live.nodes[e5_node].pos)
+            .unwrap();
+        let bc4_node = live.add_move(e5_node, bc4);
+
+        // Now live broadcasts 2. d4 (different from user's Nf3 and Bc4) and 2... exd4.
+        let fresh1 = parse_pgn(b"[Result \"*\"]\n\n1. e4 e5 2. d4 {[%clk 1:29:00]} exd4 *")
+            .unwrap()
+            .remove(0);
+        let tip1 = live.merge_live_mainline(&fresh1);
+        assert_eq!(live.nodes[tip1].mv.as_ref().unwrap().san, "exd4");
+        // Live mainline is children[0], user's Nf3 and Bc4 remain variations!
+        assert_eq!(live.nodes[e5_node].children.len(), 3);
+        assert_eq!(
+            live.nodes[live.nodes[e5_node].children[0]]
+                .mv
+                .as_ref()
+                .unwrap()
+                .san,
+            "d4"
+        );
+        assert_eq!(live.nodes[e5_node].children[1], nf3_node);
+        assert_eq!(live.nodes[e5_node].children[2], bc4_node);
+        assert_eq!(live.nodes[nc6_node].comment, "My analysis");
+
+        // Later, live broadcasts that 2. Nf3 was actually played (DGT correction) with 2... Nc6 3. Bb5.
+        let fresh2 = parse_pgn(b"[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 {[%clk 1:28:10]} Nc6 3. Bb5 1-0")
+            .unwrap()
+            .remove(0);
+        let tip2 = live.merge_live_mainline(&fresh2);
+        assert_eq!(live.nodes[tip2].mv.as_ref().unwrap().san, "Bb5");
+        assert_eq!(live.nodes[e5_node].children[0], nf3_node);
+        assert_eq!(live.nodes[nf3_node].children[0], nc6_node);
+        assert_eq!(live.nodes[nc6_node].comment, "My analysis");
+        assert_eq!(live.nodes[nf3_node].clock, Some(Clock { centis: 529_000 }));
+        assert_eq!(live.result(), "1-0");
     }
 }
