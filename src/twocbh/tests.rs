@@ -984,3 +984,57 @@ fn game_record_meta_medals_vcs_and_scan_mainline_positions_match_load() {
         .unwrap();
     assert_eq!(early, vec![0, 1, 2]);
 }
+
+#[test]
+fn chained_sibling_variations_follow_the_specific_replaced_move() {
+    // Native chain: e4 has an alternative d4, which itself has an
+    // alternative c4 at the same root position. These are siblings.
+    let mut db = Database::new();
+    db.add_game(GameSpec {
+        tokens: vec![44351, 0xfffd, 0xffff, 44257, 0xfffd, 0xffff, 44163],
+        ..GameSpec::default()
+    });
+    let game = TwoCbhLibrary::open(&db.finish()).unwrap().load(0).unwrap();
+    assert!(game.errors.is_empty(), "{:?}", game.errors);
+    let moves: Vec<_> = game.nodes[0]
+        .children
+        .iter()
+        .map(|&node| game.nodes[node].mv.as_ref().unwrap().uci.as_str())
+        .collect();
+    assert_eq!(moves, ["e2e4", "d2d4", "c2c4"]);
+    assert!(
+        game.nodes[0]
+            .children
+            .iter()
+            .all(|&node| game.nodes[node].parent == Some(0))
+    );
+    // Sidecar paths are ordered child indices; verify they select the
+    // intended siblings rather than silently shifting their comments.
+    let source = crate::domain::parse_pgn(b"1. e4 (1. d4 {queen pawn}) (1. c4 {English}) *")
+        .unwrap()
+        .remove(0);
+    let mut game = game;
+    apply_brett_annotations(&mut game, &collect_brett_annotations(&source));
+    let siblings = &game.nodes[0].children;
+    assert_eq!(game.nodes[siblings[1]].comment, "queen pawn");
+    assert_eq!(game.nodes[siblings[2]].comment, "English");
+}
+
+#[test]
+fn repeated_markers_preserve_reverse_deferred_sibling_order() {
+    // Brett's existing writer emits multiple markers after one move,
+    // with deferred sibling lines in reverse order.
+    let mut game = Game::default();
+    moves::decode_moves(
+        &mut game,
+        &[44351, 0xfffd, 0xfffd, 0xffff, 44163, 0xffff, 44257, 0xffff],
+        false,
+    )
+    .unwrap();
+    let moves: Vec<_> = game.nodes[0]
+        .children
+        .iter()
+        .map(|&node| game.nodes[node].mv.as_ref().unwrap().uci.as_str())
+        .collect();
+    assert_eq!(moves, ["e2e4", "d2d4", "c2c4"]);
+}
