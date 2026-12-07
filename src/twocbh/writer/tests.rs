@@ -617,3 +617,80 @@ fn from_position_games_encode_decode_and_round_trip_through_2cbh() {
     let err = encode_game_moves(&crazyhouse).unwrap_err();
     assert!(err.to_string().contains("crazyhouse"), "{err:#}");
 }
+
+#[test]
+fn native_frame_checksums_cover_payload_not_tag_or_padding() {
+    // Independently specified native payloads and stored big-endian checksums.
+    // For a short payload the bytes are packed little-endian.
+    let empty_annotation = frame_record(&[0, 0x20, 0xff, 0xff], [0xff, 0x7f], 194, 12);
+    assert_eq!(&empty_annotation[16..24], &0x7fff_ffffu64.to_be_bytes());
+
+    let short = frame_record(&[1, 0, 0xfc, 0xff], [0xff, 0xff], 98, 12);
+    assert_eq!(&short[16..24], &0xffff_fffcu64.to_be_bytes());
+
+    // A 17-byte payload has eight two-byte runs;
+    // byte 16 is deliberately ignored. Use the checksum helper directly
+    // for the odd-length boundary, since move streams use u16 words.
+    let payload: Vec<u8> = (0..17).collect();
+    assert_eq!(native_payload_checksum(&payload), 0x1d19_1511_0d09_0501);
+    assert_eq!(native_payload_checksum(&[255; 16]), 0xfefe_fefe_fefe_fefe);
+
+    // The tag is excluded; padding is excluded. A and the payload are
+    // unchanged across differing tag/padding values.
+    let mut content = vec![1, 0];
+    content.extend(0u8..14);
+    let a = frame_record(&content, [14, 15], 0, 12);
+    content[0] = 2;
+    let b = frame_record(&content, [14, 15], 98, 12);
+    assert_eq!(&a[16..24], &0x1d19_1511_0d09_0501u64.to_be_bytes());
+    assert_eq!(&a[16..24], &b[16..24]);
+}
+
+#[test]
+fn written_modern_games_have_known_native_checksums() {
+    let dir = TempDir::new();
+    let path = dir.path().join("checksum.2cbh");
+    write_database(&path, [
+        Ok(parse_one("1. e4 e5 (1... c5 2. Nf3) 2. Nf3 Nc6 *")),
+        Ok(parse_one("[Variant \"Chess960\"]\n[SetUp \"1\"]\n[FEN \"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. O-O *")),
+    ]).unwrap();
+    let headers = std::fs::read(&path).unwrap();
+    let cbg = std::fs::read(path.with_extension("2cbg")).unwrap();
+    let cba = std::fs::read(path.with_extension("2cba")).unwrap();
+    // Golden values independently reproduced by the CBVault qualification
+    // experiment against native records, not derived by the writer.
+    for (slot, expected) in [
+        (1usize, 0x20fe_ee91_fcdd_ecfbu64),
+        (2, 0x9dee_91dd_ecfb_08fa),
+    ] {
+        let h = &headers[slot * 192..(slot + 1) * 192];
+        let g = u64::from_le_bytes(h[8..16].try_into().unwrap()) as usize;
+        let a = u64::from_le_bytes(h[16..24].try_into().unwrap()) as usize;
+        assert_eq!(&cbg[g + 16..g + 24], &expected.to_be_bytes());
+        assert_eq!(&cba[a + 16..a + 24], &0x7fff_ffffu64.to_be_bytes());
+    }
+}
+
+#[test]
+fn sidecar_game_uses_native_move_frame_checksum() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sidecar-checksum.2cbh");
+    let game = parse_one(
+        "1. e4 $1 {Original synthetic comment [%clk 0:03:00] [%eval 0.20] [%cal Ge2e4]} e5 (1... c5 {Original branch comment}) *",
+    );
+    write_database_with_options(
+        &path,
+        TwoCbhWriteOptions {
+            write_brett_annotations_sidecar: true,
+            ..Default::default()
+        },
+        [Ok(game)],
+    )
+    .unwrap();
+    let cbg = fs::read(path.with_extension("2cbg")).unwrap();
+    assert_eq!(
+        &cbg[12 + 16..12 + 24],
+        &0xfffd_b02d_ad3f_fffcu64.to_be_bytes()
+    );
+    assert!(path.with_extension("brettann").exists());
+}
