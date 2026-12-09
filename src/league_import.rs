@@ -1086,6 +1086,8 @@ pub struct LichessBroadcastRound {
     pub ongoing: bool,
     pub finished: bool,
     pub pgn_url: String,
+    pub starts_at_ms: Option<i64>,
+    pub starts_after_previous: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1235,6 +1237,11 @@ fn push_broadcast_value(value: &Value, out: &mut Vec<LichessBroadcastTour>) {
                         ongoing: r.get("ongoing").and_then(Value::as_bool).unwrap_or(false),
                         finished: r.get("finished").and_then(Value::as_bool).unwrap_or(false),
                         pgn_url: format!("https://lichess.org/api/broadcast/round/{rid}.pgn"),
+                        starts_at_ms: r.get("startsAt").and_then(Value::as_i64),
+                        starts_after_previous: r
+                            .get("startsAfterPrevious")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     })
                 })
                 .collect()

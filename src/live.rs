@@ -61,6 +61,9 @@ pub struct LiveBroadcastSummary {
     pub ongoing: bool,
     pub finished: bool,
     pub is_past: bool,
+    pub starts_at_ms: Option<i64>,
+    pub starts_after_previous: bool,
+    pub is_upcoming: bool,
     pub url: String,
     pub rounds: Vec<LichessBroadcastRound>,
     pub format: Option<String>,
@@ -119,6 +122,8 @@ pub struct LiveGameEntry {
     pub pgn_round_id: Option<String>,
     pub refresh_target: Option<LiveRefreshTarget>,
     pub think_time_secs: Option<u64>,
+    pub initial_centis: Option<u64>,
+    pub increment_centis: Option<u64>,
     pub game: Option<Game>,
 }
 
@@ -169,9 +174,7 @@ fn get_json(url: &str, token: Option<&str>) -> Result<Value> {
     };
     let resp = match call_with(token) {
         Ok(r) => r,
-        Err(ureq::Error::Status(401 | 403, _))
-            if token.is_some_and(|s| !s.trim().is_empty()) =>
-        {
+        Err(ureq::Error::Status(401 | 403, _)) if token.is_some_and(|s| !s.trim().is_empty()) => {
             call_with(None).with_context(|| format!("GET {url}"))?
         }
         Err(err) => return Err(err).with_context(|| format!("GET {url}")),
@@ -197,9 +200,7 @@ fn get_text(url: &str, accept: &str, token: Option<&str>) -> Result<String> {
     };
     let resp = match call_with(token) {
         Ok(r) => r,
-        Err(ureq::Error::Status(401 | 403, _))
-            if token.is_some_and(|s| !s.trim().is_empty()) =>
-        {
+        Err(ureq::Error::Status(401 | 403, _)) if token.is_some_and(|s| !s.trim().is_empty()) => {
             call_with(None).with_context(|| format!("GET {url}"))?
         }
         Err(err) => return Err(err).with_context(|| format!("GET {url}")),
@@ -207,8 +208,103 @@ fn get_text(url: &str, accept: &str, token: Option<&str>) -> Result<String> {
     resp.into_string().with_context(|| format!("reading {url}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeUnit {
+    Minutes,
+    Seconds,
+    Unspecified,
+}
+
+fn time_control_number_and_unit(component: &str) -> Option<(u64, TimeUnit)> {
+    let component = component.trim();
+    let tail = component
+        .split_once('/')
+        .filter(|(before, _)| {
+            before.contains('\'')
+                || before.to_ascii_lowercase().contains("min")
+                || before.to_ascii_lowercase().contains('m')
+        })
+        .map_or_else(
+            || component.rsplit('/').next().unwrap_or(component).trim(),
+            |(before, _)| before.trim(),
+        );
+    let start = tail.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = tail[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let value = digits.parse::<u64>().ok()?;
+    let suffix = tail[start + digits.len()..].to_ascii_lowercase();
+    let unit = if suffix.contains("min") || suffix.contains('\'') || suffix.contains('m') {
+        TimeUnit::Minutes
+    } else if suffix.contains("sec") || suffix.contains('"') || suffix.contains('s') {
+        TimeUnit::Seconds
+    } else {
+        TimeUnit::Unspecified
+    };
+    Some((value, unit))
+}
+
+fn first_time_control_stage(tc: &str) -> &str {
+    tc.split([':', ',']).next().unwrap_or(tc).trim()
+}
+
+fn time_control_base_component(tc: &str) -> &str {
+    first_time_control_stage(tc)
+        .split('+')
+        .next()
+        .unwrap_or(tc)
+        .trim()
+}
+
+/// Parse Lichess broadcast human-readable time control into initial and increment
+/// centiseconds. Bare base values under 300 are shorthand minutes; larger values
+/// are treated as PGN seconds.
+#[must_use]
+pub fn parse_broadcast_tc_centis(tc: &str) -> Option<(u64, Option<u64>)> {
+    let first_stage = first_time_control_stage(tc);
+    let stages: Vec<&str> = first_stage.split('+').map(str::trim).collect();
+    let base_component = stages.first().copied()?;
+    let (base, unit) = time_control_number_and_unit(base_component)?;
+    if base == 0 {
+        return None;
+    }
+    let initial_centis = match unit {
+        TimeUnit::Minutes => base.saturating_mul(6000),
+        TimeUnit::Seconds => base.saturating_mul(100),
+        TimeUnit::Unspecified if base >= 300 => base.saturating_mul(100),
+        TimeUnit::Unspecified => base.saturating_mul(6000),
+    };
+    let all_plus_parts: Vec<&str> = tc.trim().split('+').map(str::trim).collect();
+    let increment_centis = all_plus_parts
+        .iter()
+        .skip(1)
+        .filter_map(|stage| time_control_number_and_unit(stage))
+        .filter(|(_, unit)| *unit != TimeUnit::Minutes)
+        .last()
+        .map(|(value, _)| value.saturating_mul(100));
+    Some((initial_centis, increment_centis))
+}
+
+fn max_mainline_clock(game: &Game, max_plies: Option<usize>) -> Option<u64> {
+    let mut max_clock = None;
+    let mut node_idx = 0usize;
+    let mut ply = 0usize;
+    while let Some(&next_idx) = game.nodes.get(node_idx).and_then(|n| n.children.first()) {
+        ply += 1;
+        if max_plies.is_none_or(|limit| ply <= limit)
+            && let Some(clock) = game.nodes.get(next_idx).and_then(|n| n.clock)
+        {
+            max_clock =
+                Some(max_clock.map_or(clock.centis, |current: u64| current.max(clock.centis)));
+        }
+        node_idx = next_idx;
+    }
+    max_clock
+}
+
 /// Parse starting clock in centiseconds from a game's `[TimeControl ...]` header
-/// or fallback to the earliest recorded mainline clock.
+/// or fallback to recorded mainline clocks.
 #[must_use]
 pub fn parse_initial_time_centis(game: &Game) -> Option<u64> {
     if let Some(tc) = game.header("TimeControl").map(str::trim)
@@ -216,47 +312,36 @@ pub fn parse_initial_time_centis(game: &Game) -> Option<u64> {
         && tc != "-"
         && tc != "?"
     {
-        let first_stage = tc.split([':', ',']).next().unwrap_or(tc).trim();
-        let before_plus = first_stage.split('+').next().unwrap_or(first_stage).trim();
-        let base_part = before_plus
-            .rsplit('/')
-            .next()
-            .unwrap_or(before_plus)
-            .trim();
-        // Standard PGN seconds (e.g. "60+0", "180+2", "40/5400")
-        if let Ok(secs) = base_part.parse::<u64>()
-            && secs > 0
+        if let Some((base, unit)) = time_control_number_and_unit(time_control_base_component(tc))
+            && base > 0
         {
-            return Some(secs.saturating_mul(100));
-        }
-        // Broadcast prose (e.g. "120'/40m + 30'/end" or "90 min + 30s")
-        let digits: String = first_stage
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(mins) = digits.parse::<u64>()
-            && mins > 0
-            && (first_stage.contains('\'') || first_stage.to_ascii_lowercase().contains("min"))
-        {
-            return Some(mins.saturating_mul(6000));
+            let inc_secs = first_time_control_stage(tc)
+                .split_once('+')
+                .and_then(|(_, inc)| time_control_number_and_unit(inc))
+                .map_or(0, |(v, _)| v);
+            let observed =
+                max_mainline_clock(game, Some(4)).or_else(|| max_mainline_clock(game, None));
+            let base_centis = match unit {
+                TimeUnit::Minutes => base.saturating_mul(6000),
+                TimeUnit::Seconds => base.saturating_mul(100),
+                TimeUnit::Unspecified
+                    if base <= 180
+                        && observed.is_some_and(|obs| {
+                            let max_secs_with_inc = base
+                                .saturating_add(inc_secs.saturating_mul(4))
+                                .saturating_mul(100);
+                            obs > max_secs_with_inc.saturating_mul(3)
+                                && obs <= base.saturating_mul(6000).saturating_mul(3)
+                        }) =>
+                {
+                    base.saturating_mul(6000)
+                }
+                TimeUnit::Unspecified => base.saturating_mul(100),
+            };
+            return Some(base_centis);
         }
     }
-    let mut node_idx = 0usize;
-    let mut ply = 0usize;
-    while let Some(&next_idx) = game.nodes.get(node_idx).and_then(|n| n.children.first()) {
-        ply += 1;
-        if ply <= 2
-            && let Some(clk) = game.nodes.get(next_idx).and_then(|n| n.clock)
-        {
-            return Some(clk.centis);
-        }
-        if ply > 2 {
-            break;
-        }
-        node_idx = next_idx;
-    }
-    None
+    max_mainline_clock(game, Some(2))
 }
 
 /// Extract the latest White and Black clocks along a game's mainline.
@@ -418,6 +503,11 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
                     name,
                     ongoing: r.get("ongoing").and_then(Value::as_bool).unwrap_or(false),
                     finished: r.get("finished").and_then(Value::as_bool).unwrap_or(false),
+                    starts_at_ms: r.get("startsAt").and_then(Value::as_i64),
+                    starts_after_previous: r
+                        .get("startsAfterPrevious")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
             })
             .collect();
@@ -427,8 +517,7 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
             .or_else(|| {
                 rounds_arr
                     .iter()
-                    .rev()
-                    .find(|r| r.get("finished").and_then(Value::as_bool) == Some(true))
+                    .find(|r| r.get("finished").and_then(Value::as_bool) != Some(true))
             })
             .or_else(|| rounds_arr.last())
         {
@@ -450,6 +539,10 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
                 .get("finished")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let starts_after_previous = round
+                .get("startsAfterPrevious")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let url = round
                 .get("url")
                 .and_then(Value::as_str)
@@ -465,6 +558,18 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
                     ongoing,
                     finished,
                     is_past: !ongoing && finished,
+                    starts_at_ms: round.get("startsAt").and_then(Value::as_i64).or_else(|| {
+                        (!starts_after_previous)
+                            .then(|| {
+                                tour.get("dates")
+                                    .and_then(Value::as_array)
+                                    .and_then(|dates| dates.first())
+                                    .and_then(Value::as_i64)
+                            })
+                            .flatten()
+                    }),
+                    starts_after_previous,
+                    is_upcoming: !ongoing && !finished,
                     url,
                     rounds: parsed_rounds,
                     format: tour_info_str(tour, "format"),
@@ -483,7 +588,11 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
     out
 }
 
-fn parse_top_broadcast_item(item: &Value, is_past: bool) -> Option<LiveBroadcastSummary> {
+fn parse_top_broadcast_item(
+    item: &Value,
+    is_past: bool,
+    is_upcoming: bool,
+) -> Option<LiveBroadcastSummary> {
     let tour = item.get("tour")?;
     let tour_id = tour.get("id").and_then(Value::as_str)?.trim().to_string();
     if tour_id.is_empty() {
@@ -521,6 +630,10 @@ fn parse_top_broadcast_item(item: &Value, is_past: bool) -> Option<LiveBroadcast
         .or_else(|| tour.get("url").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
+    let starts_after_previous = round
+        .get("startsAfterPrevious")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(LiveBroadcastSummary {
         tour_id,
         tour_name,
@@ -529,6 +642,18 @@ fn parse_top_broadcast_item(item: &Value, is_past: bool) -> Option<LiveBroadcast
         ongoing,
         finished,
         is_past,
+        starts_at_ms: round.get("startsAt").and_then(Value::as_i64).or_else(|| {
+            (!starts_after_previous)
+                .then(|| {
+                    tour.get("dates")
+                        .and_then(Value::as_array)
+                        .and_then(|dates| dates.first())
+                        .and_then(Value::as_i64)
+                })
+                .flatten()
+        }),
+        starts_after_previous,
+        is_upcoming,
         url,
         rounds: Vec::new(),
         format: tour_info_str(tour, "format"),
@@ -551,7 +676,16 @@ pub fn parse_lichess_broadcast_top(body: &str) -> Vec<LiveBroadcastSummary> {
     let mut seen_tours = std::collections::HashSet::new();
     if let Some(arr) = v.get("active").and_then(Value::as_array) {
         for item in arr {
-            if let Some(sum) = parse_top_broadcast_item(item, false)
+            if let Some(sum) = parse_top_broadcast_item(item, false, false)
+                && seen_tours.insert(sum.tour_id.clone())
+            {
+                out.push(sum);
+            }
+        }
+    }
+    if let Some(arr) = v.get("upcoming").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(sum) = parse_top_broadcast_item(item, false, true)
                 && seen_tours.insert(sum.tour_id.clone())
             {
                 out.push(sum);
@@ -564,18 +698,7 @@ pub fn parse_lichess_broadcast_top(body: &str) -> Vec<LiveBroadcastSummary> {
         .and_then(Value::as_array)
     {
         for item in arr {
-            if let Some(sum) = parse_top_broadcast_item(item, true)
-                && seen_tours.insert(sum.tour_id.clone())
-            {
-                out.push(sum);
-            }
-        }
-    }
-    if out.is_empty()
-        && let Some(arr) = v.get("upcoming").and_then(Value::as_array)
-    {
-        for item in arr {
-            if let Some(sum) = parse_top_broadcast_item(item, false)
+            if let Some(sum) = parse_top_broadcast_item(item, true, false)
                 && seen_tours.insert(sum.tour_id.clone())
             {
                 out.push(sum);
@@ -585,11 +708,94 @@ pub fn parse_lichess_broadcast_top(body: &str) -> Vec<LiveBroadcastSummary> {
     out
 }
 
+/// Return the number of games expected in a broadcast round when the round has
+/// a non-empty `games` array.
+#[must_use]
+pub fn parse_broadcast_round_expected_games(json: &Value) -> Option<usize> {
+    let games = json.get("games").and_then(Value::as_array)?;
+    (!games.is_empty()).then_some(games.len())
+}
+
+/// Extract and trim the tournament time control from broadcast round metadata.
+#[must_use]
+pub fn parse_broadcast_round_tour_tc(json: &Value) -> Option<String> {
+    json.get("tour")
+        .and_then(|tour| tour.get("info"))
+        .and_then(|info| info.get("tc"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|tc| !tc.is_empty())
+        .map(str::to_string)
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+fn utc_hh_mm(ts_ms: i64) -> (String, String) {
+    let total_secs = ts_ms.div_euclid(1000);
+    let day = total_secs.div_euclid(86_400);
+    let day_secs = total_secs.rem_euclid(86_400);
+    let hour = day_secs / 3600;
+    let minute = day_secs % 3600 / 60;
+    let (year, month, date) = civil_from_days(day);
+    (
+        format!("{hour:02}:{minute:02}"),
+        format!("{year:04}-{month:02}-{date:02} {hour:02}:{minute:02}"),
+    )
+}
+
+/// Format an expected broadcast start relative to a supplied Unix timestamp.
+#[must_use]
+pub fn format_expected_start(
+    starts_at_ms: Option<i64>,
+    starts_after_previous: bool,
+    now_ms: i64,
+) -> Option<String> {
+    if let Some(ts) = starts_at_ms {
+        let delta_secs = ts.saturating_sub(now_ms) / 1000;
+        let (hh_mm, date_time) = utc_hh_mm(ts);
+        if delta_secs >= 86_400 {
+            let days = delta_secs / 86_400;
+            let hours = delta_secs % 86_400 / 3600;
+            Some(format!("Expected {date_time} UTC (in {days}d {hours}h)"))
+        } else if delta_secs >= 3600 {
+            let hours = delta_secs / 3600;
+            let minutes = delta_secs % 3600 / 60;
+            Some(format!("Expected {hh_mm} UTC (in {hours}h {minutes}m)"))
+        } else if delta_secs >= 60 {
+            Some(format!("Expected {hh_mm} UTC (in {}m)", delta_secs / 60))
+        } else if delta_secs > -3600 {
+            Some(format!("Expected to start shortly ({hh_mm} UTC)"))
+        } else {
+            None
+        }
+    } else if starts_after_previous {
+        Some("Starts after previous round".to_string())
+    } else {
+        None
+    }
+}
+
 /// Fetch active and recent Lichess official broadcasts (mirroring `lichess.org/broadcast`).
 /// Public broadcast endpoints are called anonymously so scoped user tokens never trigger 403.
 pub fn fetch_lichess_broadcasts(_token: Option<&str>) -> Result<Vec<LiveBroadcastSummary>> {
-    if let Ok(top_text) = get_text("https://lichess.org/api/broadcast/top", "application/json", None)
-    {
+    if let Ok(top_text) = get_text(
+        "https://lichess.org/api/broadcast/top",
+        "application/json",
+        None,
+    ) {
         let parsed = parse_lichess_broadcast_top(&top_text);
         if !parsed.is_empty() {
             return Ok(parsed);
@@ -632,6 +838,11 @@ pub fn fetch_lichess_broadcast_tour_rounds(tour_id: &str) -> Result<Vec<LichessB
                 name: rname,
                 ongoing: r.get("ongoing").and_then(Value::as_bool).unwrap_or(false),
                 finished: r.get("finished").and_then(Value::as_bool).unwrap_or(false),
+                starts_at_ms: r.get("startsAt").and_then(Value::as_i64),
+                starts_after_previous: r
+                    .get("startsAfterPrevious")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })
         })
         .collect())
@@ -674,6 +885,8 @@ fn game_to_live_entry(
     };
     let event = game.event().to_string();
     let tc = game.header("TimeControl").unwrap_or("").to_string();
+    let initial_centis = parse_initial_time_centis(&game);
+    let increment_centis = parse_broadcast_tc_centis(&tc).and_then(|(_, increment)| increment);
     let res = game.result().trim().to_string();
     let status_text = if ongoing || res == "*" {
         "Live".to_string()
@@ -703,6 +916,8 @@ fn game_to_live_entry(
         pgn_round_id,
         refresh_target,
         think_time_secs: None,
+        initial_centis,
+        increment_centis,
         game: Some(game),
     }
 }
@@ -882,6 +1097,44 @@ pub fn fetch_lichess_broadcast_round_games(
     if let Ok(meta) = fetch_lichess_broadcast_round_meta(round_id) {
         let overlays = parse_broadcast_round_clock_overlay(&meta);
         apply_broadcast_round_overlays(&mut entries, &overlays);
+        let tour_tc = parse_broadcast_round_tour_tc(&meta);
+        let tour_parsed = tour_tc.as_deref().and_then(parse_broadcast_tc_centis);
+        for entry in &mut entries {
+            let game_init = entry.game.as_ref().and_then(parse_initial_time_centis);
+            let live_max = entry
+                .white
+                .clock
+                .into_iter()
+                .chain(entry.black.clock)
+                .map(|clock| clock.centis)
+                .max();
+            let prefer_tour = tour_parsed.is_some_and(|(tour_init, _)| {
+                game_init.is_none_or(|game_init| {
+                    live_max.is_some_and(|live| {
+                        live > game_init.saturating_mul(3) && live <= tour_init.saturating_mul(3)
+                    })
+                })
+            });
+            let (initial_centis, increment_centis) = match (tour_parsed, prefer_tour) {
+                (Some((tour_init, tour_increment)), true) => {
+                    (Some(tour_init), tour_increment.or(entry.increment_centis))
+                }
+                _ => (
+                    game_init.or(entry.initial_centis),
+                    entry.increment_centis.or_else(|| {
+                        parse_broadcast_tc_centis(&entry.time_control)
+                            .and_then(|(_, increment)| increment)
+                    }),
+                ),
+            };
+            entry.initial_centis = initial_centis;
+            entry.increment_centis = increment_centis;
+            if entry.time_control.is_empty()
+                && let Some(tc) = tour_tc.as_ref()
+            {
+                entry.time_control = tc.clone();
+            }
+        }
     }
     Ok(entries)
 }
@@ -967,6 +1220,8 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
             pgn_round_id: None,
             refresh_target: Some(LiveRefreshTarget::LichessGameId(game_id.to_string())),
             think_time_secs: None,
+            initial_centis: None,
+            increment_centis: None,
             game: None,
         });
     }
@@ -1045,6 +1300,10 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
     } else {
         format!("https://lichess.org/{id}")
     };
+    let time_control = game.header("TimeControl").unwrap_or(&speed).to_string();
+    let initial_centis = parse_initial_time_centis(&game);
+    let increment_centis =
+        parse_broadcast_tc_centis(&time_control).and_then(|(_, increment)| increment);
     let mut entry = LiveGameEntry {
         id: id.clone(),
         source: LiveSource::LichessServer,
@@ -1052,7 +1311,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
         url,
         white,
         black,
-        time_control: game.header("TimeControl").unwrap_or(&speed).to_string(),
+        time_control,
         ongoing,
         status_text: v
             .get("status")
@@ -1062,6 +1321,8 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
         pgn_round_id: None,
         refresh_target: (!id.is_empty()).then_some(LiveRefreshTarget::LichessGameId(id)),
         think_time_secs: None,
+        initial_centis,
+        increment_centis,
         game: None,
     };
     apply_live_metadata_to_game(&mut game, &entry);
@@ -1092,9 +1353,7 @@ fn tv_channel_order(channel: &str) -> Option<(usize, &'static str)> {
 fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> {
     let mut standard: Vec<(usize, &'static str, LiveGameEntry)> = entries
         .into_iter()
-        .filter_map(|e| {
-            tv_channel_order(&e.time_control).map(|(ord, ch_lbl)| (ord, ch_lbl, e))
-        })
+        .filter_map(|e| tv_channel_order(&e.time_control).map(|(ord, ch_lbl)| (ord, ch_lbl, e)))
         .collect();
     standard.sort_by_key(|(ord, _, _)| *ord);
     if standard.is_empty() {
@@ -1115,7 +1374,9 @@ fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> 
         std::collections::HashMap::new();
     if !ids.is_empty()
         && let Ok(resp) = agent
-            .post("https://lichess.org/api/games/export/_ids?pgnInJson=true&clocks=true&evals=false")
+            .post(
+                "https://lichess.org/api/games/export/_ids?pgnInJson=true&clocks=true&evals=false",
+            )
             .set("User-Agent", USER_AGENT)
             .set("Accept", "application/x-ndjson")
             .set("Accept-Language", "en-US,en;q=0.9")
@@ -1171,7 +1432,11 @@ fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> 
         let mut profiles: std::collections::HashMap<String, (Option<String>, Option<String>)> =
             std::collections::HashMap::new();
         for u in users {
-            let Some(id) = u.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+            let Some(id) = u
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+            else {
                 continue;
             };
             let prof = u.get("profile").unwrap_or(&Value::Null);
@@ -1182,8 +1447,16 @@ fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> 
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| {
-                    let first = prof.get("firstName").and_then(Value::as_str).unwrap_or("").trim();
-                    let last = prof.get("lastName").and_then(Value::as_str).unwrap_or("").trim();
+                    let first = prof
+                        .get("firstName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let last = prof
+                        .get("lastName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
                     let joined = format!("{first} {last}").trim().to_string();
                     (!joined.is_empty()).then_some(joined)
                 });
@@ -1416,6 +1689,8 @@ pub fn stream_lichess_game(
                             pgn_round_id: None,
                             refresh_target: Some(LiveRefreshTarget::LichessGameId(gid.to_string())),
                             think_time_secs: None,
+                            initial_centis,
+                            increment_centis: Some(increment_centis),
                             game: Some(game.clone()),
                         };
                         on_update(LiveStreamUpdate::Snapshot {
@@ -1500,7 +1775,16 @@ pub fn stream_lichess_game(
                     }
                     let finished_status = matches!(
                         status_text.as_str(),
-                        "mate" | "resign" | "stalemate" | "timeout" | "draw" | "outoftime" | "cheat" | "noStart" | "aborted" | "variantEnd"
+                        "mate"
+                            | "resign"
+                            | "stalemate"
+                            | "timeout"
+                            | "draw"
+                            | "outoftime"
+                            | "cheat"
+                            | "noStart"
+                            | "aborted"
+                            | "variantEnd"
                     );
                     if finished_status {
                         ongoing = false;
@@ -1541,6 +1825,8 @@ pub fn stream_lichess_game(
                         pgn_round_id: None,
                         refresh_target: Some(LiveRefreshTarget::LichessGameId(gid.to_string())),
                         think_time_secs: None,
+                        initial_centis,
+                        increment_centis: Some(increment_centis),
                         game: Some(game.clone()),
                     };
                     on_update(LiveStreamUpdate::Snapshot {
@@ -1586,6 +1872,8 @@ pub fn stream_lichess_game(
             pgn_round_id: None,
             refresh_target: Some(LiveRefreshTarget::LichessGameId(gid.to_string())),
             think_time_secs: None,
+            initial_centis,
+            increment_centis: Some(increment_centis),
             game: Some(game),
         };
         on_update(LiveStreamUpdate::Snapshot {
@@ -1637,9 +1925,8 @@ pub fn poll_lichess_rematch(
 ) -> Option<LiveGameEntry> {
     let gid = finished_game_id.trim();
     if !gid.is_empty() {
-        let export_url = format!(
-            "https://lichess.org/game/export/{gid}?pgnInJson=true&clocks=true&evals=false"
-        );
+        let export_url =
+            format!("https://lichess.org/game/export/{gid}?pgnInJson=true&clocks=true&evals=false");
         if let Ok(val) = get_json(&export_url, None)
             && let Some(rematch_id) = val
                 .get("rematch")
@@ -1653,18 +1940,14 @@ pub fn poll_lichess_rematch(
     }
     for player in [white_user, black_user] {
         let trimmed = player.trim();
-        if trimmed.is_empty() || trimmed == "?" || trimmed.eq_ignore_ascii_case("Featured opponent") {
+        if trimmed.is_empty() || trimmed == "?" || trimmed.eq_ignore_ascii_case("Featured opponent")
+        {
             continue;
         }
         if let Ok(entry) = fetch_lichess_user_current_game(trimmed, token)
             && entry.ongoing
             && entry.id != gid
-            && players_match_pair(
-                &entry.white.name,
-                &entry.black.name,
-                white_user,
-                black_user,
-            )
+            && players_match_pair(&entry.white.name, &entry.black.name, white_user, black_user)
         {
             return Some(entry);
         }
@@ -1689,12 +1972,7 @@ pub fn poll_chesscom_rematch(
         if !prev.is_empty() && entry.url == prev {
             break;
         }
-        if players_match_pair(
-            &entry.white.name,
-            &entry.black.name,
-            white_user,
-            black_user,
-        ) {
+        if players_match_pair(&entry.white.name, &entry.black.name, white_user, black_user) {
             return Some(entry);
         }
     }
@@ -1866,7 +2144,11 @@ pub fn fetch_chesscom_live_games(username_opt: Option<&str>) -> Result<Vec<LiveG
             entry.time_control = format!("{time_class} {tc}").trim().to_string();
             entry.event = format!("Chess.com {}", time_class);
             if let Some(p) = profiles.get(&entry.white.name.to_ascii_lowercase()) {
-                entry.white.real_name = entry.white.real_name.clone().or_else(|| p.real_name.clone());
+                entry.white.real_name = entry
+                    .white
+                    .real_name
+                    .clone()
+                    .or_else(|| p.real_name.clone());
                 entry.white.avatar_url = p.avatar_url.clone();
                 entry.white.title = entry.white.title.or(p.title);
                 entry.white.country_code = entry
@@ -1877,7 +2159,11 @@ pub fn fetch_chesscom_live_games(username_opt: Option<&str>) -> Result<Vec<LiveG
                 entry.white.flair = entry.white.flair.clone().or_else(|| p.flair.clone());
             }
             if let Some(p) = profiles.get(&entry.black.name.to_ascii_lowercase()) {
-                entry.black.real_name = entry.black.real_name.clone().or_else(|| p.real_name.clone());
+                entry.black.real_name = entry
+                    .black
+                    .real_name
+                    .clone()
+                    .or_else(|| p.real_name.clone());
                 entry.black.avatar_url = p.avatar_url.clone();
                 entry.black.title = entry.black.title.or(p.title);
                 entry.black.country_code = entry
@@ -2010,6 +2296,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_lichess_broadcast_top_upcoming_and_expected_starts() {
+        let top = json!({
+            "active": [{
+                "tour": {"id": "active", "name": "Active"},
+                "round": {"id": "active-round"}
+            }],
+            "upcoming": [
+                {
+                    "tour": {"id": "active", "name": "Duplicate"},
+                    "round": {"id": "duplicate-round"}
+                },
+                {
+                    "tour": {
+                        "id": "upcoming",
+                        "name": "Upcoming",
+                        "dates": [1_800_000_000_000_i64]
+                    },
+                    "round": {
+                        "id": "upcoming-round",
+                        "startsAt": 1_800_000_123_000_i64,
+                        "startsAfterPrevious": true
+                    }
+                },
+                {
+                    "tour": {"id": "upcoming-fallback", "dates": [1_800_000_456_000_i64]},
+                    "round": {"id": "upcoming-fallback-round"}
+                }
+            ],
+            "past": {
+                "currentPageResults": [{
+                    "tour": {"id": "past"},
+                    "round": {"id": "past-round", "finished": true}
+                }]
+            }
+        })
+        .to_string();
+
+        let parsed = parse_lichess_broadcast_top(&top);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].tour_id, "active");
+        assert!(!parsed[0].is_upcoming);
+        assert_eq!(parsed[1].tour_id, "upcoming");
+        assert!(parsed[1].is_upcoming);
+        assert!(!parsed[1].is_past);
+        assert_eq!(parsed[1].starts_at_ms, Some(1_800_000_123_000));
+        assert!(parsed[1].starts_after_previous);
+        assert_eq!(parsed[2].starts_at_ms, Some(1_800_000_456_000));
+        assert!(parsed[2].is_upcoming);
+        assert_eq!(parsed[3].tour_id, "past");
+        assert!(parsed[3].is_past);
+        assert!(!parsed[3].is_upcoming);
+    }
+
+    #[test]
     fn parses_initial_time_centis_from_headers_and_clocks() {
         let g = parse_pgn(b"[TimeControl \"60+0\"]\n\n1. e4 {[%clk 0:01:00]} *")
             .unwrap()
@@ -2024,6 +2364,111 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(parse_initial_time_centis(&g2), Some(720_000));
+    }
+
+    #[test]
+    fn parses_rapid_and_explicit_time_controls_accurately() {
+        let rapid = parse_pgn(
+            b"[TimeControl \"15+10\"]\n\n1. e4 {[%clk 14:59]} e5 {[%clk 14:58]} 2. Nf3 {[%clk 14:57]} *",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(parse_initial_time_centis(&rapid), Some(90_000));
+
+        let pgn_seconds = parse_pgn(b"[TimeControl \"900+10\"]\n\n1. e4 *")
+            .unwrap()
+            .remove(0);
+        assert_eq!(parse_initial_time_centis(&pgn_seconds), Some(90_000));
+
+        let short_seconds = parse_pgn(b"[TimeControl \"60+0\"]\n\n1. e4 *")
+            .unwrap()
+            .remove(0);
+        assert_eq!(parse_initial_time_centis(&short_seconds), Some(6_000));
+
+        let sixty_second_game =
+            parse_pgn(b"[TimeControl \"60+0\"]\n\n1. e4 {[%clk 0:58]} 1... e5 {[%clk 0:57]} *")
+                .unwrap()
+                .remove(0);
+        assert_eq!(parse_initial_time_centis(&sixty_second_game), Some(6_000));
+
+        for (tc, expected) in [
+            ("15m+10s", 90_000),
+            ("90'+30\"", 540_000),
+            ("15 min + 10 sec", 90_000),
+        ] {
+            let pgn = format!("[TimeControl \"{tc}\"]\n\n1. e4 *");
+            let game = parse_pgn(pgn.as_bytes()).unwrap().remove(0);
+            assert_eq!(parse_initial_time_centis(&game), Some(expected), "{tc}");
+        }
+
+        let no_tc = parse_pgn(b"\n\n1. e4 {[%clk 0:10]} e5 {[%clk 0:15]} *")
+            .unwrap()
+            .remove(0);
+        assert_eq!(parse_initial_time_centis(&no_tc), Some(1_500));
+    }
+
+    #[test]
+    fn parses_broadcast_time_controls_and_round_metadata() {
+        for (tc, expected) in [
+            ("15+10", (90_000, Some(1_000))),
+            ("3+2", (18_000, Some(200))),
+            ("90'+30\"", (540_000, Some(3_000))),
+            ("90 min + 30 sec", (540_000, Some(3_000))),
+            ("40/90' + 30' + 30\"", (540_000, Some(3_000))),
+            ("40/90+30", (540_000, Some(3_000))),
+            ("15m+10s", (90_000, Some(1_000))),
+            ("900+10", (90_000, Some(1_000))),
+        ] {
+            assert_eq!(parse_broadcast_tc_centis(tc), Some(expected), "{tc}");
+        }
+
+        let meta = json!({
+            "games": [{"id": "a"}, {"id": "b"}],
+            "tour": {"info": {"tc": " 15+10 "}}
+        });
+        assert_eq!(parse_broadcast_round_expected_games(&meta), Some(2));
+        assert_eq!(
+            parse_broadcast_round_expected_games(&json!({"games": []})),
+            None
+        );
+        assert_eq!(
+            parse_broadcast_round_tour_tc(&meta).as_deref(),
+            Some("15+10")
+        );
+        assert_eq!(
+            parse_broadcast_round_tour_tc(&json!({"tour": {"info": {"tc": "  "}}})),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_expected_broadcast_start_times() {
+        assert_eq!(
+            format_expected_start(Some(90_000_000), false, 0).as_deref(),
+            Some("Expected 1970-01-02 01:00 UTC (in 1d 1h)")
+        );
+        assert_eq!(
+            format_expected_start(Some(3_723_000), false, 0).as_deref(),
+            Some("Expected 01:02 UTC (in 1h 2m)")
+        );
+        assert_eq!(
+            format_expected_start(Some(300_000), false, 0).as_deref(),
+            Some("Expected 00:05 UTC (in 5m)")
+        );
+        assert_eq!(
+            format_expected_start(Some(30_000), false, 0).as_deref(),
+            Some("Expected to start shortly (00:00 UTC)")
+        );
+        assert_eq!(
+            format_expected_start(Some(-30_000), false, 0).as_deref(),
+            Some("Expected to start shortly (23:59 UTC)")
+        );
+        assert_eq!(format_expected_start(Some(-3_600_000), true, 0), None);
+        assert_eq!(
+            format_expected_start(None, true, 0).as_deref(),
+            Some("Starts after previous round")
+        );
+        assert_eq!(format_expected_start(None, false, 0), None);
     }
 
     #[test]
@@ -2059,6 +2504,24 @@ mod tests {
         let g = entry.game.unwrap();
         assert_eq!(g.header("WhiteTitle"), Some("GM"));
         assert_eq!(g.header("WhiteElo"), Some("2820"));
+    }
+
+    #[test]
+    fn parse_broadcast_tc_centis_multi_stage_and_increment_plausibility() {
+        assert_eq!(
+            parse_broadcast_tc_centis("40/5400:20/1800:900+30"),
+            Some((540_000, Some(3_000)))
+        );
+        let g_inc = parse_pgn(
+            b"[Event \"Inc\"]\n[TimeControl \"10+60\"]\n\n1. e4 {[%clk 0:01:08]} e5 {[%clk 0:01:09]} *\n",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(
+            parse_initial_time_centis(&g_inc),
+            Some(1_000),
+            "10+60 with ~1m clocks due to +60s increment must stay 10s, not 10m"
+        );
     }
 
     #[test]

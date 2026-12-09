@@ -218,6 +218,7 @@ struct ReviewPosition {
     fen: String,
     turn: Color,
     pos_hash: u64,
+    shallow_obvious: bool,
 }
 
 /// One graded mainline move.
@@ -248,8 +249,11 @@ pub struct MoveReview {
     /// Win-probability drop (`0.0..=100.0`) between the best move (PV 1) and
     /// second-best move (PV 2) before this move was played.
     pub criticality: Option<f64>,
-    /// True when the position was critical (`criticality >= 15%`) and the
-    /// player found the singular best move.
+    /// True when the player found a sound non-pawn piece sacrifice (`!!`) as
+    /// the best move in a competitive, sharp position.
+    pub is_brilliant: bool,
+    /// True when the position was critical and the player found a non-trivial
+    /// singular best move (`!`).
     pub is_only_move_great: bool,
     /// Time spent on this move in seconds, when `[%clk]` annotations exist.
     pub move_time_secs: Option<f64>,
@@ -281,6 +285,7 @@ impl Default for MoveReview {
             accuracy: None,
             quality: Quality::Unknown,
             criticality: None,
+            is_brilliant: false,
             is_only_move_great: false,
             move_time_secs: None,
             clock_remaining_secs: None,
@@ -292,12 +297,13 @@ impl Default for MoveReview {
 }
 
 impl MoveReview {
-    /// Decisive evaluation swings, critical only-moves, and notable clock leaks.
+    /// Decisive evaluation swings, brilliant sacrifices, critical only-moves, and notable clock leaks.
     pub fn is_key_moment(&self) -> bool {
         matches!(
             self.quality,
             Quality::Inaccuracy | Quality::Mistake | Quality::Blunder
-        ) || self.is_only_move_great
+        ) || self.is_brilliant
+            || self.is_only_move_great
             || self.time_tag.is_some()
     }
 }
@@ -338,6 +344,7 @@ pub struct ReviewState {
     next: usize,
     last_info: Option<EngineInfo>,
     last_infos: std::collections::BTreeMap<usize, EngineInfo>,
+    shallow_infos: std::collections::BTreeMap<usize, EngineInfo>,
     pending_cache_writes: Vec<crate::analysis_cache::CachedAnalysis>,
     two_pass_enabled: bool,
     deepen_queue: std::collections::VecDeque<usize>,
@@ -375,6 +382,7 @@ impl ReviewState {
                     fen: Fen::from_position(position, EnPassantMode::Legal).to_string(),
                     turn: position.turn(),
                     pos_hash: position.position_hash(),
+                    shallow_obvious: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -392,6 +400,7 @@ impl ReviewState {
             next: 0,
             last_info: None,
             last_infos: std::collections::BTreeMap::new(),
+            shallow_infos: std::collections::BTreeMap::new(),
             pending_cache_writes: Vec::new(),
             two_pass_enabled: false,
             deepen_queue: std::collections::VecDeque::new(),
@@ -652,6 +661,7 @@ impl ReviewState {
             let position = &self.positions[self.next];
             self.last_info = None;
             self.last_infos.clear();
+            self.shallow_infos.clear();
             self.current_pos_started = Some(Instant::now());
             self.request = Some(engine.analyze(position.fen.clone(), 2, self.config.limit));
             return true;
@@ -664,6 +674,7 @@ impl ReviewState {
             let position = &self.positions[target_idx];
             self.last_info = None;
             self.last_infos.clear();
+            self.shallow_infos.clear();
             self.current_pos_started = Some(Instant::now());
             self.request = Some(engine.analyze(position.fen.clone(), 2, self.deepen_limit()));
             return true;
@@ -678,6 +689,9 @@ impl ReviewState {
             let mpv = info.multipv.max(1);
             if mpv == 1 || self.last_info.is_none() {
                 self.last_info = Some(info.clone());
+            }
+            if info.depth <= 2 {
+                self.shallow_infos.insert(mpv, info.clone());
             }
             self.last_infos.insert(mpv, info);
         }
@@ -719,15 +733,33 @@ impl ReviewState {
             .or_else(|| self.last_info.take())
             .unwrap_or_default();
         let pv2_info = self.last_infos.remove(&2);
+        let shallow_pv1 = self.shallow_infos.remove(&1);
+        let shallow_pv2 = self.shallow_infos.remove(&2);
         self.last_info = None;
         self.last_infos.clear();
+        self.shallow_infos.clear();
 
-        let position = &self.positions[target_idx];
+        let pos_turn = self.positions[target_idx].turn;
+        let pos_hash = self.positions[target_idx].pos_hash;
+        let pos_fen = self.positions[target_idx].fen.clone();
         let best_uci = if !pv1_info.pv.is_empty() {
             pv1_info.pv.first().cloned()
         } else {
             (best != "(none)").then(|| best.to_string())
         };
+        if let (Some(s1), Some(s2)) = (shallow_pv1.as_ref(), shallow_pv2.as_ref()) {
+            let shallow_best_matches =
+                s1.pv.first().is_some() && s1.pv.first() == best_uci.as_ref();
+            let shallow_lead = match (s1.score, s2.score) {
+                (Some(sc1), Some(sc2)) => {
+                    let sw1 = WhiteScore::from_side_to_move(sc1, pos_turn).win_percent_for(pos_turn);
+                    let sw2 = WhiteScore::from_side_to_move(sc2, pos_turn).win_percent_for(pos_turn);
+                    (sw1 - sw2) >= 15.0
+                }
+                _ => false,
+            };
+            self.positions[target_idx].shallow_obvious = shallow_best_matches && shallow_lead;
+        }
         let mut pv = pv1_info.pv.clone();
         if pv.is_empty()
             && let Some(b) = &best_uci
@@ -757,8 +789,8 @@ impl ReviewState {
                 }
                 self.pending_cache_writes
                     .push(crate::analysis_cache::CachedAnalysis {
-                        pos_hash: position.pos_hash,
-                        fen: position.fen.clone(),
+                        pos_hash,
+                        fen: pos_fen.clone(),
                         engine_family: crate::analysis_cache::EngineFamily::Stockfish,
                         engine_name: String::new(),
                         multipv: mpv,
@@ -781,7 +813,7 @@ impl ReviewState {
             best: best_uci,
             white_cp: pv1_info
                 .score
-                .map(|score| score_white_cp(score, position.turn)),
+                .map(|score| score_white_cp(score, pos_turn)),
             pv,
             second_eval: pv2_info.and_then(|i| i.score),
             depth: (pv1_info.depth > 0).then_some(pv1_info.depth),
@@ -820,8 +852,20 @@ impl ReviewState {
 
         let mut out = Vec::with_capacity(self.nodes.len().saturating_sub(1));
         for index in 1..self.nodes.len() {
+            let prev_node_idx = self.nodes[index - 1];
             let node = self.nodes[index];
-            let Some(ply) = game.nodes[node].mv.as_ref() else {
+            let (Some(prev_node_ref), Some(node_ref)) =
+                (game.nodes.get(prev_node_idx), game.nodes.get(node))
+            else {
+                continue;
+            };
+            // Verify the tree has not been compacted/edited out from under the review.
+            if prev_node_ref.pos.position_hash() != self.positions[index - 1].pos_hash
+                || node_ref.pos.position_hash() != self.positions[index].pos_hash
+            {
+                continue;
+            }
+            let Some(ply) = node_ref.mv.as_ref() else {
                 continue;
             };
             // Only show completed pairs. The last analyzed position has no
@@ -832,7 +876,7 @@ impl ReviewState {
             ) else {
                 continue;
             };
-            let legal = game.nodes[self.nodes[index - 1]].pos.legal_moves().len();
+            let legal = prev_node_ref.pos.legal_moves().len();
             let criticality = match (before.eval, before.second_eval) {
                 (Some(pv1_s), Some(pv2_s)) => {
                     let w1 =
@@ -871,8 +915,34 @@ impl ReviewState {
                 };
                 (quality, cp_loss, win_before, win_after, accuracy)
             };
-            let is_only_move_great =
-                quality == Quality::Best && criticality.is_some_and(|k| k >= 15.0);
+            let parent_node = game.nodes[node].parent.unwrap_or(self.nodes[index - 1]);
+            let pos_before = game.nodes[parent_node].pos.cozy_board();
+            let pos_after = game.nodes[node].pos.cozy_board();
+            let cozy_mv = cozy_chess::util::parse_uci_move(pos_before, &ply.uci).ok();
+            let (prev_was_capture, prev_to) = game.nodes[parent_node]
+                .parent
+                .and_then(|gp| {
+                    let prev_ply = game.nodes[parent_node].mv.as_ref()?;
+                    let gp_board = game.nodes[gp].pos.cozy_board();
+                    let pmv = cozy_chess::util::parse_uci_move(gp_board, &prev_ply.uci).ok()?;
+                    Some((captured_piece(gp_board, pmv).is_some(), Some(pmv.to)))
+                })
+                .unwrap_or((false, None));
+            let (is_brilliant, is_only_move_great) = classify_great_and_brilliant(
+                pos_before,
+                pos_after,
+                cozy_mv,
+                prev_was_capture,
+                prev_to,
+                quality,
+                win_after,
+                legal,
+                ply.color,
+                before.eval,
+                before.second_eval,
+                criticality,
+                self.positions[index - 1].shallow_obvious,
+            );
             let clk = clock_map.get(&node).copied();
             let move_time_secs = clk.and_then(|c| c.move_time_secs);
             let clock_remaining_secs = clk.map(|c| c.remaining_secs);
@@ -913,6 +983,7 @@ impl ReviewState {
                 accuracy,
                 quality,
                 criticality,
+                is_brilliant,
                 is_only_move_great,
                 move_time_secs,
                 clock_remaining_secs,
@@ -951,19 +1022,25 @@ impl ReviewState {
         self.nodes.iter().position(|&n| n == node)
     }
 
-    /// Per-color move quality counts (including critical only-move Great finds).
+    /// Per-color move quality counts (including Brilliant sacrifices and Great finds).
     pub fn quality_counts_by_color(&self, moves: &[MoveReview]) -> ColorQualityCounts {
         let mut counts = ColorQualityCounts::default();
         for mov in moves {
             match mov.color {
                 Color::White => {
                     counts.white[mov.quality.index()] += 1;
+                    if mov.is_brilliant {
+                        counts.white_brilliant += 1;
+                    }
                     if mov.is_only_move_great {
                         counts.white_great += 1;
                     }
                 }
                 Color::Black => {
                     counts.black[mov.quality.index()] += 1;
+                    if mov.is_brilliant {
+                        counts.black_brilliant += 1;
+                    }
                     if mov.is_only_move_great {
                         counts.black_great += 1;
                     }
@@ -1018,8 +1095,220 @@ impl ReviewState {
 pub struct ColorQualityCounts {
     pub white: [usize; 8],
     pub black: [usize; 8],
+    pub white_brilliant: usize,
+    pub black_brilliant: usize,
     pub white_great: usize,
     pub black_great: usize,
+}
+
+fn piece_cp(piece: cozy_chess::Piece) -> i32 {
+    match piece {
+        cozy_chess::Piece::Pawn => 100,
+        cozy_chess::Piece::Knight => 300,
+        cozy_chess::Piece::Bishop => 320,
+        cozy_chess::Piece::Rook => 500,
+        cozy_chess::Piece::Queen => 900,
+        cozy_chess::Piece::King => 10_000,
+    }
+}
+
+fn captured_piece(board: &cozy_chess::Board, mv: cozy_chess::Move) -> Option<cozy_chess::Piece> {
+    let mover = board.side_to_move();
+    if board.color_on(mv.to) == Some(!mover) {
+        return board.piece_on(mv.to);
+    }
+    if board.piece_on(mv.from) == Some(cozy_chess::Piece::Pawn)
+        && mv.from.file() != mv.to.file()
+        && board.piece_on(mv.to).is_none()
+    {
+        return Some(cozy_chess::Piece::Pawn);
+    }
+    None
+}
+
+fn attackers_to(
+    board: &cozy_chess::Board,
+    sq: cozy_chess::Square,
+    by_color: cozy_chess::Color,
+) -> cozy_chess::BitBoard {
+    let occ = board.occupied();
+    let pawns =
+        cozy_chess::get_pawn_attacks(sq, !by_color) & board.pieces(cozy_chess::Piece::Pawn);
+    let knights = cozy_chess::get_knight_moves(sq) & board.pieces(cozy_chess::Piece::Knight);
+    let kings = cozy_chess::get_king_moves(sq) & board.pieces(cozy_chess::Piece::King);
+    let diag = cozy_chess::get_bishop_moves(sq, occ)
+        & (board.pieces(cozy_chess::Piece::Bishop) | board.pieces(cozy_chess::Piece::Queen));
+    let ortho = cozy_chess::get_rook_moves(sq, occ)
+        & (board.pieces(cozy_chess::Piece::Rook) | board.pieces(cozy_chess::Piece::Queen));
+    (pawns | knights | kings | diag | ortho) & board.colors(by_color)
+}
+
+fn min_attacker_cp(
+    board: &cozy_chess::Board,
+    attackers: cozy_chess::BitBoard,
+) -> Option<i32> {
+    attackers
+        .into_iter()
+        .filter_map(|sq| board.piece_on(sq).map(piece_cp))
+        .min()
+}
+
+fn legal_capturers_to(
+    board: &cozy_chess::Board,
+    sq: cozy_chess::Square,
+) -> cozy_chess::BitBoard {
+    let mut mask = cozy_chess::BitBoard::EMPTY;
+    board.generate_moves(|moves| {
+        if moves.to.has(sq) {
+            mask |= moves.from.bitboard();
+        }
+        false
+    });
+    mask
+}
+
+fn is_piece_en_prise(
+    board: &cozy_chess::Board,
+    sq: cozy_chess::Square,
+    friendly: cozy_chess::Color,
+    piece_val: i32,
+) -> bool {
+    let opp = !friendly;
+    let opp_attackers = if board.side_to_move() == opp {
+        legal_capturers_to(board, sq)
+    } else {
+        attackers_to(board, sq, opp)
+    };
+    if opp_attackers.is_empty() {
+        return false;
+    }
+    let friendly_defenders = attackers_to(board, sq, friendly);
+    let attacked_by_cheaper =
+        min_attacker_cp(board, opp_attackers).is_some_and(|min_att| min_att < piece_val);
+    attacked_by_cheaper || opp_attackers.len() > friendly_defenders.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_great_and_brilliant(
+    pos_before: &cozy_chess::Board,
+    pos_after: &cozy_chess::Board,
+    mv: Option<cozy_chess::Move>,
+    prev_was_capture: bool,
+    prev_to: Option<cozy_chess::Square>,
+    quality: Quality,
+    win_after: Option<f64>,
+    legal: usize,
+    mover_color: Color,
+    before_eval: Option<Score>,
+    second_eval: Option<Score>,
+    criticality: Option<f64>,
+    shallow_obvious: bool,
+) -> (bool, bool) {
+    // Shared non-triviality gate:
+    // 1. Best move, sound after-position (not collapsing into a lost position), and not Forced.
+    if quality != Quality::Best || legal <= 1 || win_after.is_some_and(|wa| wa < 30.0) {
+        return (false, false);
+    }
+    let Some(mv) = mv else {
+        return (false, false);
+    };
+    // 2. Mover was NOT in check before the move.
+    if !pos_before.checkers().is_empty() {
+        return (false, false);
+    }
+    // 3. Move is NOT a queen promotion.
+    if mv.promotion == Some(cozy_chess::Piece::Queen) {
+        return (false, false);
+    }
+    // 4. Position is competitive.
+    let Some(pv1_s) = before_eval else {
+        return (false, false);
+    };
+    let w1 = WhiteScore::from_side_to_move(pv1_s, mover_color).win_percent_for(mover_color);
+    if w1 < 30.0 {
+        return (false, false);
+    }
+    let w2 = if let Some(pv2_s) = second_eval {
+        if matches!(pv2_s, Score::Mate(m) if m > 0) {
+            return (false, false);
+        }
+        let w2_val = WhiteScore::from_side_to_move(pv2_s, mover_color).win_percent_for(mover_color);
+        if w2_val >= 88.0 {
+            return (false, false);
+        }
+        Some(w2_val)
+    } else {
+        None
+    };
+
+    // Exclude simple same-square recaptures for both Brilliant and Great.
+    if prev_was_capture && prev_to == Some(mv.to) {
+        return (false, false);
+    }
+
+    let mover = pos_before.side_to_move();
+    let opp = !mover;
+    let captured = captured_piece(pos_before, mv);
+    let captured_val = captured.map_or(0, piece_cp);
+
+    // Brilliant (`!!`): sound non-pawn piece sacrifice in a sharp position.
+    let moved_piece = pos_before.piece_on(mv.from);
+    let is_non_pawn_non_king = |p: cozy_chess::Piece| {
+        matches!(
+            p,
+            cozy_chess::Piece::Knight
+                | cozy_chess::Piece::Bishop
+                | cozy_chess::Piece::Rook
+                | cozy_chess::Piece::Queen
+        )
+    };
+    let moved_piece_sac = moved_piece
+        .filter(|&p| is_non_pawn_non_king(p))
+        .is_some_and(|p| {
+            let val = piece_cp(p);
+            val >= captured_val + 150 && is_piece_en_prise(pos_after, mv.to, mover, val)
+        });
+    let left_other_piece_sac = (pos_after.colors(mover)
+        & !(pos_after.pieces(cozy_chess::Piece::Pawn) | pos_after.pieces(cozy_chess::Piece::King)))
+    .into_iter()
+    .any(|sq| {
+        if sq == mv.to {
+            return false;
+        }
+        let Some(p) = pos_after.piece_on(sq) else {
+            return false;
+        };
+        let val = piece_cp(p);
+        val >= captured_val + 150
+            && !is_piece_en_prise(pos_before, sq, mover, val)
+            && is_piece_en_prise(pos_after, sq, mover, val)
+    });
+    let sharp_for_brilliant =
+        criticality.is_some_and(|k| k >= 10.0) || w2.is_some_and(|w2_val| w2_val < 82.0);
+    let is_brilliant = (moved_piece_sac || left_other_piece_sac) && sharp_for_brilliant;
+    if is_brilliant {
+        return (true, false);
+    }
+
+    // Great (`!`): passes shared gate, !is_brilliant, not a capture of a free hanging
+    // piece, not a shallow-obvious capture/check, and has decisive criticality.
+    let is_capture = captured.is_some();
+    if is_capture && attackers_to(pos_after, mv.to, opp).is_empty() {
+        return (false, false);
+    }
+    let gives_check = !pos_after.checkers().is_empty();
+    if shallow_obvious && (is_capture || gives_check) {
+        return (false, false);
+    }
+    let is_only_move_great = criticality.is_some_and(|crit| {
+        crit >= 18.0
+            || (crit >= 15.0
+                && w2.is_some_and(|w2_val| {
+                    (w2_val < 38.0 && w1 >= 48.0) || (w2_val <= 60.0 && w1 >= 75.0)
+                }))
+    });
+
+    (false, is_only_move_great)
 }
 
 /// Convert a side-to-move UCI score to White's perspective in centipawns.
@@ -1568,9 +1857,29 @@ fn move_number_label(mov: &MoveReview) -> String {
     }
 }
 
+/// Estimate single-game playing strength (Elo) from average centipawn loss (ACPL).
+///
+/// Returns `None` when fewer than 5 moves were analyzed (`move_count < 5`) or
+/// `acpl` is not finite. Clamped to `400..=3000` and rounded to the nearest 10.
+#[must_use]
+pub fn estimate_elo_from_acpl(acpl: f64, move_count: usize) -> Option<u16> {
+    if move_count < 5 || !acpl.is_finite() {
+        return None;
+    }
+    let val = (3100.0 * (-0.01 * acpl.max(0.0)).exp()).clamp(400.0, 3000.0);
+    Some(((val / 10.0).round() as u16) * 10)
+}
+
 /// Plain-English coaching explanation for a key moment or mistake.
 #[must_use]
 pub fn explain_move(mov: &MoveReview) -> Option<String> {
+    if mov.is_brilliant {
+        let mut msg = "Brilliant sacrifice — best move in a sharp position".to_string();
+        if matches!(mov.time_tag, Some(TimeManagementTag::Clutch)) {
+            msg.push_str(" (deep clutch think)");
+        }
+        return Some(msg);
+    }
     if mov.is_only_move_great {
         let mut msg = "Critical only move found — keeps the edge".to_string();
         if matches!(mov.time_tag, Some(TimeManagementTag::Clutch)) {
@@ -1670,7 +1979,7 @@ pub fn compute_takeaways(moves: &[MoveReview], summary: &AccuracySummary) -> Gam
             (Color::Black, Some(TimeManagementTag::TimeTrouble)) => b_tt += 1,
             _ => {}
         }
-        if mov.is_only_move_great {
+        if mov.is_brilliant || mov.is_only_move_great {
             let crit = mov.criticality.unwrap_or(15.0);
             if best_great.is_none_or(|(c, _)| crit > c) {
                 best_great = Some((crit, mov));
@@ -2016,6 +2325,34 @@ mod tests {
     }
 
     #[test]
+    fn pinned_defender_does_not_create_false_brilliant_sacrifice() {
+        let board_before: cozy_chess::Board =
+            "7k/6r1/3N1B2/8/8/8/8/7K w - - 0 1".parse().unwrap();
+        let mv = cozy_chess::util::parse_uci_move(&board_before, "d6f7").unwrap();
+        let mut board_after = board_before.clone();
+        board_after.play(mv);
+        let (is_brilliant, _) = classify_great_and_brilliant(
+            &board_before,
+            &board_after,
+            Some(mv),
+            false,
+            None,
+            Quality::Best,
+            Some(70.0),
+            10,
+            Color::White,
+            Some(Score::Cp(250)),
+            Some(Score::Cp(-20)),
+            Some(30.0),
+            false,
+        );
+        assert!(
+            !is_brilliant,
+            "Nf7+ is not a sacrifice when the g7 rook is pinned to h8"
+        );
+    }
+
+    #[test]
     fn grades_completed_position_pairs() {
         let games = crate::domain::parse_pgn(b"[Event \"Grade test\"]\n\n1. e4 e5 *\n").unwrap();
         let game = &games[0];
@@ -2231,5 +2568,311 @@ mod tests {
         assert_eq!(counts.white_great, 1);
         assert_eq!(counts.black[Quality::Blunder.index()], 1);
         assert_eq!(counts.black_great, 0);
+    }
+
+    #[test]
+    fn queen_trade_recapture_is_not_tagged_great_or_brilliant() {
+        // 1. d4 d5 2. e4 dxe4 3. Qxd8+ Kxd8
+        // On 3...Kxd8 (same-square recapture of the queen on d8) or in a queen trade
+        // 1. d4 d5 2. Nf3 Nf6 3. c4 dxc4 4. Qa4+ Nc6 5. Qxc4 Qxd4 6. Qxd4 Nxd4,
+        // the recapture on d4 has huge criticality (anything else loses a full queen),
+        // yet it is a trivial recapture and must NOT be Great or Brilliant.
+        let pgn = br#"[Event "Queen trade"]
+
+1. d4 d5 2. Nf3 Nf6 3. c4 dxc4 4. Qa4+ Nc6 5. Qxc4 Qxd4 6. Qxd4 Nxd4 *
+"#;
+        let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+        let mut review = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::Depth(12),
+            },
+            0,
+        );
+        for i in 0..review.total() {
+            let best = game
+                .nodes
+                .get(review.nodes.get(i + 1).copied().unwrap_or(0))
+                .and_then(|n| n.mv.as_ref())
+                .map(|m| m.uci.clone());
+            review.evaluated[i] = Some(Evaluated {
+                eval: Some(Score::Cp(20)),
+                second_eval: Some(Score::Cp(-800)),
+                best: best.clone(),
+                pv: best.into_iter().collect(),
+                white_cp: Some(20.0),
+                depth: Some(16),
+                from_cache: false,
+            });
+        }
+        let moves = review.moves(&game);
+        // Move index 10 is 6. Qxd4 (recapturing on d4 after 5...Qxd4)
+        // Move index 11 is 6...Nxd4 (recapturing on d4 after 6. Qxd4)
+        assert_eq!(moves[10].san, "Qxd4");
+        assert_eq!(moves[10].quality, Quality::Best);
+        assert!(moves[10].criticality.unwrap() > 40.0);
+        assert!(!moves[10].is_only_move_great);
+        assert!(!moves[10].is_brilliant);
+
+        assert_eq!(moves[11].san, "Nxd4");
+        assert_eq!(moves[11].quality, Quality::Best);
+        assert!(moves[11].criticality.unwrap() > 40.0);
+        assert!(!moves[11].is_only_move_great);
+        assert!(!moves[11].is_brilliant);
+    }
+
+    #[test]
+    fn free_hanging_piece_capture_is_not_great() {
+        // 1. e4 e5 2. Nf3 Qg5?? 3. Nxg5
+        // Black's queen on g5 is completely undefended (0 Black defenders of g5).
+        // Capturing the free queen with 3. Nxg5 is Best with huge criticality,
+        // but must NOT be tagged Great!
+        let pgn = br#"[Event "Hanging queen"]
+
+1. e4 e5 2. Nf3 Qg5 3. Nxg5 *
+"#;
+        let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+        let mut review = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::Depth(12),
+            },
+            0,
+        );
+        for i in 0..review.total() {
+            let best = game
+                .nodes
+                .get(review.nodes.get(i + 1).copied().unwrap_or(0))
+                .and_then(|n| n.mv.as_ref())
+                .map(|m| m.uci.clone());
+            review.evaluated[i] = Some(Evaluated {
+                eval: Some(Score::Cp(800)),
+                second_eval: Some(Score::Cp(0)),
+                best: best.clone(),
+                pv: best.into_iter().collect(),
+                white_cp: Some(800.0),
+                depth: Some(16),
+                from_cache: false,
+            });
+        }
+        let moves = review.moves(&game);
+        let capture_mv = moves.iter().find(|m| m.san == "Nxg5").unwrap();
+        assert_eq!(capture_mv.quality, Quality::Best);
+        assert!(capture_mv.criticality.unwrap() > 35.0);
+        assert!(!capture_mv.is_only_move_great);
+        assert!(!capture_mv.is_brilliant);
+    }
+
+    #[test]
+    fn shallow_obvious_capture_or_check_is_excluded_from_great_unless_deep_discovery() {
+        // 1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6
+        // Here c6 is defended by b7 and d7 pawns, and 4. Bxc6 is a capture (not a sacrifice
+        // since B=320 vs N=300 is only a 20cp difference < 150cp).
+        let pgn = br#"[Event "Shallow obvious"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6 *
+"#;
+        let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+        let mut review = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::Depth(12),
+            },
+            6,
+        );
+        // Only position before 4. Bxc6 (index 0) and after 4. Bxc6 (index 1).
+        assert_eq!(review.total(), 2);
+
+        // Simulate local UCI search on position 0 where depth 2 already prefers b5c6 by >= 15% win prob.
+        review.request = Some(10);
+        review.note_info(
+            10,
+            EngineInfo {
+                depth: 2,
+                multipv: 1,
+                score: Some(Score::Cp(120)),
+                pv: vec!["b5c6".to_string()],
+                ..Default::default()
+            },
+        );
+        review.note_info(
+            10,
+            EngineInfo {
+                depth: 2,
+                multipv: 2,
+                score: Some(Score::Cp(-180)),
+                pv: vec!["b5a4".to_string()],
+                ..Default::default()
+            },
+        );
+        review.note_info(
+            10,
+            EngineInfo {
+                depth: 14,
+                multipv: 1,
+                score: Some(Score::Cp(120)),
+                pv: vec!["b5c6".to_string()],
+                ..Default::default()
+            },
+        );
+        review.note_info(
+            10,
+            EngineInfo {
+                depth: 14,
+                multipv: 2,
+                score: Some(Score::Cp(-180)),
+                pv: vec!["b5a4".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(review.finish_search(10, "b5c6"));
+        assert!(review.positions[0].shallow_obvious);
+
+        review.evaluated[1] = Some(Evaluated {
+            eval: Some(Score::Cp(-120)),
+            second_eval: None,
+            best: Some("d7c6".to_string()),
+            pv: vec!["d7c6".to_string()],
+            white_cp: Some(120.0),
+            depth: Some(14),
+            from_cache: false,
+        });
+
+        let moves = review.moves(&game);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].san, "Bxc6");
+        assert!(!moves[0].is_only_move_great);
+
+        // If it was NOT shallow-obvious (e.g. at depth 2 the engine preferred b5a4, only
+        // finding b5c6 at higher depth), then the defended capture with decisive criticality IS Great!
+        review.positions[0].shallow_obvious = false;
+        let moves_deep = review.moves(&game);
+        assert!(moves_deep[0].is_only_move_great);
+    }
+
+    #[test]
+    fn quiet_only_move_is_great_and_sound_piece_sacrifice_is_brilliant() {
+        // 1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5 d5 5. exd5 Na5 6. Bb5+ c6 7. dxc6 bxc6 8. Be2 h6 9. Nf3
+        // And test a sound piece sacrifice: White plays Nxe5 or Bxh7+ where the piece lands en prise
+        // (worth >= captured + 150cp) as the engine's Best move in a competitive sharp position.
+        let pgn = br#"[Event "Brilliant sac"]
+
+1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6 4. Nxf7 *
+"#;
+        let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+        let mut review = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::Depth(14),
+            },
+            0,
+        );
+        for i in 0..review.total() {
+            let best = game
+                .nodes
+                .get(review.nodes.get(i + 1).copied().unwrap_or(0))
+                .and_then(|n| n.mv.as_ref())
+                .map(|m| m.uci.clone());
+            review.evaluated[i] = Some(Evaluated {
+                eval: Some(Score::Cp(110)),
+                second_eval: Some(Score::Cp(-150)),
+                best: best.clone(),
+                pv: best.into_iter().collect(),
+                white_cp: Some(110.0),
+                depth: Some(16),
+                from_cache: false,
+            });
+        }
+        let moves = review.moves(&game);
+        // Move 0 (`1. e4`): quiet best move with criticality > 18% -> Great (`!`), not Brilliant.
+        assert_eq!(moves[0].san, "e4");
+        assert!(moves[0].is_only_move_great);
+        assert!(!moves[0].is_brilliant);
+        assert_eq!(
+            explain_move(&moves[0]).as_deref(),
+            Some("Critical only move found — keeps the edge")
+        );
+
+        // Move 6 (`4. Nxf7`): Knight (300cp) captures Pawn (100cp) on f7 (net 200cp >= 150cp offered)
+        // and lands on f7 attacked by Black's King and Queen with 0 White defenders -> Brilliant (`!!`)!
+        let sac_mv = moves.iter().find(|m| m.san == "Nxf7").unwrap();
+        assert_eq!(sac_mv.quality, Quality::Best);
+        assert!(sac_mv.is_brilliant);
+        assert!(!sac_mv.is_only_move_great);
+        assert!(sac_mv.is_key_moment());
+        assert_eq!(
+            explain_move(sac_mv).as_deref(),
+            Some("Brilliant sacrifice — best move in a sharp position")
+        );
+
+        let mut clutch_sac = sac_mv.clone();
+        clutch_sac.time_tag = Some(TimeManagementTag::Clutch);
+        assert_eq!(
+            explain_move(&clutch_sac).as_deref(),
+            Some("Brilliant sacrifice — best move in a sharp position (deep clutch think)")
+        );
+    }
+
+    #[test]
+    fn leaving_another_non_pawn_piece_en_prise_is_also_brilliant() {
+        // Position where White's knight on e4 is defended only by a pawn on d3, and Black's rook
+        // on e8 attacks e4. When White plays d3-d4! (best move in a sharp position), the knight
+        // on e4 (that was previously safe: 1 attacker, 1 defender, equal/higher attacker R=500 >= N=300)
+        // becomes newly en prise on e4 (1 attacker, 0 defenders) -> indirect piece sacrifice (`!!`).
+        let pgn = br#"[Event "Indirect sac"]
+[SetUp "1"]
+[FEN "4r1k1/ppp2ppp/8/8/4N3/3P4/PPP2PPP/R5K1 w - - 0 1"]
+
+1. d4 *
+"#;
+        let game = crate::domain::parse_pgn(pgn).unwrap().remove(0);
+        let mut review = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::Depth(14),
+            },
+            0,
+        );
+        review.evaluated[0] = Some(Evaluated {
+            eval: Some(Score::Cp(90)),
+            second_eval: Some(Score::Cp(-140)),
+            best: Some("d3d4".to_string()),
+            pv: vec!["d3d4".to_string()],
+            white_cp: Some(90.0),
+            depth: Some(16),
+            from_cache: false,
+        });
+        review.evaluated[1] = Some(Evaluated {
+            eval: Some(Score::Cp(-90)),
+            second_eval: None,
+            best: Some("e8e4".to_string()),
+            pv: vec!["e8e4".to_string()],
+            white_cp: Some(90.0),
+            depth: Some(16),
+            from_cache: false,
+        });
+        let moves = review.moves(&game);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].san, "d4");
+        assert!(moves[0].is_brilliant);
+        assert!(!moves[0].is_only_move_great);
+    }
+
+    #[test]
+    fn estimate_elo_from_acpl_calibration_and_guards() {
+        // Guard: fewer than 5 analyzed moves or non-finite ACPL returns None.
+        assert_eq!(estimate_elo_from_acpl(15.0, 0), None);
+        assert_eq!(estimate_elo_from_acpl(15.0, 4), None);
+        assert_eq!(estimate_elo_from_acpl(f64::NAN, 20), None);
+        assert_eq!(estimate_elo_from_acpl(f64::INFINITY, 20), None);
+
+        // Calibration and clamping:
+        assert_eq!(estimate_elo_from_acpl(0.0, 5), Some(3000));
+        assert_eq!(estimate_elo_from_acpl(-5.0, 10), Some(3000));
+        assert_eq!(estimate_elo_from_acpl(15.0, 25), Some(2670));
+        assert_eq!(estimate_elo_from_acpl(30.0, 25), Some(2300));
+        assert_eq!(estimate_elo_from_acpl(60.0, 25), Some(1700));
+        assert_eq!(estimate_elo_from_acpl(100.0, 25), Some(1140));
+        assert_eq!(estimate_elo_from_acpl(300.0, 25), Some(400));
     }
 }

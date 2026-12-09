@@ -1482,6 +1482,8 @@ pub struct DisplayPrefs {
     /// Optional engine resource preset override exclusively for Game Review
     /// (`None` uses the active analysis engine's threads & hash).
     pub review_engine_preset: Option<EnginePreset>,
+    /// Show estimated single-game Elo derived from ACPL in Game Review.
+    pub review_show_estimated_elo: bool,
     /// When preparation is active, restrict the left game list to games where
     /// the opponent plays the facing colour. The chip offers Show all.
     pub prep_filter_facing_color: bool,
@@ -1538,6 +1540,7 @@ impl Default for DisplayPrefs {
             engine_time_ms: 1_500,
             review_preset: ReviewPreset::Balanced,
             review_engine_preset: None,
+            review_show_estimated_elo: false,
         }
     }
 }
@@ -1801,6 +1804,10 @@ impl DisplayPrefs {
             .get("review_engine_preset")
             .and_then(Value::as_str)
             .and_then(EnginePreset::from_config);
+        let review_show_estimated_elo = value
+            .get("review_show_estimated_elo")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let prep_filter_facing_color = value
             .get("prep_filter_facing_color")
             .and_then(Value::as_bool)
@@ -1896,6 +1903,7 @@ impl DisplayPrefs {
             engine_time_ms,
             review_preset,
             review_engine_preset,
+            review_show_estimated_elo,
             prep_filter_facing_color,
             category_colors,
         }
@@ -2051,6 +2059,10 @@ impl DisplayPrefs {
                 json!(ep.config_value()),
             );
         }
+        map.insert(
+            "review_show_estimated_elo".to_string(),
+            json!(self.review_show_estimated_elo),
+        );
         map.insert(
             "prep_filter_facing_color".to_string(),
             json!(self.prep_filter_facing_color),
@@ -2814,9 +2826,15 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             category_colors: GameCategoryColors::default(),
             review_preset: ReviewPreset::Thorough,
             review_engine_preset: Some(EnginePreset::Performance),
+            review_show_estimated_elo: true,
         };
         assert_eq!(DisplayPrefs::from_json(&prefs.to_json()), prefs);
         assert_eq!(DisplayPrefs::from_json("not json"), DisplayPrefs::default());
+        assert!(!DisplayPrefs::default().review_show_estimated_elo);
+        assert!(
+            DisplayPrefs::from_json(r#"{"review_show_estimated_elo":true}"#)
+                .review_show_estimated_elo
+        );
         assert_eq!(
             DisplayPrefs::default().trend_source,
             crate::recent::TrendSource::ActiveTree

@@ -954,7 +954,7 @@ impl ReviewMoveFilter {
     fn matches(self, mov: &review::MoveReview) -> bool {
         match self {
             Self::Quality(q) => mov.quality == q,
-            Self::GreatOnlyMove => mov.is_only_move_great,
+            Self::GreatOnlyMove => mov.is_only_move_great || mov.is_brilliant,
         }
     }
 }
@@ -2273,6 +2273,7 @@ pub struct App {
     online_status: String,
     online_rx: Option<mpsc::Receiver<OnlineMessage>>,
     hub_open: bool,
+    hub_focus_requested: bool,
     hub_tab: OnlineHubTab,
     live_sub_source: LiveSubSource,
     live_broadcast_filter: LiveBroadcastFilter,
@@ -2280,6 +2281,7 @@ pub struct App {
     live_broadcasts: Vec<crate::live::LiveBroadcastSummary>,
     live_selected_tour: Option<String>,
     live_selected_round: Option<String>,
+    live_auto_open_round_id: Option<String>,
     live_tour_rounds_cache: HashMap<String, Vec<crate::league_import::LichessBroadcastRound>>,
     live_tour_rounds_rx: Option<mpsc::Receiver<(String, Result<Vec<crate::league_import::LichessBroadcastRound>, String>)>>,
     live_entries: Vec<crate::live::LiveGameEntry>,
@@ -2508,6 +2510,7 @@ pub struct App {
     review_use_time: bool,
     review_skip_book: bool,
     review_notify_os: bool,
+    review_show_estimated_elo: bool,
     review_book_min_games: u32,
     review_book_max_plies: u32,
     review_book_rx: Option<mpsc::Receiver<ReviewBookMessage>>,
@@ -2522,7 +2525,9 @@ pub struct App {
     review_only_key_moments: bool,
     review_target: Option<ReviewTarget>,
     review_completed_unseen: bool,
+    review_acknowledged: bool,
     review_notified: bool,
+    review_start_ply: Option<usize>,
     review_config_expanded: bool,
     review_quality_filter: Option<ReviewMoveFilter>,
     review_color_filter: Option<Color>,
@@ -2612,6 +2617,7 @@ pub struct App {
     settings_correspondence_path: String,
     settings_review_skip_book: bool,
     settings_review_notify_os: bool,
+    settings_review_show_estimated_elo: bool,
     settings_review_book_min_games: u32,
     settings_review_book_max_plies: u32,
     settings_trend_window: crate::recent::TrendWindow,
@@ -3119,6 +3125,7 @@ impl App {
             online_status: String::new(),
             online_rx: None,
             hub_open: false,
+            hub_focus_requested: false,
             hub_tab: OnlineHubTab::LiveBroadcasts,
             live_sub_source: LiveSubSource::LichessBroadcasts,
             live_broadcast_filter: LiveBroadcastFilter::All,
@@ -3126,6 +3133,7 @@ impl App {
             live_broadcasts: Vec::new(),
             live_selected_tour: None,
             live_selected_round: None,
+            live_auto_open_round_id: None,
             live_tour_rounds_cache: HashMap::new(),
             live_tour_rounds_rx: None,
             live_entries: Vec::new(),
@@ -3353,6 +3361,7 @@ impl App {
             review_use_time: true,
             review_skip_book: display_prefs.review_skip_book,
             review_notify_os: display_prefs.review_notify_os,
+            review_show_estimated_elo: display_prefs.review_show_estimated_elo,
             review_book_min_games: display_prefs.review_book_min_games,
             review_book_max_plies: display_prefs.review_book_max_plies,
             review_book_rx: None,
@@ -3365,7 +3374,9 @@ impl App {
             review_only_key_moments: true,
             review_target: None,
             review_completed_unseen: false,
+            review_acknowledged: false,
             review_notified: false,
+            review_start_ply: None,
             review_config_expanded: false,
             review_quality_filter: None,
             review_color_filter: None,
@@ -3461,6 +3472,7 @@ impl App {
             settings_correspondence_path: String::new(),
             settings_review_skip_book: display_prefs.review_skip_book,
             settings_review_notify_os: display_prefs.review_notify_os,
+            settings_review_show_estimated_elo: display_prefs.review_show_estimated_elo,
             settings_review_book_min_games: display_prefs.review_book_min_games,
             settings_review_book_max_plies: display_prefs.review_book_max_plies,
             settings_trend_window: display_prefs.trend_window,
@@ -3624,6 +3636,8 @@ impl App {
         self.board_anim = None;
         if changed {
             self.clear_engine_results();
+            self.cached_analyses.clear();
+            self.cached_analyses_pos = None;
         }
         // While preparation is active the board stays locked to our colour
         // (or the opponent's in the swapped view).
@@ -6598,7 +6612,52 @@ impl App {
             .current_database_format()
             .filter(|format| format.is_writable())
             .unwrap_or(self.default_database_format);
-        self.open_save_database_dialog(true, close_after, format);
+        let default = self.default_database_save_path(format);
+        match save_database_as_native_dialog(format, &default) {
+            NativeSaveDialogResult::Selected(mut path) => {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    let lower = ext.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "brettann"
+                            | "2cbg"
+                            | "2cba"
+                            | "2lid"
+                            | "2lcd"
+                            | "2lgd"
+                            | "sn4"
+                            | "sg4"
+                            | "cbg"
+                            | "cba"
+                            | "cbp"
+                            | "cbt"
+                            | "cbc"
+                            | "cbs"
+                            | "cbe"
+                    ) {
+                        self.status = format!(
+                            "Cannot save directly over companion file '.{ext}'. Choose a .pgn, .si4, .cbh, or .2cbh path."
+                        );
+                        return;
+                    }
+                }
+                let chosen_format = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|_| DatabaseFormat::from_path(&path))
+                    .unwrap_or(format);
+                if path.extension().is_none() {
+                    path.set_extension(chosen_format.extension());
+                }
+                self.start_format_save(chosen_format, Some(path), close_after);
+            }
+            NativeSaveDialogResult::Cancelled => {
+                self.status = "Save cancelled.".to_string();
+            }
+            NativeSaveDialogResult::Unavailable => {
+                self.open_save_database_dialog(true, close_after, format);
+            }
+        }
     }
 
     fn open_save_database_dialog(
@@ -6675,7 +6734,7 @@ impl App {
                 if self.save_database_format == DatabaseFormat::TwoCbh {
                     ui.label(
                         RichText::new(
-                            "2CBH writes moves, variations, and metadata. Comments, NAGs, clocks, and evaluations are not written yet.",
+                            "2CBH writes moves, variations, and metadata; Brett preserves comments, NAGs, clocks, and evaluations via its .brettann sidecar (native ChessBase .2cba records are not decoded).",
                         )
                         .small()
                         .weak(),
@@ -7333,9 +7392,10 @@ impl App {
                 if pending.annotations {
                     ui.label(
                         RichText::new(
-                            "Comments, NAGs, clocks, and evaluations are not written by the first 2CBH writer. They will be lost in this export.",
+                            "Comments, NAGs, clocks, and evaluations will be saved losslessly in the companion .brettann sidecar alongside this 2CBH database.",
                         )
-                        .strong(),
+                        .small()
+                        .weak(),
                     );
                 }
                 if !pending.existing.is_empty() {
@@ -7439,7 +7499,7 @@ impl App {
             }
         };
         let games = self.session.len();
-        if (existing.is_empty() || allowed_in_place) && !annotations {
+        if existing.is_empty() || allowed_in_place {
             self.write_two_cbh_export(&path, false, close_after);
         } else {
             let diff = self.compute_save_diff(&path, DatabaseFormat::TwoCbh);
@@ -7529,6 +7589,7 @@ impl App {
             path,
             crate::twocbh::TwoCbhWriteOptions {
                 allow_annotation_loss,
+                write_brett_annotations_sidecar: true,
                 ..Default::default()
             },
             ids.into_iter()
@@ -9190,6 +9251,7 @@ impl App {
             engine_bar: self.engine_bar,
             review_skip_book: self.review_skip_book,
             review_notify_os: self.review_notify_os,
+            review_show_estimated_elo: self.review_show_estimated_elo,
             review_book_min_games: self.review_book_min_games.clamp(1, 100),
             review_book_max_plies: self.review_book_max_plies.clamp(4, 80),
             trend_window: self.trend_window,
@@ -9416,6 +9478,7 @@ impl App {
         };
         self.settings_review_skip_book = self.review_skip_book;
         self.settings_review_notify_os = self.review_notify_os;
+        self.settings_review_show_estimated_elo = self.review_show_estimated_elo;
         self.settings_review_book_min_games = self.review_book_min_games;
         self.settings_review_book_max_plies = self.review_book_max_plies;
         self.settings_trend_window = self.trend_window;
@@ -9487,6 +9550,7 @@ impl App {
         self.engine_bar = self.settings_engine_bar;
         self.review_skip_book = self.settings_review_skip_book;
         self.review_notify_os = self.settings_review_notify_os;
+        self.review_show_estimated_elo = self.settings_review_show_estimated_elo;
         self.review_book_min_games = self.settings_review_book_min_games.clamp(1, 100);
         self.review_book_max_plies = self.settings_review_book_max_plies.clamp(4, 80);
         self.trend_window = self.settings_trend_window;
@@ -9754,6 +9818,7 @@ impl App {
         self.engine_view = EngineView::from_config(&bundle.display.engine_view);
         self.review_skip_book = bundle.display.review_skip_book;
         self.review_notify_os = bundle.display.review_notify_os;
+        self.review_show_estimated_elo = bundle.display.review_show_estimated_elo;
         self.review_book_min_games = bundle.display.review_book_min_games;
         self.review_book_max_plies = bundle.display.review_book_max_plies;
         self.trend_window = bundle.display.trend_window;
@@ -9791,6 +9856,7 @@ impl App {
         self.settings_correspondence_path = self.correspondence_path.clone();
         self.settings_review_skip_book = self.review_skip_book;
         self.settings_review_notify_os = self.review_notify_os;
+        self.settings_review_show_estimated_elo = self.review_show_estimated_elo;
         self.settings_review_book_min_games = self.review_book_min_games;
         self.settings_review_book_max_plies = self.review_book_max_plies;
         self.settings_trend_window = self.trend_window;
@@ -11549,7 +11615,11 @@ impl App {
         let viewing_now = self.is_viewing_reviewed_game()
             && self.right_tab == RightTab::Engine
             && self.review_panel_expanded;
-        if !viewing_now {
+        if viewing_now {
+            self.review_acknowledged = true;
+            self.review_completed_unseen = false;
+        } else {
+            self.review_acknowledged = false;
             self.review_completed_unseen = true;
         }
         if self.review_notify_os
@@ -11589,6 +11659,16 @@ impl App {
         let (Some(target), Some(cur)) = (&self.review_target, &self.current) else {
             return self.review.is_some() && self.review_target.is_none();
         };
+        let mainline_matches = target.game.mainline_len() == cur.mainline_len()
+            && {
+                let target_last = target.game.mainline().last().copied().unwrap_or(0);
+                let cur_last = cur.mainline().last().copied().unwrap_or(0);
+                position::position_key(&target.game.nodes[target_last].pos)
+                    == position::position_key(&cur.nodes[cur_last].pos)
+            };
+        if !mainline_matches {
+            return false;
+        }
         if let (Some(tshelf), Some(tslot)) = (target.shelf_index, target.slot)
             && self.recent_preview.is_none()
             && !self.live_watching_ephemeral
@@ -11598,16 +11678,7 @@ impl App {
         {
             return true;
         }
-        if target.game.mainline_len() != cur.mainline_len()
-            || target.game.white() != cur.white()
-            || target.game.black() != cur.black()
-        {
-            return false;
-        }
-        let target_last = target.game.mainline().last().copied().unwrap_or(0);
-        let cur_last = cur.mainline().last().copied().unwrap_or(0);
-        position::position_key(&target.game.nodes[target_last].pos)
-            == position::position_key(&cur.nodes[cur_last].pos)
+        target.game.white() == cur.white() && target.game.black() == cur.black()
     }
 
     fn return_to_review(&mut self) {
@@ -11631,6 +11702,7 @@ impl App {
         self.focus_right_tab(RightTab::Engine);
         self.review_panel_expanded = true;
         self.review_completed_unseen = false;
+        self.review_acknowledged = true;
     }
 
     /// Move a matching completed review to the front of the reuse cache.
@@ -11706,6 +11778,7 @@ impl App {
         };
         self.review_target = Some(target.clone());
         self.review_completed_unseen = false;
+        self.review_acknowledged = false;
         self.review_notified = false;
         self.review_config_expanded = false;
         self.review_quality_filter = None;
@@ -11722,6 +11795,11 @@ impl App {
             limit: self.review_limit(),
         };
         self.review_book_rx = None;
+        if let Some(manual_ply) = self.review_start_ply {
+            let clamped = manual_ply.min(game.mainline_len().saturating_sub(1));
+            self.begin_review(&game, config, clamped);
+            return;
+        }
         if !self.review_skip_book {
             self.begin_review(&game, config, 0);
             return;
@@ -11962,6 +12040,7 @@ impl App {
         self.review = None;
         self.review_target = None;
         self.review_completed_unseen = false;
+        self.review_acknowledged = false;
         self.review_notified = false;
         self.review_quality_filter = None;
         self.review_color_filter = None;
@@ -16856,16 +16935,26 @@ impl App {
     /// node's position and every cached source: local engine / analysis cache,
     /// Lichess cloud, chessdb.cn, PGN `[%eval]`, and the reference/current
     /// database win-rate aggregate.
+    #[cfg(test)]
     fn eval_for_node(&self, node_idx: usize) -> Option<BoardEval> {
         let game = self.game()?;
+        self.eval_for_game_node(game, node_idx, true)
+    }
+
+    fn eval_for_game_node(
+        &self,
+        game: &Game,
+        node_idx: usize,
+        is_current_game: bool,
+    ) -> Option<BoardEval> {
         let node = game.nodes.get(node_idx)?;
         let pos = &node.pos;
         let fen = Fen::from_position(pos, EnPassantMode::Legal).to_string();
         let turn = pos.turn();
         let key = position::position_key(pos);
 
-        let local = if node_idx == self.node {
-            self.local_board_eval(&fen, turn)
+        let local = if is_current_game && node_idx == self.node {
+            self.local_board_eval(&fen, turn, key)
         } else {
             let analyses = if self.cached_analyses_pos == Some(key) {
                 self.cached_analyses.clone()
@@ -16952,15 +17041,100 @@ impl App {
     /// Positions without a direct evaluation return `None` so the eval bar shows
     /// a neutral grey state rather than holding a stale ancestor/book score.
     fn current_board_eval_with_hold(&self) -> (Option<BoardEval>, bool) {
-        let computing = self.engine_searching || self.bar_cloud_rx.is_some();
-        (self.eval_for_node(self.node), computing)
+        if let Some((game, disp_node, is_hover_overlay)) = self.active_display_game_and_node() {
+            if !is_hover_overlay
+                && let Some(hp) = self.hover_preview.as_ref()
+            {
+                return (self.eval_for_position(&hp.pos), false);
+            }
+            let computing =
+                !is_hover_overlay && (self.engine_searching || self.bar_cloud_rx.is_some());
+            return (
+                self.eval_for_game_node(game, disp_node, !is_hover_overlay),
+                computing,
+            );
+        }
+        if let Some(hp) = self.hover_preview.as_ref() {
+            return (self.eval_for_position(&hp.pos), false);
+        }
+        (None, false)
+    }
+
+    /// Evaluate an arbitrary preview position (e.g. PV or review-graph hover)
+    /// strictly by its own position key / FEN without leaking the selected node's eval.
+    fn eval_for_position(&self, pos: &Chess) -> Option<BoardEval> {
+        let fen = Fen::from_position(pos, EnPassantMode::Legal).to_string();
+        let turn = pos.turn();
+        let key = position::position_key(pos);
+
+        let analyses = if self.cached_analyses_pos == Some(key) {
+            self.cached_analyses.clone()
+        } else if let Some(cache) = &self.analysis_cache {
+            cache.query_position(key)
+        } else {
+            Vec::new()
+        };
+        let mut local = None;
+        for analysis in &analyses {
+            if analysis.multipv != 1 {
+                continue;
+            }
+            let score = if let Some(mate) = analysis.score_mate {
+                Score::Mate(mate)
+            } else if let Some(cp) = analysis.score_cp {
+                match analysis.engine_family {
+                    crate::analysis_cache::EngineFamily::Leela => {
+                        Score::Cp(crate::analysis_cache::leela_to_stockfish_cp(cp))
+                    }
+                    crate::analysis_cache::EngineFamily::Stockfish
+                    | crate::analysis_cache::EngineFamily::Generic => Score::Cp(cp),
+                }
+            } else {
+                continue;
+            };
+            keep_deeper(
+                &mut local,
+                BoardEval::from_local(score, turn, analysis.depth),
+            );
+        }
+
+        let cloud_eval = self
+            .cloud
+            .as_ref()
+            .filter(|snapshot| snapshot.fen == fen)
+            .and_then(|snapshot| snapshot.cloud_eval.as_ref().ok())
+            .or_else(|| {
+                self.cloud_cache
+                    .iter()
+                    .find(|((_, f), _)| f == &fen)
+                    .and_then(|(_, snapshot)| snapshot.cloud_eval.as_ref().ok())
+            })
+            .or_else(|| self.bar_cloud_cache.get(&fen).and_then(Option::as_ref));
+        let cloud = cloud_eval.and_then(|ce| {
+            let pv = ce.pvs.first()?;
+            BoardEval::from_cloud(pv.cp, pv.mate, ce.depth)
+        });
+
+        let db_agg = self
+            .reference_tree_index()
+            .or(self.index.as_ref())
+            .and_then(|index| index.stats(key))
+            .and_then(|stats| {
+                BoardEval::from_db_aggregate(
+                    u64::from(stats.white),
+                    u64::from(stats.draw),
+                    u64::from(stats.black),
+                )
+            });
+
+        eval::choose_composite([local, cloud, db_agg].into_iter().flatten())
     }
 
     /// Deepest available local evaluation for `fen`: live engine slots, the
     /// running review search, and the on-disk cache. Leela centipawns are
     /// translated to Stockfish's scale and every engine family participates,
     /// including generic UCI engines.
-    fn local_board_eval(&self, fen: &str, turn: Color) -> Option<BoardEval> {
+    fn local_board_eval(&self, fen: &str, turn: Color, key: u64) -> Option<BoardEval> {
         use crate::analysis_cache::EngineFamily;
 
         let mut best = None;
@@ -16998,7 +17172,14 @@ impl App {
             );
         }
 
-        for analysis in &self.cached_analyses {
+        let cached = if self.cached_analyses_pos == Some(key) {
+            std::borrow::Cow::Borrowed(self.cached_analyses.as_slice())
+        } else if let Some(cache) = &self.analysis_cache {
+            std::borrow::Cow::Owned(cache.query_position(key))
+        } else {
+            std::borrow::Cow::Borrowed(&[][..])
+        };
+        for analysis in cached.iter() {
             if analysis.multipv != 1 {
                 continue;
             }
@@ -17054,6 +17235,7 @@ impl App {
         }
         self.print_diagrams.clear();
         self.reset_branch_state();
+        self.review_start_ply = None;
         self.recent_preview = None;
         self.annotation_editor = None;
         self.annotation_focus = false;
@@ -17072,9 +17254,9 @@ impl App {
             self.dirty = false;
         }
 
-        let loaded = match self.edited.remove(&id) {
-            Some(game) => Ok(game),
-            None => self.session.load(id, &self.edited),
+        let (loaded, was_edited) = match self.edited.get(&id).cloned() {
+            Some(game) => (Ok(game), true),
+            None => (self.session.load(id, &self.edited), false),
         };
         let position = self.session.position_of(id);
         self.current_slot = Some(id);
@@ -17099,6 +17281,7 @@ impl App {
                     )
                 };
                 self.current = Some(game);
+                self.dirty = was_edited;
                 let search_meta = self.slot_search_meta.get(&id).copied();
                 let orientation = self
                     .current
@@ -18300,7 +18483,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Save database keeps the current format. 2CBH writes moves, variations, and metadata; comments, NAGs, clocks, and evaluations are not written yet.",
+                        "Save database keeps the current format and preserves annotations (2CBH stores annotations in its .brettann sidecar).",
                     )
                     .small()
                     .weak(),
@@ -19241,7 +19424,9 @@ impl App {
                         && self.right_tab == RightTab::Engine
                         && self.review_panel_expanded;
                     let show_review_pill = (review_running && !viewing_review)
-                        || (review_complete && (!viewing_review || self.review_completed_unseen));
+                        || (review_complete
+                            && !self.review_acknowledged
+                            && (!viewing_review || self.review_completed_unseen));
                     if show_review_pill {
                         let target_label = self
                             .review_target
@@ -19256,6 +19441,7 @@ impl App {
                                 .clicked()
                         {
                             self.review_completed_unseen = false;
+                            self.review_acknowledged = true;
                         }
                         let (pill_label, stroke_color, tip) = if review_running {
                             if let Some(review) = &self.review {
@@ -19379,6 +19565,7 @@ impl App {
             self.active_db_index = 0;
         }
         let mut open_new_file = false;
+        let mut save_db_now = false;
         let mut save_db_as = false;
         let mut create_scratch = false;
         let mut set_active_as_ref = false;
@@ -19408,11 +19595,11 @@ impl App {
                 if save_database_as_button(
                     ui,
                     can_save,
-                    "Save database as… (PGN, SCID4, CBH, or 2CBH)",
+                    "Save database (overwrite changes)",
                 )
                 .clicked()
                 {
-                    save_db_as = true;
+                    save_db_now = true;
                 }
                 if classify_openings_button(
                     ui,
@@ -19457,8 +19644,8 @@ impl App {
                 });
             });
         });
-        if save_db_as {
-            self.save_database_as_now(false);
+        if save_db_now {
+            self.save_database_now(false);
         }
         if set_active_as_ref {
             self.set_current_database_as_reference();
@@ -23729,7 +23916,7 @@ impl App {
         let moves = review.moves(&game);
         let mut annotated = game.clone();
         for mov in &moves {
-            if let Some(nag) = quality_nag(mov.quality)
+            if let Some(nag) = move_review_nag(mov)
                 && let Some(node) = annotated.nodes.get_mut(mov.node)
                 && !node.nags.contains(&nag)
             {
@@ -23803,6 +23990,22 @@ impl App {
         let running = self.review.as_ref().is_some_and(|review| review.running)
             || self.review_book_rx.is_some();
         let can_write_nags = self.recent_preview.is_none();
+        let viewing_reviewed = self.is_viewing_reviewed_game();
+        if !running && self.review.as_ref().is_some_and(ReviewState::complete) {
+            if viewing_reviewed && self.review_panel_expanded {
+                self.review_acknowledged = true;
+                self.review_completed_unseen = false;
+            } else if !viewing_reviewed && self.review_acknowledged {
+                // Already viewed/committed in the previous game (still preserved in review_cache);
+                // don't nag with a stale "Background review ready" banner on a new game.
+                self.review = None;
+                self.review_target = None;
+                self.review_completed_unseen = false;
+                self.review_quality_filter = None;
+                self.review_color_filter = None;
+                self.review_hovered_node = None;
+            }
+        }
         let viewing_reviewed = self.is_viewing_reviewed_game();
         let mut start = false;
         let mut cancel = false;
@@ -23952,7 +24155,10 @@ impl App {
                 }
 
                 // Background review banner when user navigated to another game
-                if (self.review.is_some() || self.review_book_rx.is_some()) && !viewing_reviewed {
+                if (self.review.is_some() || self.review_book_rx.is_some())
+                    && !viewing_reviewed
+                    && (running || !self.review_acknowledged)
+                {
                     let target_label = self
                         .review_target
                         .as_ref()
@@ -24037,14 +24243,95 @@ impl App {
                                     prefs_changed = true;
                                 }
                             }
-                            if ui
-                                .checkbox(&mut self.review_skip_book, "Skip opening book")
-                                .on_hover_text(
-                                    "Skip leading book moves (open book → local opening tree → Lichess Masters)",
-                                )
-                                .changed()
+                            if self.review_start_ply.is_none()
+                                && ui
+                                    .checkbox(&mut self.review_skip_book, "Skip opening book")
+                                    .on_hover_text(
+                                        "Skip leading book moves (open book → local opening tree → Lichess Masters)",
+                                    )
+                                    .changed()
                             {
                                 prefs_changed = true;
+                            }
+                        });
+                        // Start-from-move selector (Auto book exit vs manual ply with SAN preview)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Start from:").small().weak());
+                            let is_auto = self.review_start_ply.is_none();
+                            if ui
+                                .selectable_label(is_auto, "Auto")
+                                .on_hover_text(
+                                    "Use automatic opening-book exit (when Skip opening book is checked) or move 1",
+                                )
+                                .clicked()
+                            {
+                                self.review_start_ply = None;
+                            }
+                            if ui
+                                .selectable_label(!is_auto, "After move…")
+                                .on_hover_text(
+                                    "Choose the last known move (ply); review starts with the move immediately after it",
+                                )
+                                .clicked()
+                                && self.review_start_ply.is_none()
+                            {
+                                let default_ply = self
+                                    .current
+                                    .as_ref()
+                                    .map(|g| {
+                                        let cur_d = depth_of(g, self.node);
+                                        let max_p = g.mainline_len().saturating_sub(1);
+                                        cur_d.min(max_p)
+                                    })
+                                    .unwrap_or(0);
+                                self.review_start_ply = Some(default_ply);
+                            }
+                            if let Some(ply) = &mut self.review_start_ply
+                                && let Some(game) = &self.current
+                            {
+                                let mainline = game.mainline();
+                                let max_ply = mainline.len().saturating_sub(1);
+                                *ply = (*ply).min(max_ply);
+                                ui.add(
+                                    egui::DragValue::new(ply)
+                                        .range(0..=max_ply)
+                                        .prefix("ply ")
+                                        .speed(0.25),
+                                );
+                                let cur_ply = depth_of(game, self.node).min(max_ply);
+                                if ui
+                                    .small_button("Current")
+                                    .on_hover_text("Set to the board's current position")
+                                    .clicked()
+                                {
+                                    *ply = cur_ply;
+                                }
+                                let fmt_ply = |p: usize| -> Option<String> {
+                                    let idx = p.checked_sub(1)?;
+                                    let node_idx = *mainline.get(idx)?;
+                                    let mv = game.nodes.get(node_idx)?.mv.as_ref()?;
+                                    let num = (p + 1) / 2;
+                                    Some(if mv.color == Color::White {
+                                        format!("{num}. {}", mv.san)
+                                    } else {
+                                        format!("{num}… {}", mv.san)
+                                    })
+                                };
+                                let preview = if *ply == 0 {
+                                    fmt_ply(1)
+                                        .map(|next| format!("From start (starts at {next})"))
+                                        .unwrap_or_else(|| "From start".to_string())
+                                } else {
+                                    let last_known =
+                                        fmt_ply(*ply).unwrap_or_else(|| format!("ply {}", *ply));
+                                    match fmt_ply(*ply + 1) {
+                                        Some(next) => {
+                                            format!("After {last_known} → starts at {next}")
+                                        }
+                                        None => format!("After {last_known}"),
+                                    }
+                                };
+                                ui.label(RichText::new(preview).small().monospace().weak());
                             }
                         });
                         if self.review_preset == crate::settings::ReviewPreset::Custom {
@@ -24173,14 +24460,32 @@ impl App {
                         .black
                         .map(|b| format!("{b:.1}%"))
                         .unwrap_or_else(|| "—".to_string());
-                    let wa = summary
-                        .white_acpl
-                        .map(|a| format!("ACPL {a:.0}"))
-                        .unwrap_or_default();
-                    let ba = summary
-                        .black_acpl
-                        .map(|a| format!("ACPL {a:.0}"))
-                        .unwrap_or_default();
+                    let w_elo = self
+                        .review_show_estimated_elo
+                        .then(|| {
+                            summary.white_acpl.and_then(|a| {
+                                review::estimate_elo_from_acpl(a, summary.white_moves)
+                            })
+                        })
+                        .flatten();
+                    let b_elo = self
+                        .review_show_estimated_elo
+                        .then(|| {
+                            summary.black_acpl.and_then(|a| {
+                                review::estimate_elo_from_acpl(a, summary.black_moves)
+                            })
+                        })
+                        .flatten();
+                    let wa = match (summary.white_acpl, w_elo) {
+                        (Some(a), Some(e)) => format!("ACPL {a:.0} · ~{e}"),
+                        (Some(a), None) => format!("ACPL {a:.0}"),
+                        _ => String::new(),
+                    };
+                    let ba = match (summary.black_acpl, b_elo) {
+                        (Some(a), Some(e)) => format!("ACPL {a:.0} · ~{e}"),
+                        (Some(a), None) => format!("ACPL {a:.0}"),
+                        _ => String::new(),
+                    };
 
                     egui::Frame::new()
                         .fill(PANEL)
@@ -24330,12 +24635,16 @@ impl App {
                     if !moves.is_empty() {
                         let color_counts = review.quality_counts_by_color(&moves);
                         let mut rows: Vec<(ReviewMoveFilter, Color32, usize, usize)> = Vec::new();
-                        if color_counts.white_great > 0 || color_counts.black_great > 0 {
+                        let white_great_total =
+                            color_counts.white_great + color_counts.white_brilliant;
+                        let black_great_total =
+                            color_counts.black_great + color_counts.black_brilliant;
+                        if white_great_total > 0 || black_great_total > 0 {
                             rows.push((
                                 ReviewMoveFilter::GreatOnlyMove,
                                 Color32::from_rgb(0x38, 0xBD, 0xF8),
-                                color_counts.white_great,
-                                color_counts.black_great,
+                                white_great_total,
+                                black_great_total,
                             ));
                         }
                         for q in [
@@ -24551,12 +24860,16 @@ impl App {
                         } else {
                             format!("{}… ", cur_mov.number)
                         };
-                        let sym = if cur_mov.is_only_move_great {
+                        let sym = if cur_mov.is_brilliant {
+                            "!!"
+                        } else if cur_mov.is_only_move_great {
                             "!"
                         } else {
                             cur_mov.quality.symbol()
                         };
-                        let sym_color = if cur_mov.is_only_move_great {
+                        let sym_color = if cur_mov.is_brilliant {
+                            Color32::from_rgb(0x22, 0xD3, 0xEE)
+                        } else if cur_mov.is_only_move_great {
                             Color32::from_rgb(0x38, 0xBD, 0xF8)
                         } else {
                             quality_color(cur_mov.quality)
@@ -24847,12 +25160,16 @@ impl App {
                                                 engine_score_label(Some(score), turn)
                                             })
                                             .unwrap_or_else(|| "—".to_string());
-                                        let sym = if mov.is_only_move_great {
+                                        let sym = if mov.is_brilliant {
+                                            "!!"
+                                        } else if mov.is_only_move_great {
                                             "!"
                                         } else {
                                             mov.quality.symbol()
                                         };
-                                        let sym_color = if mov.is_only_move_great {
+                                        let sym_color = if mov.is_brilliant {
+                                            Color32::from_rgb(0x22, 0xD3, 0xEE)
+                                        } else if mov.is_only_move_great {
                                             Color32::from_rgb(0x38, 0xBD, 0xF8)
                                         } else {
                                             quality_color(mov.quality)
@@ -24864,8 +25181,10 @@ impl App {
                                                     .strong()
                                                     .color(sym_color),
                                             )
-                                            .on_hover_text(if mov.is_only_move_great {
-                                                "Only Move / Great find in a critical position"
+                                            .on_hover_text(if mov.is_brilliant {
+                                                "Brilliant — sound piece sacrifice in a sharp position"
+                                            } else if mov.is_only_move_great {
+                                                "Great — critical non-trivial only move"
                                             } else {
                                                 mov.quality.label()
                                             });
@@ -25086,6 +25405,7 @@ impl App {
             .and_then(|review| self.current.as_ref().map(|game| review.moves(game)))
             .unwrap_or_default();
         let mut lines_added = 0usize;
+        let mut comments_added = 0usize;
         for mov in moves {
             if matches!(mov.quality, Quality::Mistake | Quality::Blunder)
                 && mov.best.as_deref().is_some_and(|b| b != mov.played)
@@ -25094,12 +25414,31 @@ impl App {
             {
                 lines_added += 1;
             }
+            let worth_comment = matches!(mov.quality, Quality::Mistake | Quality::Blunder)
+                || mov.is_brilliant
+                || mov.is_only_move_great;
+            if worth_comment
+                && let Some(expl) = review::explain_move(&mov)
+                && let Some(game) = self.current.as_mut()
+                && let Some(node) = game.nodes.get_mut(mov.node)
+                && node.comment.trim().is_empty()
+            {
+                node.comment = expl;
+                self.dirty = true;
+                comments_added += 1;
+            }
         }
-        if lines_added > 0 {
+        if comments_added > 0 {
+            self.persist_current_edit();
+        }
+        self.review_acknowledged = true;
+        self.review_completed_unseen = false;
+        if lines_added > 0 || comments_added > 0 {
             self.review_status = format!(
-                "{} Inserted {lines_added} refutation variation{}.",
+                "{} Inserted {lines_added} refutation variation{} and {comments_added} comment{}.",
                 self.review_status,
-                if lines_added == 1 { "" } else { "s" }
+                if lines_added == 1 { "" } else { "s" },
+                if comments_added == 1 { "" } else { "s" }
             );
         }
     }
@@ -25112,7 +25451,7 @@ impl App {
             .unwrap_or_default();
         let actions: Vec<(usize, u8)> = moves
             .iter()
-            .filter_map(|mov| quality_nag(mov.quality).map(|nag| (mov.node, nag)))
+            .filter_map(|mov| move_review_nag(mov).map(|nag| (mov.node, nag)))
             .collect();
         let mut changed = 0usize;
         for (node, nag) in actions {
@@ -25124,14 +25463,38 @@ impl App {
             if already {
                 continue;
             }
-            self.set_nag(node, Some(nag));
+            self.set_review_nag(node, nag);
             changed += 1;
         }
+        if changed > 0 {
+            self.persist_current_edit();
+        }
+        self.review_acknowledged = true;
+        self.review_completed_unseen = false;
         self.review_status = if changed == 0 {
             "Review NAGs already match the current grades.".to_string()
         } else {
             format!("Wrote {changed} review annotations to the mainline.")
         };
+    }
+
+    /// Apply a review-owned move-quality NAG (`$1`, `$2`, `$3`, `$4`, `$6`) without
+    /// deleting unrelated authored NAGs such as `$5` (`!?`), `$7` (forced), or `$8` (singular).
+    fn set_review_nag(&mut self, node: usize, nag: u8) {
+        let Some(game) = self.current.as_mut() else {
+            return;
+        };
+        let Some(node) = game.nodes.get_mut(node) else {
+            return;
+        };
+        if node.nags.contains(&nag) {
+            return;
+        }
+        node.nags
+            .retain(|&existing| !matches!(existing, 1 | 2 | 3 | 4 | 6));
+        node.nags.push(nag);
+        node.nags.sort_unstable();
+        self.dirty = true;
     }
 
     fn moves_content(&mut self, ui: &mut Ui) {
@@ -25176,6 +25539,7 @@ impl App {
                 };
                 ui.label(RichText::new(pill_text).small().strong().color(pill_color));
                 if !is_live_pos
+                    && live_ongoing
                     && let Some(tip) = live_tip
                     && ui
                         .small_button("↩ Return to live")
@@ -25245,6 +25609,152 @@ impl App {
             }
             if let Some(enabled) = toggle_sync {
                 self.set_live_sync_enabled(enabled);
+            }
+
+            // Compact in-main-window tournament round/board switcher (scoped strictly to
+            // an active Lichess broadcast round matching the watched game).
+            let watched_broadcast = match &self.live_watching_target {
+                Some(crate::live::LiveRefreshTarget::LichessBroadcastRound {
+                    round_id,
+                    game_key,
+                }) => Some((round_id.clone(), game_key.clone())),
+                _ => None,
+            };
+            if let Some((watched_rid, watched_gkey)) = watched_broadcast {
+                let round_entries: Vec<crate::live::LiveGameEntry> = self
+                    .live_entries
+                    .iter()
+                    .filter(|e| e.pgn_round_id.as_deref() == Some(watched_rid.as_str()))
+                    .cloned()
+                    .collect();
+                let rounds_for_tour: Vec<crate::league_import::LichessBroadcastRound> = self
+                    .live_tour_rounds_cache
+                    .values()
+                    .find(|rounds| rounds.iter().any(|r| r.id == watched_rid))
+                    .cloned()
+                    .unwrap_or_default();
+                let has_round_nav = rounds_for_tour.len() > 1;
+                let has_game_nav = round_entries.len() > 1;
+                if has_round_nav || has_game_nav {
+                    let short_surname = |raw: &str| -> String {
+                        let t = raw.trim();
+                        let base = t
+                            .split_once(',')
+                            .map(|(last, _)| last.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(t);
+                        if base.chars().count() > 14 {
+                            let mut s: String = base.chars().take(13).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            base.to_string()
+                        }
+                    };
+                    let mut switch_round: Option<(String, String)> = None;
+                    let mut switch_game: Option<crate::live::LiveGameEntry> = None;
+                    let cur_idx = round_entries
+                        .iter()
+                        .position(|e| e.id == watched_gkey)
+                        .or_else(|| {
+                            round_entries.iter().position(|e| {
+                                e.white.name.eq_ignore_ascii_case(game.white())
+                                    && e.black.name.eq_ignore_ascii_case(game.black())
+                            })
+                        });
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if has_round_nav {
+                            let tour_name = if !self.live_watching_tour_name.trim().is_empty() {
+                                self.live_watching_tour_name.clone()
+                            } else {
+                                game.event().to_string()
+                            };
+                            let cur_round_label = rounds_for_tour
+                                .iter()
+                                .find(|r| r.id == watched_rid)
+                                .map(|r| r.name.clone())
+                                .unwrap_or_else(|| "Round".to_string());
+                            egui::ComboBox::from_id_salt("main-live-round-picker")
+                                .width(105.0)
+                                .selected_text(RichText::new(cur_round_label).small())
+                                .show_ui(ui, |ui| {
+                                    for r in &rounds_for_tour {
+                                        let active = r.id == watched_rid;
+                                        let badge = if r.ongoing {
+                                            "● "
+                                        } else if r.finished {
+                                            "✓ "
+                                        } else {
+                                            "⏱ "
+                                        };
+                                        if ui
+                                            .selectable_label(active, format!("{badge}{}", r.name))
+                                            .clicked()
+                                            && !active
+                                        {
+                                            switch_round = Some((r.id.clone(), tour_name.clone()));
+                                        }
+                                    }
+                                });
+                        }
+                        if has_game_nav {
+                            let n = round_entries.len();
+                            let idx = cur_idx.unwrap_or(0);
+                            if ui
+                                .small_button("◀")
+                                .on_hover_text("Previous board in this round")
+                                .clicked()
+                            {
+                                let prev = if idx == 0 { n - 1 } else { idx - 1 };
+                                switch_game = round_entries.get(prev).cloned();
+                            }
+                            let cur_label = format!(
+                                "Board {}/{}: {} – {}",
+                                idx + 1,
+                                n,
+                                short_surname(game.white()),
+                                short_surname(game.black()),
+                            );
+                            egui::ComboBox::from_id_salt("main-live-board-picker")
+                                .width(185.0)
+                                .selected_text(RichText::new(cur_label).small())
+                                .show_ui(ui, |ui| {
+                                    for (i, entry) in round_entries.iter().enumerate() {
+                                        let active = cur_idx == Some(i);
+                                        let status = if entry.ongoing {
+                                            "●"
+                                        } else {
+                                            entry.status_text.as_str()
+                                        };
+                                        let lbl = format!(
+                                            "{}. {} – {} ({status})",
+                                            i + 1,
+                                            short_surname(&entry.white.name),
+                                            short_surname(&entry.black.name),
+                                        );
+                                        if ui.selectable_label(active, lbl).clicked() && !active {
+                                            switch_game = Some(entry.clone());
+                                        }
+                                    }
+                                });
+                            if ui
+                                .small_button("▶")
+                                .on_hover_text("Next board in this round")
+                                .clicked()
+                            {
+                                let next = (idx + 1) % n;
+                                switch_game = round_entries.get(next).cloned();
+                            }
+                        }
+                    });
+                    if let Some((rid, tname)) = switch_round {
+                        self.live_auto_open_round_id = Some(rid.clone());
+                        self.fetch_live_broadcast_round(rid, tname);
+                    } else if let Some(entry) = switch_game {
+                        self.open_live_game_entry(entry);
+                    }
+                }
             }
             ui.add_space(4.0);
         }
@@ -29566,6 +30076,7 @@ impl App {
 
     fn open_online_hub(&mut self, tab: OnlineHubTab) {
         self.hub_open = true;
+        self.hub_focus_requested = true;
         self.hub_tab = tab;
         match tab {
             OnlineHubTab::LiveBroadcasts => {
@@ -29834,6 +30345,7 @@ impl App {
     fn load_ephemeral_live_game(&mut self, game: Game, tip: usize) {
         self.print_diagrams.clear();
         self.reset_branch_state();
+        self.review_start_ply = None;
         self.recent_preview = None;
         self.annotation_editor = None;
         self.annotation_focus = false;
@@ -29899,7 +30411,9 @@ impl App {
             let (w_clk, b_clk) = crate::live::extract_latest_clocks(&game);
             let raw_w = resolved.white.clock.map(|c| c.centis).or_else(|| w_clk.map(|c| c.centis));
             let raw_b = resolved.black.clock.map(|c| c.centis).or_else(|| b_clk.map(|c| c.centis));
-            let init_centis = crate::live::parse_initial_time_centis(&game);
+            let init_centis = resolved
+                .initial_centis
+                .or_else(|| crate::live::parse_initial_time_centis(&game));
             let active_turn = game.nodes.get(tip).map(|n| n.pos.turn());
             self.live_watching_target = resolved.refresh_target.clone();
             if !resolved.event.trim().is_empty() && resolved.event.trim() != "?" {
@@ -30260,12 +30774,26 @@ impl App {
                         .flat_map(|e| e.white.avatar_url.iter().chain(e.black.avatar_url.iter()))
                         .cloned()
                         .collect();
+                    let first_to_open = if let Some(expected_rid) =
+                        self.live_auto_open_round_id.take()
+                    {
+                        entries
+                            .iter()
+                            .find(|e| e.pgn_round_id.as_deref() == Some(expected_rid.as_str()))
+                            .cloned()
+                    } else {
+                        None
+                    };
                     self.live_entries = entries;
                     for u in avatar_urls {
                         self.request_live_avatar(&u);
                     }
+                    if let Some(entry) = first_to_open {
+                        self.open_live_game_entry(entry);
+                    }
                 }
                 Ok(LiveMsg::Entries(Err(err))) => {
+                    self.live_auto_open_round_id = None;
                     self.live_status = format!("Could not load live games: {err}");
                 }
                 Ok(LiveMsg::FullGame {
@@ -30320,7 +30848,9 @@ impl App {
                             players::player_key(fresh.black())
                                 .unwrap_or_else(|| fresh.black().to_lowercase())
                         );
-                        let init_centis = crate::live::parse_initial_time_centis(&fresh);
+                        let init_centis = entry
+                            .initial_centis
+                            .or_else(|| crate::live::parse_initial_time_centis(&fresh));
                         self.live_clock_state = Some(update_live_clock_state(
                             self.live_clock_state.as_ref(),
                             gkey,
@@ -30545,9 +31075,82 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if this.live_entries.is_empty() {
-                            ui.label(
-                                RichText::new("No games loaded yet — select an event or click Refresh above.").weak(),
-                            );
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            let selected_round_info = this
+                                .live_selected_tour
+                                .as_deref()
+                                .and_then(|tid| this.live_tour_rounds_cache.get(tid))
+                                .and_then(|rounds| {
+                                    this.live_selected_round
+                                        .as_deref()
+                                        .and_then(|rid| rounds.iter().find(|r| r.id == rid))
+                                });
+                            let selected_tour = this
+                                .live_selected_tour
+                                .as_deref()
+                                .and_then(|tid| {
+                                    this.live_broadcasts.iter().find(|b| b.tour_id == tid)
+                                });
+                            let expected_notice = if this.live_sub_source
+                                == LiveSubSource::LichessBroadcasts
+                            {
+                                if let Some(r) = selected_round_info
+                                    && !r.ongoing
+                                    && !r.finished
+                                {
+                                    let when = crate::live::format_expected_start(
+                                        r.starts_at_ms,
+                                        r.starts_after_previous,
+                                        now_ms,
+                                    );
+                                    Some(match when {
+                                        Some(w) => format!(
+                                            "{} is not live yet · {w} — games will appear once the round starts.",
+                                            r.name
+                                        ),
+                                        None => format!(
+                                            "{} has not started yet — games will appear once the broadcast begins.",
+                                            r.name
+                                        ),
+                                    })
+                                } else if let Some(b) = selected_tour
+                                    && !b.ongoing
+                                    && !b.finished
+                                {
+                                    let when = crate::live::format_expected_start(
+                                        b.starts_at_ms,
+                                        b.starts_after_previous,
+                                        now_ms,
+                                    );
+                                    Some(match when {
+                                        Some(w) => format!(
+                                            "{} is not live yet · {w} — games will appear once play starts.",
+                                            b.tour_name
+                                        ),
+                                        None => format!(
+                                            "{} has not started yet — games will appear once the broadcast begins.",
+                                            b.tour_name
+                                        ),
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = expected_notice {
+                                ui.label(RichText::new(msg).color(GOLD));
+                            } else {
+                                ui.label(
+                                    RichText::new(
+                                        "No games loaded yet — select an event or click Refresh above.",
+                                    )
+                                    .weak(),
+                                );
+                            }
                             return;
                         }
                         let row_w = ui.available_width().max(240.0);
@@ -30820,11 +31423,17 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let row_w = (left_w - 10.0).max(180.0);
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
                                 for b in &self.live_broadcasts {
                                     let show = match self.live_broadcast_filter {
                                         LiveBroadcastFilter::All => true,
                                         LiveBroadcastFilter::LiveOnly => b.ongoing,
-                                        LiveBroadcastFilter::RecentPast => b.is_past || !b.ongoing,
+                                        LiveBroadcastFilter::RecentPast => {
+                                            b.is_past || b.finished
+                                        }
                                     };
                                     if !show {
                                         continue;
@@ -30836,11 +31445,22 @@ impl App {
                                                 == Some(b.round_id.as_str()));
                                     let badge = if b.ongoing {
                                         "● "
-                                    } else if b.finished {
+                                    } else if b.finished || b.is_past {
                                         "✓ "
+                                    } else if b.is_upcoming || b.starts_at_ms.is_some() || b.starts_after_previous {
+                                        "⏱ "
                                     } else {
                                         ""
                                     };
+                                    let expected_when = (!b.ongoing && !b.finished && !b.is_past)
+                                        .then(|| {
+                                            crate::live::format_expected_start(
+                                                b.starts_at_ms,
+                                                b.starts_after_previous,
+                                                now_ms,
+                                            )
+                                        })
+                                        .flatten();
                                     let label = if b.round_name.is_empty() {
                                         format!("{badge}{}", b.tour_name)
                                     } else {
@@ -30858,10 +31478,10 @@ impl App {
                                         ui.label(RichText::new(&b.tour_name).strong());
                                         let state_txt = if b.ongoing {
                                             "Ongoing"
-                                        } else if b.finished {
+                                        } else if b.finished || b.is_past {
                                             "Finished"
                                         } else {
-                                            "Upcoming / Past"
+                                            "Upcoming"
                                         };
                                         let round_info = if b.round_name.is_empty() {
                                             state_txt.to_string()
@@ -30869,6 +31489,13 @@ impl App {
                                             format!("{} · {state_txt}", b.round_name)
                                         };
                                         ui.label(RichText::new(round_info).small().color(GOLD));
+                                        if let Some(when) = &expected_when {
+                                            ui.label(
+                                                RichText::new(when)
+                                                    .small()
+                                                    .color(Color32::from_rgb(0x7E, 0xD3, 0x8A)),
+                                            );
+                                        }
                                         let mut meta_parts: Vec<String> = Vec::new();
                                         if let Some(t) = b.tier {
                                             meta_parts.push(format!("Tier {t}"));
@@ -30947,6 +31574,10 @@ impl App {
                                 .find(|b| b.tour_id == tid)
                                 .map(|b| b.tour_name.clone())
                                 .unwrap_or_else(|| "Broadcast".to_string());
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("Round:").small().strong());
                                 for r in &rounds {
@@ -30957,12 +31588,20 @@ impl App {
                                     } else if r.finished {
                                         "✓ "
                                     } else {
-                                        ""
+                                        "⏱ "
                                     };
-                                    if ui
-                                        .selectable_label(active, format!("{badge}{}", r.name))
-                                        .clicked()
+                                    let mut btn = ui
+                                        .selectable_label(active, format!("{badge}{}", r.name));
+                                    if !r.ongoing && !r.finished
+                                        && let Some(when) = crate::live::format_expected_start(
+                                            r.starts_at_ms,
+                                            r.starts_after_previous,
+                                            now_ms,
+                                        )
                                     {
+                                        btn = btn.on_hover_text(when);
+                                    }
+                                    if btn.clicked() {
                                         pick_round = Some((r.id.clone(), tour_name.clone()));
                                     }
                                 }
@@ -31253,6 +31892,17 @@ impl App {
             );
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+        } else if self.hub_focus_requested && self.hub_open {
+            self.hub_focus_requested = false;
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd_to(
+                vp_id,
+                egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational),
+            );
+            ctx.request_repaint_of(vp_id);
+        } else if !self.hub_open {
+            self.hub_focus_requested = false;
         }
     }
 
@@ -39890,6 +40540,19 @@ impl App {
                                             .weak(),
                                         );
 
+                                        ui.add_space(6.0);
+                                        ui.checkbox(
+                                            &mut self.settings_review_show_estimated_elo,
+                                            "Include heuristic estimated Elo from ACPL in Game Review",
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Shows an approximate single-game Elo estimate (3100 × e^(-0.01 × ACPL), requires ≥ 5 analyzed moves per side) alongside accuracy and ACPL.",
+                                            )
+                                            .small()
+                                            .weak(),
+                                        );
+
                                         ui.add_space(8.0);
                                         ui.separator();
                                         ui.heading("Correspondence database");
@@ -40570,7 +41233,22 @@ impl eframe::App for App {
             let avail = ui.available_size();
             let top_strip_h = 36.0;
             let bottom_strip_h = 36.0;
-            let vertical_padding = top_strip_h + bottom_strip_h + touch_bar_h + 20.0;
+            let live_is_ongoing = self
+                .live_clock_state
+                .as_ref()
+                .map(|s| s.ongoing)
+                .unwrap_or_else(|| {
+                    self.current
+                        .as_ref()
+                        .is_some_and(|g| g.result().trim() == "*")
+                });
+            let show_off_live_banner = self.live_watching_ephemeral
+                && live_is_ongoing
+                && self.hover_preview.is_none()
+                && self.live_tip_node.is_some_and(|tip| self.node != tip);
+            let off_live_banner_h = if show_off_live_banner { 34.0 } else { 0.0 };
+            let vertical_padding =
+                top_strip_h + bottom_strip_h + touch_bar_h + off_live_banner_h + 20.0;
             let bar_extra = if self.engine_bar {
                 eval_bar::WIDTH + eval_bar::GAP
             } else {
@@ -40594,7 +41272,7 @@ impl eframe::App for App {
                         let bottom_color = effective_orientation;
                         let at_live_tip =
                             self.live_watching_ephemeral && self.live_tip_node == Some(disp_node);
-                        let live_clock_match = (!is_hover_overlay && at_live_tip)
+                        let live_game_state = (!is_hover_overlay && self.live_watching_ephemeral)
                             .then(|| {
                                 let gkey = format!(
                                     "{}|{}",
@@ -40608,12 +41286,13 @@ impl eframe::App for App {
                                     .filter(|st| st.game_key == gkey)
                             })
                             .flatten();
+                        let live_clock_match = at_live_tip.then_some(live_game_state).flatten();
                         let show_clocks = self.show_clocks
                             && (game.has_clocks()
                                 || live_clock_match.is_some_and(|st| {
                                     st.white_centis.is_some() || st.black_centis.is_some()
                                 }));
-                        let game_init_centis = live_clock_match
+                        let game_init_centis = live_game_state
                             .and_then(|st| st.initial_centis)
                             .or_else(|| crate::live::parse_initial_time_centis(game));
                         let mut pending_online_reqs: Vec<(OnlineSource, String)> = Vec::new();
@@ -40738,10 +41417,8 @@ impl eframe::App for App {
                     self.request_online_identity(src, &uname);
                 }
                 if let Some(meta) = board_meta {
-                    if self.live_watching_ephemeral
-                        && self.hover_preview.is_none()
+                    if show_off_live_banner
                         && let Some(tip) = self.live_tip_node
-                        && self.node != tip
                     {
                         let live_move_num = self
                             .current
@@ -40751,7 +41428,7 @@ impl eframe::App for App {
                         let sync_note = if !self.live_auto_refresh {
                             "sync paused"
                         } else {
-                            "syncing in background"
+                            "syncing"
                         };
                         let mut jump_live = false;
                         let mut resume_sync = false;
@@ -40759,25 +41436,31 @@ impl eframe::App for App {
                             .fill(Color32::from_rgb(0x28, 0x22, 0x18))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(0xE5, 0xC0, 0x7B)))
                             .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.set_max_width(side);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Exploring off-live · live at move {live_move_num} · {sync_note}"
-                                        ))
-                                        .small()
-                                        .color(Color32::from_rgb(0xE5, 0xC0, 0x7B)),
-                                    );
-                                    if ui.small_button("↩ Return to live").clicked() {
-                                        jump_live = true;
-                                    }
+                                ui.set_max_height(26.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !self.live_auto_refresh
-                                        && ui.small_button("▶ Resume sync").clicked()
+                                        && ui.small_button("▶ Resume").clicked()
                                     {
                                         resume_sync = true;
                                     }
+                                    if ui.small_button("↩ Return to live").clicked() {
+                                        jump_live = true;
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Off-live · live at move {live_move_num} · {sync_note}"
+                                                ))
+                                                .small()
+                                                .color(Color32::from_rgb(0xE5, 0xC0, 0x7B)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
                                 });
                             });
                         ui.add_space(3.0);
@@ -41430,16 +42113,17 @@ fn player_strip(
                 }
             })
             .unwrap_or_else(|| "--:--".to_string());
-        let frac = player.clock.zip(player.initial_clock_centis).and_then(|(clk, init)| {
-            (init > 0).then(|| (clk.centis as f32 / init as f32).clamp(0.0, 1.0))
+        let raw_frac = player.clock.zip(player.initial_clock_centis).and_then(|(clk, init)| {
+            (init > 0).then(|| (clk.centis as f32 / init as f32).max(0.0))
         });
+        let bar_frac = raw_frac.map(|f| f.clamp(0.0, 1.0));
         #[derive(Clone, Copy)]
         enum TimeSeverity {
             Critical,
             Low,
             Healthy,
         }
-        let severity = match (player.clock, frac) {
+        let severity = match (player.clock, raw_frac) {
             (Some(clk), Some(f)) if f <= 0.15 || clk.centis <= 1000 => TimeSeverity::Critical,
             (Some(clk), Some(f)) if f <= 0.35 || clk.centis <= 3000 => TimeSeverity::Low,
             (Some(clk), None) if clk.centis <= 1000 => TimeSeverity::Critical,
@@ -41519,7 +42203,7 @@ fn player_strip(
             pill_rect.center().y - clock_galley.size().y / 2.0 - 1.0,
         );
         painter.galley(text_pos, clock_galley, text_col);
-        if let Some(f) = frac {
+        if let Some(f) = bar_frac {
             let bar_margin = 3.0;
             let track = Rect::from_min_max(
                 pos2(pill_rect.left() + bar_margin, pill_rect.bottom() - 4.0),
@@ -41529,12 +42213,17 @@ fn player_strip(
             let fill_w = (track.width() * f).max(if f > 0.0 { 2.0 } else { 0.0 });
             if fill_w > 0.0 {
                 let fill_rect = Rect::from_min_size(track.min, vec2(fill_w, track.height()));
-                painter.rect_filled(fill_rect, 1.0, bar_col);
+                let effective_bar_col = if raw_frac.is_some_and(|r| r > 1.005) {
+                    Color32::from_rgb(0x56, 0xB6, 0xC2)
+                } else {
+                    bar_col
+                };
+                painter.rect_filled(fill_rect, 1.0, effective_bar_col);
             }
         }
         let clock_resp = ui.interact(pill_rect, response.id.with("clock"), Sense::hover());
         if let Some(clk) = player.clock {
-            let tip = match (frac, player.clock_ticking) {
+            let tip = match (raw_frac, player.clock_ticking) {
                 (Some(f), true) => format!("{} ({:.0}% of start time) · Clock ticking", clk.display(), f * 100.0),
                 (Some(f), false) => format!("{} ({:.0}% of start time)", clk.display(), f * 100.0),
                 (None, true) => format!("{} · Clock ticking", clk.display()),
@@ -41944,15 +42633,22 @@ fn engine_score_label(score: Option<Score>, turn: Color) -> String {
     }
 }
 
-fn quality_nag(quality: Quality) -> Option<u8> {
-    match quality {
-        Quality::Best => Some(3),      // ‼ / very good
-        Quality::Excellent => Some(1), // !
-        Quality::Good => None,
+fn move_review_nag(mov: &review::MoveReview) -> Option<u8> {
+    if mov.is_brilliant {
+        return Some(3); // !!
+    }
+    if mov.is_only_move_great {
+        return Some(1); // !
+    }
+    match mov.quality {
         Quality::Inaccuracy => Some(6), // ?!
         Quality::Mistake => Some(2),    // ?
         Quality::Blunder => Some(4),    // ??
-        Quality::Forced | Quality::Unknown => None,
+        Quality::Best
+        | Quality::Excellent
+        | Quality::Good
+        | Quality::Forced
+        | Quality::Unknown => None,
     }
 }
 
@@ -48978,6 +49674,152 @@ fn toggle_diagram(diagrams: &mut BTreeSet<usize>, node: usize) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeSaveDialogResult {
+    Selected(std::path::PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+fn prefer_kdialog_over_zenity() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|v| v.to_ascii_uppercase().contains("KDE"))
+        .unwrap_or(false)
+}
+
+fn run_zenity_save_dialog(
+    default_path: &std::path::Path,
+    title: &str,
+    filters: &[(&str, &str)],
+    confirm_overwrite: bool,
+) -> NativeSaveDialogResult {
+    use std::process::Command;
+
+    let mut args = vec![
+        "--file-selection".to_string(),
+        "--save".to_string(),
+        format!("--title={title}"),
+        format!("--filename={}", default_path.display()),
+    ];
+    for (name, glob) in filters {
+        args.push(format!("--file-filter={name} | {glob}"));
+    }
+    args.push("--file-filter=All files | *".to_string());
+    if confirm_overwrite {
+        args.insert(2, "--confirm-overwrite".to_string());
+    }
+    match Command::new("zenity").args(&args).output() {
+        Ok(out) if out.status.success() => {
+            let path = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if path.is_empty() {
+                NativeSaveDialogResult::Cancelled
+            } else {
+                NativeSaveDialogResult::Selected(std::path::PathBuf::from(path))
+            }
+        }
+        Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => {
+            NativeSaveDialogResult::Cancelled
+        }
+        _ => NativeSaveDialogResult::Unavailable,
+    }
+}
+
+fn run_kdialog_save_dialog(
+    default_path: &std::path::Path,
+    title: &str,
+    filters: &[(&str, &str)],
+) -> NativeSaveDialogResult {
+    use std::process::Command;
+
+    let default = default_path.display().to_string();
+    let mut filter_parts: Vec<String> = filters
+        .iter()
+        .map(|(name, glob)| format!("{glob}|{name}"))
+        .collect();
+    filter_parts.push("*|All files".to_string());
+    let filter = filter_parts.join("\n");
+    let args = [
+        "--title",
+        title,
+        "--getsavefilename",
+        default.as_str(),
+        filter.as_str(),
+    ];
+    match Command::new("kdialog").args(args).output() {
+        Ok(out) if out.status.success() => {
+            let path = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if path.is_empty() {
+                NativeSaveDialogResult::Cancelled
+            } else {
+                NativeSaveDialogResult::Selected(std::path::PathBuf::from(path))
+            }
+        }
+        Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => {
+            NativeSaveDialogResult::Cancelled
+        }
+        _ => NativeSaveDialogResult::Unavailable,
+    }
+}
+
+fn save_database_dialog_with_filters(
+    default_path: &std::path::Path,
+    title: &str,
+    filters: &[(&str, &str)],
+    confirm_overwrite: bool,
+) -> NativeSaveDialogResult {
+    if prefer_kdialog_over_zenity() {
+        match run_kdialog_save_dialog(default_path, title, filters) {
+            NativeSaveDialogResult::Unavailable => {
+                run_zenity_save_dialog(default_path, title, filters, confirm_overwrite)
+            }
+            res => res,
+        }
+    } else {
+        match run_zenity_save_dialog(default_path, title, filters, confirm_overwrite) {
+            NativeSaveDialogResult::Unavailable => {
+                run_kdialog_save_dialog(default_path, title, filters)
+            }
+            res => res,
+        }
+    }
+}
+
+fn save_database_as_native_dialog(
+    default_format: DatabaseFormat,
+    default_path: &std::path::Path,
+) -> NativeSaveDialogResult {
+    let mut filters: Vec<(&str, &str)> = Vec::with_capacity(DatabaseFormat::WRITABLE.len() + 1);
+    filters.push((
+        default_format.filter_name(),
+        match default_format {
+            DatabaseFormat::Pgn => "*.pgn",
+            DatabaseFormat::Scid => "*.si4",
+            DatabaseFormat::Cbh => "*.cbh",
+            DatabaseFormat::TwoCbh => "*.2cbh",
+        },
+    ));
+    for fmt in DatabaseFormat::WRITABLE {
+        if fmt == default_format {
+            continue;
+        }
+        filters.push((
+            fmt.filter_name(),
+            match fmt {
+                DatabaseFormat::Pgn => "*.pgn",
+                DatabaseFormat::Scid => "*.si4",
+                DatabaseFormat::Cbh => "*.cbh",
+                DatabaseFormat::TwoCbh => "*.2cbh",
+            },
+        ));
+    }
+    filters.push(("All supported databases", "*.pgn *.si4 *.cbh *.2cbh"));
+    save_database_dialog_with_filters(default_path, "Save database as", &filters, false)
+}
+
 fn save_database_dialog(
     default_path: &std::path::Path,
     title: &str,
@@ -48985,38 +49827,14 @@ fn save_database_dialog(
     filter_glob: &str,
     confirm_overwrite: bool,
 ) -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
-    let mut zenity = vec![
-        "--file-selection".to_string(),
-        "--save".to_string(),
-        format!("--title={title}"),
-        format!("--filename={}", default_path.display()),
-        format!("--file-filter={filter_name} | {filter_glob}"),
-        "--file-filter=All files | *".to_string(),
-    ];
-    if confirm_overwrite {
-        zenity.insert(2, "--confirm-overwrite".to_string());
-    }
-    match Command::new("zenity").args(&zenity).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
-        }
-        Ok(_) => return None,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-
-    let default = default_path.display().to_string();
-    let filter = format!("{filter_glob}|{filter_name}");
-    let kdialog = ["--getsavefilename", default.as_str(), filter.as_str()];
-    match Command::new("kdialog").args(kdialog).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!path.is_empty()).then(|| std::path::PathBuf::from(path))
-        }
-        _ => None,
+    match save_database_dialog_with_filters(
+        default_path,
+        title,
+        &[(filter_name, filter_glob)],
+        confirm_overwrite,
+    ) {
+        NativeSaveDialogResult::Selected(path) => Some(path),
+        NativeSaveDialogResult::Cancelled | NativeSaveDialogResult::Unavailable => None,
     }
 }
 
@@ -49393,6 +50211,8 @@ mod tests {
         use crate::analysis_cache::EngineFamily;
 
         let mut app = test_app();
+        let key = position::position_key(&app.current_position().unwrap());
+        app.cached_analyses_pos = Some(key);
         app.cached_analyses = vec![
             cached_analysis(EngineFamily::Stockfish, 18, 20),
             cached_analysis(EngineFamily::Leela, 24, 50),
@@ -49765,6 +50585,7 @@ mod tests {
             online_status: String::new(),
             online_rx: None,
             hub_open: false,
+            hub_focus_requested: false,
             hub_tab: OnlineHubTab::LiveBroadcasts,
             live_sub_source: LiveSubSource::LichessBroadcasts,
             live_broadcast_filter: LiveBroadcastFilter::All,
@@ -49772,6 +50593,7 @@ mod tests {
             live_broadcasts: Vec::new(),
             live_selected_tour: None,
             live_selected_round: None,
+            live_auto_open_round_id: None,
             live_tour_rounds_cache: HashMap::new(),
             live_tour_rounds_rx: None,
             live_entries: Vec::new(),
@@ -50009,6 +50831,7 @@ mod tests {
             review_use_time: true,
             review_skip_book: true,
             review_notify_os: true,
+            review_show_estimated_elo: false,
             review_book_min_games: 3,
             review_book_max_plies: 30,
             review_book_rx: None,
@@ -50021,7 +50844,9 @@ mod tests {
             review_only_key_moments: true,
             review_target: None,
             review_completed_unseen: false,
+            review_acknowledged: false,
             review_notified: false,
+            review_start_ply: None,
             review_config_expanded: false,
             review_quality_filter: None,
             review_color_filter: None,
@@ -50110,6 +50935,7 @@ mod tests {
             settings_correspondence_path: String::new(),
             settings_review_skip_book: true,
             settings_review_notify_os: true,
+            settings_review_show_estimated_elo: false,
             settings_review_book_min_games: 3,
             settings_review_book_max_plies: 30,
             settings_trend_window: crate::recent::TrendWindow::default(),
@@ -50765,10 +51591,13 @@ mod tests {
     }
 
     #[test]
-    fn two_cbh_save_waits_for_annotation_confirmation() {
+    fn two_cbh_save_preserves_annotations_via_sidecar() {
         let mut app = test_app();
         // The Opera fixture has comments and a NAG.
         let game = app.current.clone().unwrap();
+        let orig_has_comment = game.nodes.iter().any(|n| !n.comment.is_empty());
+        let orig_has_nag = game.nodes.iter().any(|n| !n.nags.is_empty());
+        assert!(orig_has_comment && orig_has_nag);
         app.session.insert_game(game, None);
 
         let stamp = std::time::SystemTime::now()
@@ -50776,23 +51605,28 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "brett-2cbh-confirm-{}-{stamp}.2cbh",
+            "brett-2cbh-sidecar-{}-{stamp}.2cbh",
             std::process::id()
         ));
 
         app.start_two_cbh_save(Some(path.clone()), false);
 
-        let pending = app.pending_two_cbh_export.as_ref().unwrap();
-        assert!(pending.annotations);
-        assert_eq!(pending.games, 1);
-        assert!(!path.exists());
+        assert!(app.pending_two_cbh_export.is_none());
+        assert!(path.exists());
+        assert!(path.with_extension("brettann").exists());
 
-        // Confirming the dialog passes the annotation-loss flag through.
-        app.pending_two_cbh_export = None;
-        app.write_two_cbh_export(&path, true, false);
         let library = crate::twocbh::TwoCbhLibrary::open(&path).unwrap();
         assert_eq!(library.len(), 1);
-        assert_eq!(library.load(0).unwrap().white(), "Paul Morphy");
+        let reloaded = library.load(0).unwrap();
+        assert_eq!(reloaded.white(), "Paul Morphy");
+        assert!(
+            reloaded.nodes.iter().any(|n| !n.comment.is_empty()),
+            "comments must round-trip through .brettann sidecar"
+        );
+        assert!(
+            reloaded.nodes.iter().any(|n| !n.nags.is_empty()),
+            "NAGs must round-trip through .brettann sidecar"
+        );
 
         for companion in crate::twocbh::existing_companion_files(&path) {
             let _ = std::fs::remove_file(companion);
@@ -51209,6 +52043,185 @@ mod tests {
         assert_eq!(app.annotation_editor, Some(1));
         app.goto(2);
         assert_eq!(app.annotation_editor, None);
+    }
+
+    #[test]
+    fn eval_bar_does_not_leak_stale_cached_analysis_across_goto() {
+        let mut app = test_app();
+        // Start at ply 0 (White to move), seed cached analysis for ply 0 (+2.50 cp)
+        app.goto(0);
+        let key0 = position::position_key(&app.current.as_ref().unwrap().nodes[0].pos);
+        app.cached_analyses_pos = Some(key0);
+        app.cached_analyses = vec![crate::analysis_cache::CachedAnalysis {
+            pos_hash: key0,
+            fen: Fen::from_position(&app.current.as_ref().unwrap().nodes[0].pos, EnPassantMode::Legal)
+                .to_string(),
+            engine_family: crate::analysis_cache::EngineFamily::Stockfish,
+            engine_name: "Stockfish".to_string(),
+            multipv: 1,
+            depth: 22,
+            seldepth: Some(28),
+            score_cp: Some(250),
+            score_mate: None,
+            nodes: None,
+            time_ms: None,
+            nps: None,
+            pv: vec!["e2e4".to_string()],
+            quality_score: 1000.0,
+            analyzed_at: 1700000000,
+        }];
+        let eval0 = app.current_board_eval().expect("ply 0 cached eval");
+        assert_eq!(eval0.score, eval::WhiteScore::Cp(250));
+
+        // Step to ply 1 (Black to move) without running update_cached_analyses yet:
+        // stale ply-0 cached analysis must NOT be reused or sign-flipped to -2.50!
+        app.goto(1);
+        assert!(app.cached_analyses.is_empty());
+        assert!(app.cached_analyses_pos.is_none());
+        if let Some(eval1) = app.current_board_eval() {
+            assert_ne!(eval1.score, eval::WhiteScore::Cp(-250));
+        }
+    }
+
+    #[test]
+    fn writing_review_nags_acknowledges_review_and_persists_edit() {
+        let mut app = test_app();
+        let game = domain::parse_pgn(b"[White \"A\"]\n[Black \"B\"]\n\n1. e4 e5 2. Qh5 Ke7 *\n")
+            .unwrap()
+            .remove(0);
+        let slot = app.session.insert_game(game.clone(), None);
+        app.select_slot(slot);
+        app.review_completed_unseen = true;
+        app.review_acknowledged = false;
+
+        let mut rev = ReviewState::new(
+            &game,
+            ReviewConfig {
+                limit: SearchLimit::Depth(12),
+            },
+            0,
+        );
+        // Seed evaluations (root + 4 mainline plies, White perspective via seed_from_cloud)
+        let mainline = game.mainline();
+        let mut all_nodes = vec![0usize];
+        all_nodes.extend_from_slice(&mainline);
+        for (i, &node_idx) in all_nodes.iter().enumerate() {
+            let fen = Fen::from_position(&game.nodes[node_idx].pos, EnPassantMode::Legal)
+                .to_string();
+            let score = match i {
+                0..=3 => Score::Cp(20),
+                _ => Score::Cp(600), // White is +6.00 after 2... Ke7!
+            };
+            let best_mv = match i {
+                0 => Some("e2e4"),
+                1 => Some("e7e5"),
+                2 => Some("d1h5"),
+                3 => Some("b8c6"),
+                _ => None,
+            };
+            let pv = best_mv.map(|m| vec![m.to_string()]).unwrap_or_default();
+            assert!(rev.seed_from_cloud(
+                &fen,
+                Some(score),
+                best_mv.map(str::to_string),
+                pv,
+                None,
+                Some(16),
+            ));
+        }
+        app.review = Some(rev);
+
+        app.annotate_key_mistakes_into_game();
+        assert!(app.review_acknowledged);
+        assert!(!app.review_completed_unseen);
+        // Persisted into self.edited with NAG, comment, and refutation variation
+        let persisted = app.edited.get(&slot).expect("edited game persisted");
+        let blunder_node = &persisted.nodes[mainline[3]];
+        assert!(blunder_node.nags.contains(&4), "blunder NAG ?? written");
+        assert!(
+            !blunder_node.comment.is_empty(),
+            "factual blunder comment written"
+        );
+        assert!(
+            persisted.nodes[mainline[2]].children.len() > 1,
+            "refutation variation inserted"
+        );
+
+        // Routine best move (1. e4) should NOT get spammed with !!
+        assert!(
+            persisted.nodes[mainline[0]].nags.is_empty(),
+            "routine opening Best move should not get !! NAG"
+        );
+
+        // Round-trip through .2cbh save and reopen
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "brett-review-2cbh-roundtrip-{}-{stamp}.2cbh",
+            std::process::id()
+        ));
+        app.start_two_cbh_save(Some(path.clone()), false);
+        assert!(path.exists());
+        let lib = crate::twocbh::TwoCbhLibrary::open(&path).unwrap();
+        let reloaded = lib.load(0).unwrap();
+        let reloaded_mainline = reloaded.mainline();
+        assert!(
+            reloaded.nodes[reloaded_mainline[3]].nags.contains(&4),
+            "blunder NAG must survive 2CBH save & reopen"
+        );
+        assert!(
+            !reloaded.nodes[reloaded_mainline[3]].comment.is_empty(),
+            "review comment must survive 2CBH save & reopen"
+        );
+        assert!(
+            reloaded.nodes[reloaded_mainline[2]].children.len() > 1,
+            "refutation variation must survive 2CBH save & reopen"
+        );
+        for companion in crate::twocbh::existing_companion_files(&path) {
+            let _ = std::fs::remove_file(companion);
+        }
+    }
+
+    #[test]
+    fn revisiting_edited_game_preserves_annotations_on_save() {
+        let mut app = test_app();
+        let g1 = domain::parse_pgn(b"[White \"GameA\"]\n[Black \"OppA\"]\n\n1. e4 e5 *\n")
+            .unwrap()
+            .remove(0);
+        let g2 = domain::parse_pgn(b"[White \"GameB\"]\n[Black \"OppB\"]\n\n1. d4 d5 *\n")
+            .unwrap()
+            .remove(0);
+        let slot_a = app.session.insert_game(g1, None);
+        let slot_b = app.session.insert_game(g2, None);
+
+        app.select_slot(slot_a);
+        app.set_review_nag(1, 1); // ! on 1. e4
+        app.current.as_mut().unwrap().nodes[1].comment = "Key opening choice".to_string();
+        app.dirty = true;
+
+        // Navigate A -> B -> A without making a fresh edit after returning to A
+        app.select_slot(slot_b);
+        app.select_slot(slot_a);
+        assert!(app.dirty, "revisiting edited game A must retain dirty state");
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "brett-revisit-2cbh-{}-{stamp}.2cbh",
+            std::process::id()
+        ));
+        app.start_two_cbh_save(Some(path.clone()), false);
+        let lib = crate::twocbh::TwoCbhLibrary::open(&path).unwrap();
+        let reloaded_a = lib.load(0).unwrap();
+        assert_eq!(reloaded_a.nodes[1].nags, vec![1]);
+        assert_eq!(reloaded_a.nodes[1].comment, "Key opening choice");
+        for companion in crate::twocbh::existing_companion_files(&path) {
+            let _ = std::fs::remove_file(companion);
+        }
     }
 
     #[test]
