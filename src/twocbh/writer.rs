@@ -186,42 +186,46 @@ fn core_path(stem: &Path, ext: &str) -> PathBuf {
 }
 
 /// Frame one `.2cbg` or `.2cba` record at `offset` with the 2CBH padding rule.
-fn frame_record(
-    content: &[u8],
-    terminator: [u8; 2],
-    base_padding: u64,
-    key: u64,
-    offset: u64,
-) -> Vec<u8> {
+fn frame_record(content: &[u8], terminator: [u8; 2], base_padding: u64, offset: u64) -> Vec<u8> {
     let a = content.len() as u64;
     let b = base_padding + (8 - ((offset + 34 + a + base_padding) % 8)) % 8;
     let total = 34 + a + b;
     debug_assert!(a <= u64::from(u32::MAX), "2CBH record content is too large");
     debug_assert!(b <= u64::from(u32::MAX), "2CBH record padding is too large");
 
-    // magic (8), A (4), B (4), key (8), content (a), terminator (2), zero
-    // padding (b), trailer (8).
+    // The first two content bytes are the native tag. The A-byte native
+    // payload starts after that tag and includes the separately supplied
+    // terminator; spare bytes and the trailer are not checksummed.
     let mut record = Vec::with_capacity(total as usize);
     record.extend_from_slice(&CBG_MAGIC);
     record.extend_from_slice(&(a as u32).to_le_bytes());
     record.extend_from_slice(&(b as u32).to_le_bytes());
-    record.extend_from_slice(&key.to_be_bytes());
+    record.extend_from_slice(&[0; 8]);
     record.extend_from_slice(content);
     record.extend_from_slice(&terminator);
+    let checksum = native_payload_checksum(&record[26..]).to_be_bytes();
+    record[16..24].copy_from_slice(&checksum);
     record.resize(record.len() + b as usize, 0);
     record.extend_from_slice(&total.to_le_bytes());
     debug_assert_eq!(record.len() as u64, total);
     record
 }
 
-/// Deterministic non-zero opaque key for one `.2cbg` record.
-fn record_key(index: u64, content: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in index.to_le_bytes().iter().chain(content) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Native 2CBH frame checksum: eight equal payload runs, wrapping byte
+/// sums, with the trailing remainder ignored. Short payloads are packed
+/// little-endian and the resulting u64 is stored big-endian in the frame.
+fn native_payload_checksum(payload: &[u8]) -> u64 {
+    let width = payload.len() / 8;
+    if width == 0 {
+        let mut bytes = [0; 8];
+        bytes[..payload.len()].copy_from_slice(payload);
+        return u64::from_le_bytes(bytes);
     }
-    if hash == 0 { 1 } else { hash }
+    let mut sums = [0u8; 8];
+    for (sum, run) in sums.iter_mut().zip(payload.chunks_exact(width)) {
+        *sum = run.iter().fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+    }
+    u64::from_le_bytes(sums)
 }
 
 /// The start position a game is encoded against.
@@ -925,8 +929,7 @@ impl TwoCbhWriter {
         let content = Self::build_cbg_content(start_id, custom_start.as_deref(), &tokens);
 
         let cbg_offset = self.cbg_offset;
-        let key = record_key(u64::from(index), &content);
-        let record = frame_record(&content, [0xff, 0xff], base_padding, key, cbg_offset);
+        let record = frame_record(&content, [0xff, 0xff], base_padding, cbg_offset);
         self.cbg_file
             .as_mut()
             .context("2CBG temporary file is already closed")?
@@ -934,13 +937,7 @@ impl TwoCbhWriter {
         self.cbg_offset += record.len() as u64;
 
         let cba_offset = self.cba_offset;
-        let record = frame_record(
-            &[0x00, 0x20, 0xff, 0xff],
-            [0xff, 0x7f],
-            194,
-            0x7fff_ffff,
-            cba_offset,
-        );
+        let record = frame_record(&[0x00, 0x20, 0xff, 0xff], [0xff, 0x7f], 194, cba_offset);
         self.cba_file
             .as_mut()
             .context("2CBA temporary file is already closed")?
@@ -2122,13 +2119,7 @@ fn merge_2cbh_source(src_cbh: &Path, sink: &mut MergeSink<'_>) -> Result<()> {
         {
             copy_reframed_record(&cba, src_cba_off, new_cba_off, sink.cba_writer)?
         } else {
-            let empty_cba = frame_record(
-                &[0x00, 0x20, 0xff, 0xff],
-                [0xff, 0x7f],
-                194,
-                0x7fff_ffff,
-                new_cba_off,
-            );
+            let empty_cba = frame_record(&[0x00, 0x20, 0xff, 0xff], [0xff, 0x7f], 194, new_cba_off);
             sink.cba_writer.write_all(&empty_cba)?;
             empty_cba.len() as u64
         };
@@ -2272,19 +2263,12 @@ fn merge_cbv_source(archive: &Path, sink: &mut MergeSink<'_>) -> Result<()> {
         }
 
         let new_cbg_off = *sink.cbg_offset;
-        let key = record_key(*sink.cbh_slots as u64, &content);
-        let cbg_record = frame_record(&content, [0xff, 0xff], base_padding, key, new_cbg_off);
+        let cbg_record = frame_record(&content, [0xff, 0xff], base_padding, new_cbg_off);
         sink.cbg_writer.write_all(&cbg_record)?;
         *sink.cbg_offset += cbg_record.len() as u64;
 
         let new_cba_off = *sink.cba_offset;
-        let cba_record = frame_record(
-            &[0x00, 0x20, 0xff, 0xff],
-            [0xff, 0x7f],
-            194,
-            0x7fff_ffff,
-            new_cba_off,
-        );
+        let cba_record = frame_record(&[0x00, 0x20, 0xff, 0xff], [0xff, 0x7f], 194, new_cba_off);
         sink.cba_writer.write_all(&cba_record)?;
         *sink.cba_offset += cba_record.len() as u64;
 
