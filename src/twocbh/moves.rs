@@ -110,7 +110,7 @@ pub(super) fn decode_moves(game: &mut Game, tokens: &[u16], chess960: bool) -> R
         index: 0,
         mode,
     };
-    parser.parse_line(game, 0, &start, false)?;
+    parser.parse_line(game, 0, &start, None)?;
     if parser.index < tokens.len()
         && !tokens[parser.index..]
             .iter()
@@ -133,7 +133,7 @@ impl Parser<'_> {
         game: &mut Game,
         parent: usize,
         start: &Chess,
-        variation: bool,
+        insertion_index: Option<usize>,
     ) -> Result<()> {
         let mut current = parent;
         let mut line = Vec::new();
@@ -164,7 +164,13 @@ impl Parser<'_> {
                         number: before.fullmoves().get(),
                         color: before.turn(),
                     };
-                    let id = append_node(game, current, ply, after, variation && line.is_empty());
+                    let id = append_node(
+                        game,
+                        current,
+                        ply,
+                        after,
+                        insertion_index.filter(|_| line.is_empty()),
+                    );
                     line.push(id);
                     current = id;
                 }
@@ -187,15 +193,22 @@ impl Parser<'_> {
                         number: before.fullmoves().get(),
                         color: before.turn(),
                     };
-                    let id = append_node(game, current, ply, after, variation && line.is_empty());
+                    let id = append_node(
+                        game,
+                        current,
+                        ply,
+                        after,
+                        insertion_index.filter(|_| line.is_empty()),
+                    );
                     line.push(id);
                     current = id;
                 }
             }
         }
 
-        // Variations are stored deepest last.  Replay in reverse so the first
-        // variation in the file ends up at child index 1.
+        // Deferred alternatives are consumed in reverse marker order.
+        // Each alternative follows the specific sibling it replaces, which
+        // may itself be an alternative rather than the mainline child.
         for &branch in branches.iter().rev() {
             let replaced = *line
                 .get(branch)
@@ -207,13 +220,24 @@ impl Parser<'_> {
             };
             debug_assert_eq!(game.nodes[replaced].parent, Some(attach));
             let before = game.nodes[attach].pos.clone();
-            self.parse_line(game, attach, &before, true)?;
+            let index = game.nodes[attach]
+                .children
+                .iter()
+                .position(|&child| child == replaced)
+                .context("replaced move is not a child of its parent")?;
+            self.parse_line(game, attach, &before, Some(index + 1))?;
         }
         Ok(())
     }
 }
 
-fn append_node(game: &mut Game, parent: usize, ply: Ply, after: Chess, variation: bool) -> usize {
+fn append_node(
+    game: &mut Game,
+    parent: usize,
+    ply: Ply,
+    after: Chess,
+    insertion_index: Option<usize>,
+) -> usize {
     let id = game.nodes.len();
     game.nodes.push(Node {
         mv: Some(ply),
@@ -227,8 +251,8 @@ fn append_node(game: &mut Game, parent: usize, ply: Ply, after: Chess, variation
         pos: after,
     });
     let children = &mut game.nodes[parent].children;
-    if variation && !children.is_empty() {
-        children.insert(1, id);
+    if let Some(index) = insertion_index {
+        children.insert(index, id);
     } else {
         children.push(id);
     }
