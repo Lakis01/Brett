@@ -1,0 +1,25 @@
+name: Compiled feedback, bugs & improvement ideas
+description: Send a free-flowing list of bugs, UI impressions, or ideas for improvement (great for non-technical users!)
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Want to share general impressions, UI polish suggestions, or a **compiled list of bugs and ideas** in one go?
+        Just write naturally — **unstructured, free-flowing text is completely fine**. Non-technical feedback from tournament/club players is especially valuable!
+  - type: input
+    id: system
+    attributes:
+      label: OS & Brett version (helpful if reporting bugs)
+      description: E.g. `v0.3.4 on Windows 11` or paste from **Help → About Brett → Copy system info**.
+      placeholder: "v0.3.4 on Linux / Windows / macOS"
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Your notes, bug list, or ideas
+      description: Bullet points, paragraphs, or a mix of bugs + UI ideas are all welcome.
+      placeholder: |
+        Here are a few things I noticed while using Brett:
+        - ...
+    validations:
+      required: true

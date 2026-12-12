@@ -16,6 +16,30 @@ workspace stays responsive). Brett also integrates Lichess (opening explorer &
 cloud evaluation), `chessdb.cn` (deep cloud analysis), ChessABC, and
 Wikipedia/Wikidata metadata.
 
+## What Needs Working On (Roadmap & How You Can Help)
+
+Brett is actively developed and **needs real-world testing, debugging, and chess-domain contributions**. You do **not** need to write code to make a major impact!
+
+- **Compiled Bug Reports & Improvement Ideas (No Coding Required):**
+  If you hit bugs, rough edges, or have ideas for improvement, simply send them in **compiled form** — unstructured, free-flowing text or a bullet list of everything you noticed in one place is completely fine. Non-technical tournament and club players can help immensely just by testing Brett and reporting what feels broken or awkward:
+  - [Submit a Bug Report](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml) (includes quick **OS** & **Brett version** fields, or use **Help → About Brett → Copy system info**)
+  - [Send Compiled Feedback & Ideas](https://github.com/Lakis01/Brett/issues/new?template=feedback_and_ideas.yml)
+- **Position Search — Handcrafting Structural Filters (High Impact for Chess Players):**
+  Brett's clean-room 64-square bitboard **Position Search** (**Game → Position search…**) is **extremely fast even across a 10M+ game database** (such as Mega Database), backed by `.brettstruct` sidecar indexing. However, useful positional filters must be **handcrafted in the Board Pattern editor** using `AND` / `OR` / `NONE` conjunctions. Only a handful are handcrafted so far (most notably **Stonewall** and **Maróczy Bind** with and without kingside fianchetto, plus Botvinnik, Hanging Pawns classic, and Carlsbad) — handcrafting them takes real chess understanding and effort, and AI cannot do it reliably yet.
+  - **1-Click Export & Sharing:** Craft or refine a pattern in **Board Pattern**, then click **Copy JSON** or **Export JSON…** (or **Export all…** under **Custom Presets** in **Plans & Structures**) and [Share your Position Filter here](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) — no coding or Git required!
+- **League Portal PGN Imports:**
+  Automated importing from regional and national league portals that publish PGNs needs a lot of work. Testing across different federation/league sites and reporting failing URLs or malformed imports is very welcome.
+- **Live Games & Broadcasts (Lichess & Chess.com):**
+  Following live games and tournament broadcasts from Lichess and Chess.com needs further work, stress-testing, and feedback.
+- **Game Review Heuristics:**
+  Game Review needs substantial work. Making accurate calls on *brilliant / strong / normal* moves with a purely classical (non-neural-net) heuristic is genuinely hard; right now it relies primarily on evaluation gradient (spotting the only winning or drawing move), which means trivial moves such as simple recaptures after queen trades can still be flagged as brilliant/strong.
+- **Mathematics & Statistics — Bayesian / Dirichlet Opponent Predictor:**
+  If you have a background in mathematics or statistics, contributions to the **Bayesian / Dirichlet** move-likelihood model in **Preparation mode** (`src/players.rs`, `src/evaluation.rs`) would be hugely valuable. Many prior, decay, and mixture parameters are currently guided mostly by intuition — getting this calibration right could make Brett's opponent preparation extraordinarily useful.
+- **UI & UX Polish:**
+  Improvements to the user interface and workflow clarity are always welcome. Ultimately, how clean and intuitive the UI feels will largely decide whether Brett catches on.
+- **Windows & macOS Testing:**
+  Experimental prebuilt Windows (`.zip`) and macOS (`.dmg`) builds are published on [GitHub Releases](https://github.com/Lakis01/Brett/releases). Testing on Windows and macOS — and reporting platform-specific build, dialog, rendering, or path bugs — is strongly encouraged and would help tremendously!
+
 ## Screenshots
 
 ### Opponent preparation & Smart predictor
@@ -75,12 +99,7 @@ distributions should work when the Rust/X11/Wayland build dependencies and
 `zenity` or `kdialog` are installed, but they have not been validated here.
 Package names and desktop integration vary by distribution.
 
-**Windows and macOS are not currently supported or tested.** The file dialogs
-shell out to `zenity`/`kdialog`, configuration uses XDG directories, and the
-windowing/rendering stack has not been validated on either platform. A port
-would need a native dialog backend, platform-specific config/cache paths, and a
-fresh build-and-test pass; do not assume the current source compiles or runs
-there.
+**Windows and macOS are experimental and not yet regularly tested.** Automated builds produce Windows (`.zip`) and macOS (`.dmg`) release artifacts, but file dialogs (`zenity`/`kdialog`), XDG directory assumptions, and the windowing/rendering stack still need real-world validation and platform-specific polish on both OSes. **Windows and macOS testers are strongly encouraged** to try the [release builds](https://github.com/Lakis01/Brett/releases) and file [bug reports](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml).
 
 ## ICCF database notice
 
@@ -549,7 +568,7 @@ never writes to the source database.
 | `src/analysis_cache.rs` | Persistent SQLite `analysis.db` cache across engine families |
 | `src/book.rs` & `src/book/` | Native Polyglot (`.bin`), ChessBase (`.ctg`), Arena (`.abk`), Shredder (`.bkt`) readers |
 | `src/cbv.rs` | ChessBase `.cbv` container extraction into a classic CBH library |
-| `src/search.rs` & `src/structure_plans.rs` | Clean-room 64-square bitboard position search, 51 middlegame structure presets, custom overrides, and animated strategic plans |
+| `src/search.rs` & `src/structure_plans.rs` | Clean-room 64-square bitboard position search, 51 middlegame structure presets, custom overrides with JSON export/import, and 92 animated strategic plans across 16 structure families |
 | `src/repertoire.rs` | Opening Repertoire Builder & SM-2+ spaced-repetition trainer |
 | `src/recent.rs` | In-memory recent-game trees and move-trend statistics |
 | `src/wiki.rs`, `src/country.rs`, `src/flags.rs`, `src/titles.rs`, `src/fide.rs` | Wikipedia/Wikidata enrichment, historical 1800–present federations & 4:3 flags, title timelines, live FIDE ratings |
@@ -639,10 +658,10 @@ never writes to the source database.
 
 - **Unified My Games database & startup online sync (done).** Configure a personal My Games database in any writable format (`.2cbh` by default, `.si4`, `.cbh`, `.pgn`) with expandable subsections (`Classical`, `Rapid`, `Blitz`, and `Online → Lichess / Chess.com` across multiple accounts), multi-section checkbox filtering, direct drag-and-drop / file merging into any subsection, and automatic startup online sync.
 - **Automatic TWIC downloader (done).** Fetch weekly issues (`https://theweekinchess.com/twic`) by explicit list/ranges (e.g. `645, 653, 664-672`), presets (`Latest`, `Since last fetched`, `Last 4`, `Last 12`), or date intervals, as well as the searchable/filterable tournament archive (`https://theweekinchess.com/a-year-of-pgn-game-files`), merging directly into the active DB, My Games, or a new database.
-- **Partial & exact bitboard position search & Structure Plans (preliminary — contributions welcome!).** Clean-room MIT 64-square pattern matcher (**Game → Position search…**) with piece/empty/`Any` brushes, Boolean `OR`/`AND`/`NONE` conjunctions, 51 structural presets (including **Hanging Pawns** & **IQP** differentiations by opponent `e`/`c`-pawn and kingside fianchetto, **Maróczy**, **Najdorf**, **Panov**, **Semi-Slav**, **Grünfeld**, **Botvinnik**, **Stonewall**, **Carlsbad**, **Hedgehog**, **Badewanne**), persistent custom overrides (`custom_structures.json`), color-flipped mirroring, 64 original animated strategic plans across all 9 structure families, resumable 1,000-hit interval / Search-All scanning, **Structure Elo / Opponent Elo** sorting, an interactive searchable **ECO range & opening-description browser**, Rayon scanning, hover preview at the matched ply, and direct game navigation.
+- **Partial & exact bitboard position search & Structure Plans (actively evolving — non-technical contributions welcome!).** Clean-room MIT 64-square pattern matcher (**Game → Position search…**) that stays fast even across 10M+ game databases, with piece/empty/`Any` brushes, Boolean `OR`/`AND`/`NONE` conjunctions, 51 structural presets (including **Hanging Pawns** & **IQP** differentiations by opponent `e`/`c`-pawn and kingside fianchetto, **Maróczy**, **Najdorf**, **Panov**, **Semi-Slav**, **Grünfeld**, **Botvinnik**, **Stonewall**, **Carlsbad**, **Hedgehog**, **Badewanne**), persistent custom overrides (`custom_structures.json`), 1-click **Export JSON…** / **Copy JSON** / **Import JSON…** filter sharing, color-flipped mirroring, 92 original animated strategic plans with detailed master-level explanations across all 16 structure families, resumable 1,000-hit interval / Search-All scanning, **Structure Elo / Opponent Elo** sorting, an interactive searchable **ECO range & opening-description browser**, Rayon scanning, hover preview at the matched ply, and direct game navigation.
 
 > [!NOTE]
-> **Position search filters and strategic plan illustrations are preliminary and still need work.** If you hand-tune any structure presets in Brett's Board Pattern editor (including `OR` / `AND` / `NONE` conjunctions saved in `$XDG_CONFIG_HOME/brett/custom_structures.json`), or want to refine/expand strategic plan illustrations, contributions via GitHub Issues or Pull Requests are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md#contributing-position-search-filters--structure-presets).
+> **Position search filters and strategic plan illustrations need community handcrafting.** Handcrafting accurate `OR` / `AND` / `NONE` board patterns (like the handcrafted **Stonewall** and **Maróczy Bind** presets) takes real chess effort that AI cannot do reliably yet. If you tune a filter in **Board Pattern**, click **Copy JSON** or **Export JSON…** and share it via our [Position Filter issue form](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) — no coding needed! See also [CONTRIBUTING.md](CONTRIBUTING.md#contributing-position-search-filters--structure-presets).
 - **Repertoire Builder & SM-2+ Train mode (done).** Clean-room MIT **Repertoire** workspace (`Build` with Zobrist transposition grouping and **"Jump to biggest gap"** against your Reference/Tree DB, plus `Train (SRS)` interactive move recall drills rated `1 Again`–`4 Easy`).
 - **Wikipedia, historical federations (1800–present) & Players identity grouping (done).** Resolves `Jr`/`Sr` suffixes and spelling variants (`Steinitz, William`), displays multi-era flags (`AUE`, `AUH`, `BOH`, `DEI`, `PRU`, `RUE`, `TCH`, `URS`, `YUG`, `GDR`, `FRG`, `SCG`), groups linked online accounts under **You** with shared custom portraits, and autoflips the board on game hover.
 - **Moves, Annotations & Clock analytics (done).** Clean `Operate`-mode unified move/NAG pills, collapsible variations, toggleable **Annotations** panel (hidden by default via **Annotate** / `A`), Game Review with Lichess Cloud Eval reuse and NAG write-back, and per-player clock pacing analytics in player profiles.

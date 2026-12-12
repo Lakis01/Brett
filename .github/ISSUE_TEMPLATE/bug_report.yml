@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a crash, glitch, or unexpected behavior (short or free-flowing text is completely fine!)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping debug Brett! **Non-technical users are very welcome** — free-flowing descriptions or a compiled list of multiple issues in one report are completely fine.
+        Tip: In Brett, you can open **Help → About Brett** and click **Copy system info**, or simply pick your OS and version below.
+  - type: input
+    id: version
+    attributes:
+      label: Brett version
+      description: Shown in **Help → About Brett** (e.g. `v0.3.4`, or `built from main`).
+      placeholder: v0.3.4
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Arch / CachyOS)
+        - Linux (Ubuntu / Debian)
+        - Linux (Fedora / openSUSE)
+        - Linux (Other / AppImage / Flatpak)
+        - Windows
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS details & install method (optional)
+      description: E.g. desktop/display (`KDE Plasma Wayland, AppImage`), `Windows 11 .zip`, or `macOS Apple Silicon .dmg`. If you clicked **Copy system info** in About Brett, you can paste it right here.
+      placeholder: "Brett v0.3.4 | OS: linux (x86_64) | Desktop: KDE (wayland)"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature / Area
+      options:
+        - General / UI
+        - Databases (.2cbh / .cbh / .si4 / .pgn)
+        - Position Search & Structure Plans
+        - Opponent Preparation / Smart Predictor
+        - Game Review & Engine
+        - League Portal PGN Import
+        - Live Games & Broadcasts (Lichess / Chess.com)
+        - Other
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Free-flowing text is completely fine — describe what you did, what went wrong, and what you expected (or list several observations together).
+      placeholder: "When I opened a PGN from my league portal and clicked..."
+    validations:
+      required: true
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Screenshots, error output, or sample PGN (optional)
+      description: You can drag & drop screenshots or attach a small sample PGN here.

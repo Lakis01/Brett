@@ -11,11 +11,12 @@ Linux is the supported and tested platform. Development and visual checks run
 on Arch Linux with KDE Plasma Wayland plus Xwayland, and the binary is built
 with both the X11 and Wayland backends. Other mainstream distributions should
 work with the prerequisites below, but they have not been validated; package
-names and desktop integration vary. Windows and macOS are **not currently
-supported or tested**: the file dialogs shell out to `zenity`/`kdialog`,
-configuration uses XDG directories, and the windowing/rendering stack has not
-been validated there. A port is possible, but treat it as new work rather than
-an assumed build.
+names and desktop integration vary. Windows and macOS builds are
+**experimental and not yet regularly tested**: automated release workflows
+produce `.zip` and `.dmg` builds, but native file dialogs (replacing
+`zenity`/`kdialog`), platform-specific config/cache paths, and the
+windowing/rendering stack still need validation and fixes. Windows and macOS
+testers and platform contributors are very welcome!
 
 ## Prerequisites
 
@@ -126,13 +127,20 @@ snapshot.
 
 ## Contributing position search filters & structure presets
 
-Brett's built-in **position search filters** and **strategic plan illustrations** (`src/search.rs` and `src/structure_plans.rs`) are preliminary and actively evolving. If you hand-craft sharper pawn/piece filters using the **Board Pattern** editor (`OR` / `AND` / `NONE` conjunctions, file-absence guards, and piece brushes), Brett saves them to:
+Brett's built-in **position search filters** and **strategic plan illustrations** (`src/search.rs` and `src/structure_plans.rs`) are actively evolving, and **non-technical chess players can contribute directly without writing code**. While the bitboard engine scans 10M+ games quickly, crafting accurate `OR` / `AND` / `NONE` positional filters requires human chess judgment (AI cannot handcraft them reliably yet).
+
+1. Open **Game → Position search… → Board Pattern** (or click **Tune in Pattern Editor →** on an existing preset in **Plans & Structures**).
+2. Paint your piece/empty/`Any` constraints, add `OR` / `AND` / `NONE` clauses, and test against your database.
+3. Click **Copy JSON** or **Export JSON…** (or **Export all…** under **Custom Presets**).
+4. Submit your exported JSON via the [Share handcrafted position search filter](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) issue form (or open a Pull Request).
+
+Brett also persists saved custom presets locally in:
 
 ```text
 $XDG_CONFIG_HOME/brett/custom_structures.json
 ```
 
-Community contributions of handcrafted filter definitions and original plan illustrations are very welcome! Feel free to open a GitHub Issue or Pull Request with your exported JSON preset entries (and brief notes on edge cases they catch or exclude). Please ensure any contributed prose or sample FENs are original and do not copy text or diagrams from copyrighted chess books.
+Please ensure any contributed prose or sample FENs are original and do not copy text or diagrams from copyrighted chess books.
 
 ## Pull-request checklist
 

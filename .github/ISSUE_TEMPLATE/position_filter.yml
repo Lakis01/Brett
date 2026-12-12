@@ -1,0 +1,33 @@
+name: Share handcrafted position search filter
+description: Contribute a handcrafted Board Pattern filter (.json) — no coding required!
+labels: ["enhancement", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Brett's bitboard position search runs across 10M+ games, and **handcrafted Board Pattern filters** make it vastly more useful for everyone — **no coding required!**
+
+        **How to export & share your filter:**
+        1. Open **Game → Position search… → Board Pattern** and craft your pattern using pieces, `Empty`/`Any` brushes, and `AND` / `OR` / `NONE` clauses.
+        2. Click **Copy JSON** (to paste it below) or **Export JSON…** (to save a `.json` file and drag-and-drop it below).
+        3. Add a brief note on what structure/edge cases your filter targets.
+  - type: input
+    id: structure_name
+    attributes:
+      label: Structure / filter name
+      placeholder: "e.g. Sicilian Paulsen / Kan with ...a6+...e6+...Qc7"
+    validations:
+      required: true
+  - type: textarea
+    id: filter_json
+    attributes:
+      label: Exported filter JSON
+      description: Paste the output of **Copy JSON** here, or drag & drop your exported `.json` file.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes & edge cases (optional)
+      description: Which positions should match, which false positives did you exclude with OR/NONE clauses, or any sample games/FENs to test against?

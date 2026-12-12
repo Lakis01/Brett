@@ -555,6 +555,64 @@ pub fn save_custom_presets(presets: &[CustomStructurePreset]) -> anyhow::Result<
     save_custom_presets_to(&path, presets)
 }
 
+/// Serialize one custom positional filter as pretty-printed JSON suitable for
+/// sharing, pasting into a GitHub issue, or saving to a `.json` file.
+pub fn export_single_preset_json(preset: &CustomStructurePreset) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&preset.to_value())?)
+}
+
+/// Serialize multiple custom positional filters as a pretty-printed JSON array.
+pub fn export_presets_json(presets: &[CustomStructurePreset]) -> anyhow::Result<String> {
+    let arr: Vec<Value> = presets
+        .iter()
+        .map(CustomStructurePreset::to_value)
+        .collect();
+    Ok(serde_json::to_string_pretty(&arr)?)
+}
+
+/// Parse one or more custom positional filters from JSON text.
+/// Accepts either a JSON array of presets or a single preset JSON object.
+pub fn load_custom_presets_json(text: &str) -> anyhow::Result<Vec<CustomStructurePreset>> {
+    let val: Value = serde_json::from_str(text)?;
+    let parsed: Vec<CustomStructurePreset> = match &val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(CustomStructurePreset::from_value)
+            .collect(),
+        Value::Object(_) => CustomStructurePreset::from_value(&val)
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if parsed.is_empty() {
+        anyhow::bail!("No valid positional filter preset found in JSON");
+    }
+    Ok(parsed)
+}
+
+/// Convert a preset name into a safe, lowercase `.json` filename.
+#[must_use]
+pub fn sanitize_preset_filename(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug = "brett-position-filter".to_string();
+    }
+    format!("{slug}.json")
+}
+
 /// Find a user-saved custom preset that overrides a built-in [`StructurePreset`]
 /// (matched case-insensitively by `preset.label()`).
 #[must_use]
@@ -833,7 +891,10 @@ impl StructureFamily {
                 StructurePreset::NajdorfE5VsF4,
             ],
             Self::Slav => &[StructurePreset::SlavCaroKann, StructurePreset::SlavMainline],
-            Self::SemiSlav => &[StructurePreset::SlavFormation, StructurePreset::SemiSlavMeran],
+            Self::SemiSlav => &[
+                StructurePreset::SlavFormation,
+                StructurePreset::SemiSlavMeran,
+            ],
             Self::Grunfeld => &[
                 StructurePreset::GrunfeldCenter,
                 StructurePreset::GrunfeldD5PassedPawn,
@@ -1072,9 +1133,9 @@ impl StructurePreset {
             | Self::HangingPawnsVsNoFianchetto
             | Self::HangingPawnsVsFianchetto
             | Self::HangingPawnsDynamic => StructureFamily::HangingPawns,
-            Self::MaroczyBindAny
-            | Self::MaroczyBindNoFianchetto
-            | Self::MaroczyBindFianchetto => StructureFamily::Maroczy,
+            Self::MaroczyBindAny | Self::MaroczyBindNoFianchetto | Self::MaroczyBindFianchetto => {
+                StructureFamily::Maroczy
+            }
             Self::Hedgehog | Self::HedgehogVsBg2 => StructureFamily::Hedgehog,
             Self::Boleslavsky
             | Self::Scheveningen
@@ -1084,16 +1145,16 @@ impl StructurePreset {
             | Self::NajdorfE5VsF4 => StructureFamily::Sicilian,
             Self::SlavCaroKann | Self::SlavMainline => StructureFamily::Slav,
             Self::SlavFormation | Self::SemiSlavMeran => StructureFamily::SemiSlav,
-            Self::GrunfeldCenter
-            | Self::GrunfeldD5PassedPawn
-            | Self::GrunfeldQueensideMajority => StructureFamily::Grunfeld,
+            Self::GrunfeldCenter | Self::GrunfeldD5PassedPawn | Self::GrunfeldQueensideMajority => {
+                StructureFamily::Grunfeld
+            }
             Self::Botvinnik | Self::BotvinnikTriangle => StructureFamily::Botvinnik,
             Self::FrenchChain | Self::FrenchWinawerC4 | Self::FrenchTarraschDxE => {
                 StructureFamily::French
             }
-            Self::KingsIndianChain
-            | Self::KingsIndianC5Chain
-            | Self::KingsIndianExchange => StructureFamily::KingsIndian,
+            Self::KingsIndianChain | Self::KingsIndianC5Chain | Self::KingsIndianExchange => {
+                StructureFamily::KingsIndian
+            }
             Self::BenoniStructure | Self::BenkoGambit | Self::CzechBenoni => {
                 StructureFamily::Benoni
             }
@@ -1177,9 +1238,7 @@ impl StructurePreset {
             Self::StonewallAny => {
                 "Stonewall triangle (d4-e3-f4 or cxd/exd trade) opposing central pawn tension."
             }
-            Self::StonewallClassic => {
-                "c3-d4-e3-f4 pyramid vs opposing d5 without e4 or c4."
-            }
+            Self::StonewallClassic => "c3-d4-e3-f4 pyramid vs opposing d5 without e4 or c4.",
             Self::StonewallNc6 => {
                 "Chigorin/Botvinnik/Slav Stonewall: d5-e6/exd-f5 + Nc6 vs d4 (no c5)."
             }
@@ -1273,12 +1332,14 @@ impl StructurePreset {
             Self::MaroczyBindFianchetto => {
                 "Maróczy bind with K-side fianchetto (a2/c4/f2/g3+Bg2, b2|b3, e2|e3|e4, h2|h3 vs b7/d6/f7/g6/h7+Bg7, a7|a6, e7|e6, no W d-pawn or B c-pawn)."
             }
-            Self::Hedgehog => "a6-b6-d6-e6 Hedgehog shell (no c-pawn, no d5/e5 break) facing c4+e4.",
-            Self::HedgehogVsBg2 => {
-                "Hedgehog a6-b6-d6-e6 shell facing White's c4+e4+g3+Bg2 setup."
+            Self::Hedgehog => {
+                "a6-b6-d6-e6 Hedgehog shell (no c-pawn, no d5/e5 break) facing c4+e4."
             }
+            Self::HedgehogVsBg2 => "Hedgehog a6-b6-d6-e6 shell facing White's c4+e4+g3+Bg2 setup.",
             Self::Boleslavsky => "d6+e5 Sicilian center vs White e4 (no c4) with backward d6.",
-            Self::Scheveningen => "d6+e6 Small Center vs White e4 (no c4, no g6) with open c/d half-files.",
+            Self::Scheveningen => {
+                "d6+e6 Small Center vs White e4 (no c4, no g6) with open c/d half-files."
+            }
             Self::Dragon => "d6+g6+Bg7 Dragon vs White e4 (no c4, no e5) with open c/d half-files.",
             Self::NajdorfStructure => {
                 "a6+d6+(e5/e6) flexible classical Najdorf shell (no g6/b6) vs White e4 (no c4)."
@@ -1286,7 +1347,9 @@ impl StructurePreset {
             Self::NajdorfQueensideB5 => {
                 "Najdorf queenside expansion: a6+b5+d6+(e6/e5) without c-pawn vs White e4 (no c4)."
             }
-            Self::NajdorfE5VsF4 => "Najdorf e5+f4 battle: a6+d6+e5 without c-pawn vs White e4+f4 (no c4).",
+            Self::NajdorfE5VsF4 => {
+                "Najdorf e5+f4 battle: a6+d6+e5 without c-pawn vs White e4+f4 (no c4)."
+            }
             Self::SlavCaroKann => {
                 "Caro-Kann half-open center: Black c6+(e6/e7) (no d-pawn) vs White d4+(c2/c3) (no e-pawn)."
             }
@@ -1314,18 +1377,14 @@ impl StructurePreset {
             Self::BotvinnikTriangle => {
                 "Botvinnik English/Closed Sicilian setup: c4-d3-e4 triangle (no d4/e3) with g3+Bg2."
             }
-            Self::FrenchChain => {
-                "Locked d4-e5 vs d5-e6 French chain (excluding Caro-Kann c6)."
-            }
+            Self::FrenchChain => "Locked d4-e5 vs d5-e6 French chain (excluding Caro-Kann c6).",
             Self::FrenchWinawerC4 => {
                 "Locked French chain d4-e5+(c3/c4) with active Black ...c5+d5+e6 pressure."
             }
             Self::FrenchTarraschDxE => {
                 "Released French tension: White c2/c3+d4 (no e-pawn) vs Black c5+e6 (no d-pawn)."
             }
-            Self::KingsIndianChain => {
-                "Closed KID chain: c4-d5-e4 vs d6-e5-g6+Bg7 (no c5)."
-            }
+            Self::KingsIndianChain => "Closed KID chain: c4-d5-e4 vs d6-e5-g6+Bg7 (no c5).",
             Self::KingsIndianC5Chain => {
                 "King's Indian with ...c5 counterbreak: c4-d5-e4 vs c5-d6-e5-g6."
             }
@@ -1596,7 +1655,12 @@ impl StructurePreset {
                 put_opp(6, 6, Role::Pawn);
                 clauses.push(PatternClause {
                     op: ClauseOp::NoneOf,
-                    atoms: vec![own_pawn(6, 2), own_bishop(6, 1), opp_pawn(6, 5), opp_bishop(6, 6)],
+                    atoms: vec![
+                        own_pawn(6, 2),
+                        own_bishop(6, 1),
+                        opp_pawn(6, 5),
+                        opp_bishop(6, 6),
+                    ],
                 });
             }
             Self::CarlsbadBlackFianchetto => {
@@ -2005,11 +2069,7 @@ impl StructurePreset {
                 });
                 clauses.push(PatternClause {
                     op: ClauseOp::AllOf,
-                    atoms: vec![
-                        no_own_pawn_file(2),
-                        no_opp_pawn_file(3),
-                        not_opp_pawn(2, 4),
-                    ],
+                    atoms: vec![no_own_pawn_file(2), no_opp_pawn_file(3), not_opp_pawn(2, 4)],
                 });
             }
             Self::Scheveningen => {
@@ -2087,11 +2147,7 @@ impl StructurePreset {
                 });
                 clauses.push(PatternClause {
                     op: ClauseOp::AllOf,
-                    atoms: vec![
-                        no_own_pawn_file(2),
-                        no_opp_pawn_file(3),
-                        not_opp_pawn(2, 4),
-                    ],
+                    atoms: vec![no_own_pawn_file(2), no_opp_pawn_file(3), not_opp_pawn(2, 4)],
                 });
             }
             Self::NajdorfE5VsF4 => {
@@ -2106,11 +2162,7 @@ impl StructurePreset {
                 });
                 clauses.push(PatternClause {
                     op: ClauseOp::AllOf,
-                    atoms: vec![
-                        no_own_pawn_file(2),
-                        no_opp_pawn_file(3),
-                        not_opp_pawn(2, 4),
-                    ],
+                    atoms: vec![no_own_pawn_file(2), no_opp_pawn_file(3), not_opp_pawn(2, 4)],
                 });
             }
             Self::PanovFormation => {
@@ -2210,11 +2262,7 @@ impl StructurePreset {
                 put_opp(6, 6, Role::Bishop);
                 clauses.push(PatternClause {
                     op: ClauseOp::AllOf,
-                    atoms: vec![
-                        no_opp_pawn_file(2),
-                        no_opp_pawn_file(3),
-                        not_own_pawn(2, 3),
-                    ],
+                    atoms: vec![no_opp_pawn_file(2), no_opp_pawn_file(3), not_own_pawn(2, 3)],
                 });
             }
             Self::GrunfeldQueensideMajority => {
@@ -2383,7 +2431,11 @@ impl StructurePreset {
                 put_opp(3, 3, Role::Pawn);
                 clauses.push(PatternClause {
                     op: ClauseOp::AllOf,
-                    atoms: vec![no_own_pawn_file(0), no_own_pawn_file(1), no_opp_pawn_file(2)],
+                    atoms: vec![
+                        no_own_pawn_file(0),
+                        no_own_pawn_file(1),
+                        no_opp_pawn_file(2),
+                    ],
                 });
             }
             Self::CzechBenoni => {
@@ -3535,28 +3587,48 @@ impl EndgamePreset {
         match self {
             Self::PurePawnEndgame => "King & pawn endgames with all pieces traded off.",
             Self::KingPawnVsKing => "Fundamental K+P vs bare K theoretical opposition studies.",
-            Self::KingMultiPawnsVsKing => "Multi-pawn (2+ per side) breakthroughs and outside passers.",
+            Self::KingMultiPawnsVsKing => {
+                "Multi-pawn (2+ per side) breakthroughs and outside passers."
+            }
             Self::RookVsRook => "Single rook endgames with pawns (Lucena, Philidor, Vancura).",
-            Self::RookOnePawnVsRook => "Critical R+1P vs R theoretical winning & drawing positions.",
-            Self::RookTwoPawnsVsRookOnePawn => "R+2P vs R+1P technical conversion & same-wing defense.",
+            Self::RookOnePawnVsRook => {
+                "Critical R+1P vs R theoretical winning & drawing positions."
+            }
+            Self::RookTwoPawnsVsRookOnePawn => {
+                "R+2P vs R+1P technical conversion & same-wing defense."
+            }
             Self::DoubleRooks => "Four-rook endgames combining king safety and file infiltration.",
             Self::RookVsPawn => "Rook fighting connected or passed pawns without an opposing rook.",
-            Self::DoubleRookPlusMinor => "Two rooks facing rook + minor piece (+ pawn compensation).",
+            Self::DoubleRookPlusMinor => {
+                "Two rooks facing rook + minor piece (+ pawn compensation)."
+            }
             Self::BishopVsKnight => "Classical bishop vs knight minor-piece imbalance.",
-            Self::OppositeColoredBishops => "Pure opposite-colored bishop endgames (blockades & fortresses).",
-            Self::SameColoredBishops => "Same-colored bishop endgames (good vs bad bishop, Zugzwang).",
+            Self::OppositeColoredBishops => {
+                "Pure opposite-colored bishop endgames (blockades & fortresses)."
+            }
+            Self::SameColoredBishops => {
+                "Same-colored bishop endgames (good vs bad bishop, Zugzwang)."
+            }
             Self::KnightVsKnight => "Pure knight endgames mirroring pawn-ending principles.",
             Self::BishopPairEndgame => "Two bishops battling B+N or 2N on open/semi-open boards.",
             Self::TwoBishopsVsTwoBishops => "Two minor-bishop pairs with symmetric piece balance.",
-            Self::BishopKnightVsTwoMinors => "B+N against two opposing minor pieces (good knight vs bad B).",
+            Self::BishopKnightVsTwoMinors => {
+                "B+N against two opposing minor pieces (good knight vs bad B)."
+            }
             Self::TwoKnightsVsTwoKnights => "Two knights per side with structural tension.",
-            Self::MinorVsNoPiece => "Side with extra minor piece testing winning thresholds vs pawns.",
+            Self::MinorVsNoPiece => {
+                "Side with extra minor piece testing winning thresholds vs pawns."
+            }
             Self::RookBishopVsRook => "R+B vs R (exchange up / extra bishop theoretical tests).",
             Self::RookKnightVsRook => "R+N vs R fortress vs winning technique.",
-            Self::RookBishopVsRookKnight => "Rook + bishop vs rook + knight strategic battleground.",
+            Self::RookBishopVsRookKnight => {
+                "Rook + bishop vs rook + knight strategic battleground."
+            }
             Self::RookSameBishops => "R+B vs R+B with same-colored bishops.",
             Self::RookOppBishops => "R+B vs R+B with opposite-colored bishops (attacking bias).",
-            Self::RookKnightVsRookKnight => "R+N vs R+N tactical endgames with fixed pawn weaknesses.",
+            Self::RookKnightVsRookKnight => {
+                "R+N vs R+N tactical endgames with fixed pawn weaknesses."
+            }
             Self::RookBishopKnightVsRookBishopKnight => "Complex R+B+N vs R+B+N transitions.",
             Self::RookBishopKnightVsRookTwoMinors => "Rook + any 2 minors per side.",
             Self::DoubleRookBishopVsDoubleRookBishop => "Heavy technical 2R+B vs 2R+B positions.",
@@ -3574,7 +3646,9 @@ impl EndgamePreset {
             Self::QueenVsTwoMinors => "Queen vs two minor pieces with compensation.",
             Self::RookVsMinor => "Exchange-up R vs B or R vs N endgames.",
             Self::RookVsTwoMinors => "Rook vs two minor pieces imbalance.",
-            Self::RookBishopVsTwoMinors => "R+B vs two minor pieces (often fortress/pawn compensation).",
+            Self::RookBishopVsTwoMinors => {
+                "R+B vs two minor pieces (often fortress/pawn compensation)."
+            }
             Self::Custom => "Editable piece-count & pawn-wing matrix.",
         }
     }
@@ -3851,10 +3925,8 @@ impl Default for EndgameFilter {
     }
 }
 
-const QUEENSIDE_WING_MASK: u64 =
-    FILE_MASKS[0] | FILE_MASKS[1] | FILE_MASKS[2] | FILE_MASKS[3];
-const KINGSIDE_WING_MASK: u64 =
-    FILE_MASKS[4] | FILE_MASKS[5] | FILE_MASKS[6] | FILE_MASKS[7];
+const QUEENSIDE_WING_MASK: u64 = FILE_MASKS[0] | FILE_MASKS[1] | FILE_MASKS[2] | FILE_MASKS[3];
+const KINGSIDE_WING_MASK: u64 = FILE_MASKS[4] | FILE_MASKS[5] | FILE_MASKS[6] | FILE_MASKS[7];
 
 fn has_passed_pawn_for(own_pawns: u64, opp_pawns: u64, color: Color) -> bool {
     let mut rem = own_pawns;
@@ -4050,10 +4122,7 @@ impl EndgameFilter {
         } else {
             (self.side_a.pawns.hi(), self.side_b.pawns.hi())
         };
-        min_a_np <= max_a_np
-            && min_b_np <= max_b_np
-            && min_a_p <= max_a_p
-            && min_b_p <= max_b_p
+        min_a_np <= max_a_np && min_b_np <= max_b_np && min_a_p <= max_a_p && min_b_p <= max_b_p
     }
 }
 
@@ -4427,12 +4496,13 @@ impl CompiledPattern {
             .map(crate::structure_plans::plan_search_spec)
             .map(|spec| (spec.base_structure, spec.base_flipped, spec.stages))
             .unwrap_or((None, false, Vec::new()));
-        let mirrored_plan_stages = (query.ignore_color_flip && !plan_stages.is_empty()).then(|| {
-            plan_stages
-                .iter()
-                .map(|stage| stage.iter().map(|a| a.mirrored_colors()).collect())
-                .collect()
-        });
+        let mirrored_plan_stages =
+            (query.ignore_color_flip && !plan_stages.is_empty()).then(|| {
+                plan_stages
+                    .iter()
+                    .map(|stage| stage.iter().map(|a| a.mirrored_colors()).collect())
+                    .collect()
+            });
         let (min_ply, max_ply) = if query.min_ply <= query.max_ply {
             (query.min_ply, query.max_ply)
         } else {
@@ -4601,10 +4671,10 @@ impl CompiledPattern {
                 && self
                     .plan_base_structure
                     .is_none_or(|s| s.matches_sig_oriented(sig, !self.plan_base_flipped))
-                && self
-                    .mirrored_plan_stages
-                    .as_ref()
-                    .is_some_and(|sts| sts.iter().all(|st| st.iter().all(|a| a.may_exist_in_sig(sig))));
+                && self.mirrored_plan_stages.as_ref().is_some_and(|sts| {
+                    sts.iter()
+                        .all(|st| st.iter().all(|a| a.may_exist_in_sig(sig)))
+                });
             let m = match (norm_ok, flip_ok) {
                 (true, true) => Some(MatchOrientation::Both),
                 (true, false) => Some(MatchOrientation::Normal),
@@ -5604,8 +5674,7 @@ where
 
             // Tier 3: Zero-allocation mainline bitboard scan.
             let mut match_found: Option<(usize, bool)> = None;
-            let has_extra_pos_criteria =
-                self_has_extra_pos_criteria(&compiled);
+            let has_extra_pos_criteria = self_has_extra_pos_criteria(&compiled);
             let mut normal_track = PlanTrack::new(
                 compiled.plan_base_structure.is_none(),
                 !has_extra_pos_criteria,
@@ -5657,9 +5726,10 @@ where
                     normal_track.stage += 1;
                 }
 
-                if let (Some(ft), Some(flipped_stages)) =
-                    (flipped_track.as_mut(), compiled.mirrored_plan_stages.as_ref())
-                {
+                if let (Some(ft), Some(flipped_stages)) = (
+                    flipped_track.as_mut(),
+                    compiled.mirrored_plan_stages.as_ref(),
+                ) {
                     if let Some(base) = compiled.plan_base_structure
                         && !ft.base_seen
                         && base.matches_oriented(pos, !compiled.plan_base_flipped)
@@ -6479,14 +6549,35 @@ mod tests {
         ));
         save_custom_presets_to(&cfg_path, std::slice::from_ref(&preset)).unwrap();
         let loaded = load_custom_presets_from(&cfg_path);
-        assert_eq!(loaded, vec![preset]);
+        assert_eq!(loaded, vec![preset.clone()]);
         let _ = fs::remove_file(cfg_path);
+
+        // Single-preset & batch JSON export/import round-trip.
+        let single_json = export_single_preset_json(&preset).unwrap();
+        assert_eq!(
+            load_custom_presets_json(&single_json).unwrap(),
+            vec![preset.clone()]
+        );
+        let batch_json = export_presets_json(std::slice::from_ref(&preset)).unwrap();
+        assert_eq!(load_custom_presets_json(&batch_json).unwrap(), vec![preset]);
+        assert!(load_custom_presets_json("{}").is_err());
+        assert!(load_custom_presets_json("not json").is_err());
+        assert_eq!(
+            sanitize_preset_filename("Maróczy — K-side fianchetto (g3+Bg2)"),
+            "mar-czy-k-side-fianchetto-g3-bg2.json"
+        );
+        assert_eq!(
+            sanitize_preset_filename("   "),
+            "brett-position-filter.json"
+        );
     }
 
     #[test]
     fn najdorf_variants_and_custom_preset_override_lookup_work() {
-        let classical = pos_from_fen("r2q1rk1/1p2bppp/p2ppn2/8/3NP3/2N1B3/PPP1BPPP/R2Q1RK1 b - - 0 1");
-        let b5_plan = pos_from_fen("r2q1rk1/3nbppp/p2pp3/1p6/4P3/1NN1BP2/PPPQ2PP/2KR1B1R b - - 0 1");
+        let classical =
+            pos_from_fen("r2q1rk1/1p2bppp/p2ppn2/8/3NP3/2N1B3/PPP1BPPP/R2Q1RK1 b - - 0 1");
+        let b5_plan =
+            pos_from_fen("r2q1rk1/3nbppp/p2pp3/1p6/4P3/1NN1BP2/PPPQ2PP/2KR1B1R b - - 0 1");
         let e5_f4 = pos_from_fen("r2q1rk1/1p2bppp/p2p1n2/4p3/4PP2/2N1B3/PPPQ2PP/R4RK1 b - - 0 1");
 
         assert!(StructurePreset::NajdorfStructure.matches_oriented(&classical, false));
@@ -6824,7 +6915,10 @@ mod tests {
     fn endgame_families_pawn_balance_wings_and_sigs_work() {
         assert_eq!(StructureFamily::ALL.len(), 16);
         assert_eq!(EndgameFamily::ALL.len(), 6);
-        assert_eq!(EndgamePreset::RookKnightVsRookKnight.family(), EndgameFamily::RookAndMinor);
+        assert_eq!(
+            EndgamePreset::RookKnightVsRookKnight.family(),
+            EndgameFamily::RookAndMinor
+        );
 
         // White up 1 pawn on kingside (e5+h2 vs h7), passed pawn on e5, both R+N
         let eg_same_wing_passer = pos_from_fen("6k1/7p/5n2/4P3/8/5N2/6KP/3rR3 w - - 0 1");

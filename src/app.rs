@@ -2283,7 +2283,12 @@ pub struct App {
     live_selected_round: Option<String>,
     live_auto_open_round_id: Option<String>,
     live_tour_rounds_cache: HashMap<String, Vec<crate::league_import::LichessBroadcastRound>>,
-    live_tour_rounds_rx: Option<mpsc::Receiver<(String, Result<Vec<crate::league_import::LichessBroadcastRound>, String>)>>,
+    live_tour_rounds_rx: Option<
+        mpsc::Receiver<(
+            String,
+            Result<Vec<crate::league_import::LichessBroadcastRound>, String>,
+        )>,
+    >,
     live_entries: Vec<crate::live::LiveGameEntry>,
     live_rx: Option<mpsc::Receiver<LiveMsg>>,
     live_stream_rx: Option<mpsc::Receiver<crate::live::LiveStreamUpdate>>,
@@ -2312,7 +2317,8 @@ pub struct App {
     online_identity_cache: online::OnlineIdentityCache,
     online_identity_in_flight: HashSet<String>,
     online_identity_tx: mpsc::Sender<(OnlineSource, String, Option<online::OnlinePlayerIdentity>)>,
-    online_identity_rx: Option<mpsc::Receiver<(OnlineSource, String, Option<online::OnlinePlayerIdentity>)>>,
+    online_identity_rx:
+        Option<mpsc::Receiver<(OnlineSource, String, Option<online::OnlinePlayerIdentity>)>>,
     online_import_to_active_prep: bool,
     twic_open: bool,
     twic_tab: TwicTab,
@@ -3620,15 +3626,17 @@ impl App {
             self.annotation_focus = false;
         }
         let mut old_pieces = HashMap::<Square, Piece>::new();
-        if changed && animate
-            && let Some(cp) = self.current_position() {
-                for index in 0..64 {
-                    let sq = Square::new(index);
-                    if let Some(p) = cp.board().piece_at(sq) {
-                        old_pieces.insert(sq, p);
-                    }
+        if changed
+            && animate
+            && let Some(cp) = self.current_position()
+        {
+            for index in 0..64 {
+                let sq = Square::new(index);
+                if let Some(p) = cp.board().piece_at(sq) {
+                    old_pieces.insert(sq, p);
                 }
             }
+        }
         self.node = node;
         self.selected = None;
         self.targets.clear();
@@ -3645,26 +3653,28 @@ impl App {
             self.orientation = locked;
         }
 
-        if changed && animate
-            && let Some(cp) = self.current_position() {
-                let mut anim_pairs = HashMap::<Square, Square>::new();
-                for (sqold, p) in &old_pieces {
-                    if cp.board().piece_at(*sqold).is_none() {
-                        for indexnew in 0..64 {
-                            let sq = Square::new(indexnew);
-                            if sq == *sqold || anim_pairs.contains_key(&sq) {
-                                continue;
-                            }
-                            let np = cp.board().piece_at(sq);
-                            if np == Some(*p) && np != old_pieces.get(&sq).copied() {
-                                anim_pairs.insert(sq, *sqold);
-                                break;
-                            }
+        if changed
+            && animate
+            && let Some(cp) = self.current_position()
+        {
+            let mut anim_pairs = HashMap::<Square, Square>::new();
+            for (sqold, p) in &old_pieces {
+                if cp.board().piece_at(*sqold).is_none() {
+                    for indexnew in 0..64 {
+                        let sq = Square::new(indexnew);
+                        if sq == *sqold || anim_pairs.contains_key(&sq) {
+                            continue;
+                        }
+                        let np = cp.board().piece_at(sq);
+                        if np == Some(*p) && np != old_pieces.get(&sq).copied() {
+                            anim_pairs.insert(sq, *sqold);
+                            break;
                         }
                     }
                 }
-                self.board_anim = Some(BoardAnimData::from_animated_pairs(anim_pairs));
             }
+            self.board_anim = Some(BoardAnimData::from_animated_pairs(anim_pairs));
+        }
     }
 
     fn open_date_picker(&mut self) {
@@ -4887,7 +4897,11 @@ impl App {
         }
         let id = source_hint
             .filter(|src| *src != OnlineSource::ChessAbc)
-            .and_then(|src| self.online_identity_cache.get(src, &base).and_then(|v| v.as_ref()))
+            .and_then(|src| {
+                self.online_identity_cache
+                    .get(src, &base)
+                    .and_then(|v| v.as_ref())
+            })
             .or_else(|| self.online_identity_cache.get_any_source(&base));
         if let Some(id) = id
             && let Some(real) = id.real_name.as_deref()
@@ -6386,12 +6400,9 @@ impl App {
                     if is_modified {
                         summary.modified_count += 1;
                         if summary.modified_samples.len() < 25 {
-                            summary.modified_samples.push(format_save_game_label(
-                                &white,
-                                &black,
-                                &event,
-                                &result,
-                            ));
+                            summary
+                                .modified_samples
+                                .push(format_save_game_label(&white, &black, &event, &result));
                         }
                     } else {
                         summary.unchanged_count += 1;
@@ -6399,12 +6410,9 @@ impl App {
                 } else {
                     summary.added_count += 1;
                     if summary.added_samples.len() < 25 {
-                        summary.added_samples.push(format_save_game_label(
-                            &white,
-                            &black,
-                            &event,
-                            &result,
-                        ));
+                        summary
+                            .added_samples
+                            .push(format_save_game_label(&white, &black, &event, &result));
                     }
                 }
             }
@@ -11356,9 +11364,7 @@ impl App {
         } else {
             PathBuf::from(path_str)
         };
-        let label = slot
-            .map(|s| s.label.trim())
-            .filter(|l| !l.is_empty());
+        let label = slot.map(|s| s.label.trim()).filter(|l| !l.is_empty());
         let profile = crate::settings::EngineComputeProfile::detect(&path.to_string_lossy(), label);
         let (threads, hash_mb) = preset.compute_for_profile(self.system_hardware, profile);
         EngineOptions {
@@ -11659,13 +11665,12 @@ impl App {
         let (Some(target), Some(cur)) = (&self.review_target, &self.current) else {
             return self.review.is_some() && self.review_target.is_none();
         };
-        let mainline_matches = target.game.mainline_len() == cur.mainline_len()
-            && {
-                let target_last = target.game.mainline().last().copied().unwrap_or(0);
-                let cur_last = cur.mainline().last().copied().unwrap_or(0);
-                position::position_key(&target.game.nodes[target_last].pos)
-                    == position::position_key(&cur.nodes[cur_last].pos)
-            };
+        let mainline_matches = target.game.mainline_len() == cur.mainline_len() && {
+            let target_last = target.game.mainline().last().copied().unwrap_or(0);
+            let cur_last = cur.mainline().last().copied().unwrap_or(0);
+            position::position_key(&target.game.nodes[target_last].pos)
+                == position::position_key(&cur.nodes[cur_last].pos)
+        };
         if !mainline_matches {
             return false;
         }
@@ -12359,9 +12364,9 @@ impl App {
         }
         if let Some(sel) = self.selected_player
             && let Some(player) = self.players.get(sel).cloned()
-            && updated.iter().any(|(u, real)| {
-                *real && u.eq_ignore_ascii_case(player.name.trim())
-            })
+            && updated
+                .iter()
+                .any(|(u, real)| *real && u.eq_ignore_ascii_case(player.name.trim()))
         {
             self.wiki_cache.remove(&player.name);
             self.wiki_cache.remove(&player.key);
@@ -13445,7 +13450,11 @@ impl App {
                         }
                     },
                 );
-                if ui.small_button("✕").on_hover_text("Remove league").clicked() {
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Remove league")
+                    .clicked()
+                {
                     remove_league_idx = Some(idx);
                 }
             });
@@ -13496,10 +13505,7 @@ impl App {
                                     if p.kind == ProviderKind::CustomUrl {
                                         continue;
                                     }
-                                    if ui
-                                        .selectable_label(p.id == cur_p.id, p.name)
-                                        .clicked()
-                                    {
+                                    if ui.selectable_label(p.id == cur_p.id, p.name).clicked() {
                                         picked_p = Some(p);
                                     }
                                 }
@@ -13639,10 +13645,8 @@ impl App {
                                 picked_preset = Some(preset);
                             }
                         }
-                        let is_custom = matches!(
-                            self.prep_setup_twic_span,
-                            twic::TwicPrepSpan::Custom { .. }
-                        );
+                        let is_custom =
+                            matches!(self.prep_setup_twic_span, twic::TwicPrepSpan::Custom { .. });
                         if ui
                             .selectable_label(is_custom, "Custom (dates or issues)")
                             .clicked()
@@ -13841,11 +13845,7 @@ impl App {
                 let mut l_parts: Vec<String> = prep_leagues
                     .iter()
                     .map(|l| {
-                        let sk: Vec<String> = l
-                            .seasons
-                            .iter()
-                            .map(|s| s.storage_key())
-                            .collect();
+                        let sk: Vec<String> = l.seasons.iter().map(|s| s.storage_key()).collect();
                         format!("{}:{}", l.id, sk.join(","))
                     })
                     .collect();
@@ -14339,11 +14339,12 @@ impl App {
                         "ligamanager" => {
                             let mut prefix = league.target_ref.clone();
                             if let Some(target_slug) = season.ligamanager_slug() {
-                                let parts: Vec<&str> = prefix
-                                    .split('/')
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                if parts.len() >= 3 && parts[1].len() == 9 && parts[1].as_bytes()[4] == b'-' {
+                                let parts: Vec<&str> =
+                                    prefix.split('/').filter(|s| !s.is_empty()).collect();
+                                if parts.len() >= 3
+                                    && parts[1].len() == 9
+                                    && parts[1].as_bytes()[4] == b'-'
+                                {
                                     prefix = format!("/{}/{target_slug}/{}", parts[0], parts[2]);
                                 }
                             }
@@ -14353,9 +14354,14 @@ impl App {
                                     .ok_or_else(|| anyhow::anyhow!("No PGN found for {prefix}"))
                             })
                         }
-                        "dsb" => league_import::resolve_dsb_season_prefix_for_season(season, force_refresh)
-                            .and_then(|pref| league_import::fetch_dsb_league_pgn(&pref, &league.target_ref))
-                            .map(|p| p.pgn_url),
+                        "dsb" => league_import::resolve_dsb_season_prefix_for_season(
+                            season,
+                            force_refresh,
+                        )
+                        .and_then(|pref| {
+                            league_import::fetch_dsb_league_pgn(&pref, &league.target_ref)
+                        })
+                        .map(|p| p.pgn_url),
                         "chess_results" => {
                             if season == league_import::LeagueSeason::Current
                                 || league.country_code.trim().is_empty()
@@ -14479,7 +14485,9 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        notes.push(truncate_status_error(&format!("TWIC unavailable ({err:#})")));
+                        notes.push(truncate_status_error(&format!(
+                            "TWIC unavailable ({err:#})"
+                        )));
                     }
                 }
                 emit_progress(&sources, &notes, step, &label);
@@ -16140,7 +16148,8 @@ impl App {
             if session.sources_label.is_empty() {
                 session.sources_label = format!("{source_label} {added} · {after_count} games");
             } else {
-                session.sources_label = format!("{} + {source_label} {added}", session.sources_label);
+                session.sources_label =
+                    format!("{} + {source_label} {added}", session.sources_label);
             }
         }
         self.player_book_status = format!(
@@ -17042,9 +17051,7 @@ impl App {
     /// a neutral grey state rather than holding a stale ancestor/book score.
     fn current_board_eval_with_hold(&self) -> (Option<BoardEval>, bool) {
         if let Some((game, disp_node, is_hover_overlay)) = self.active_display_game_and_node() {
-            if !is_hover_overlay
-                && let Some(hp) = self.hover_preview.as_ref()
-            {
+            if !is_hover_overlay && let Some(hp) = self.hover_preview.as_ref() {
                 return (self.eval_for_position(&hp.pos), false);
             }
             let computing =
@@ -17376,12 +17383,18 @@ impl App {
             self.session
                 .slots()
                 .iter()
-                .filter(|slot| self.session.slot_event(slot.id).trim().eq_ignore_ascii_case(event))
+                .filter(|slot| {
+                    self.session
+                        .slot_event(slot.id)
+                        .trim()
+                        .eq_ignore_ascii_case(event)
+                })
                 .count()
         } else {
             0
         };
-        self.event_report_cache = Some((event.to_string(), site.to_string(), rev, native_id, count));
+        self.event_report_cache =
+            Some((event.to_string(), site.to_string(), rev, native_id, count));
         (native_id, count)
     }
 
@@ -18215,7 +18228,8 @@ impl App {
                             .hint_text("Search events, tournaments, or reports…")
                             .desired_width(ui.available_width() - 36.0),
                     );
-                    if !self.tournament_browser_filter.is_empty() && ui.small_button("×").clicked() {
+                    if !self.tournament_browser_filter.is_empty() && ui.small_button("×").clicked()
+                    {
                         self.tournament_browser_filter.clear();
                     }
                 });
@@ -18226,20 +18240,21 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for category in &categories {
-                            let filtered_entries: Vec<&crate::twocbh::MegaTournamentEntry> = category
-                                .entries
-                                .iter()
-                                .filter(|e| {
-                                    needle.is_empty()
-                                        || e.title.to_ascii_lowercase().contains(&needle)
-                                        || e.event
-                                            .as_deref()
-                                            .is_some_and(|ev| ev.to_ascii_lowercase().contains(&needle))
-                                        || e.site
-                                            .as_deref()
-                                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
-                                })
-                                .collect();
+                            let filtered_entries: Vec<&crate::twocbh::MegaTournamentEntry> =
+                                category
+                                    .entries
+                                    .iter()
+                                    .filter(|e| {
+                                        needle.is_empty()
+                                            || e.title.to_ascii_lowercase().contains(&needle)
+                                            || e.event.as_deref().is_some_and(|ev| {
+                                                ev.to_ascii_lowercase().contains(&needle)
+                                            })
+                                            || e.site.as_deref().is_some_and(|s| {
+                                                s.to_ascii_lowercase().contains(&needle)
+                                            })
+                                    })
+                                    .collect();
                             if filtered_entries.is_empty() {
                                 continue;
                             }
@@ -18265,15 +18280,24 @@ impl App {
                                         });
                                         ui.horizontal(|ui| {
                                             if entry.text_slot.is_some()
-                                                || lib_opt.as_ref().and_then(|l| {
-                                                    let ev = entry.event.as_deref().unwrap_or(&entry.title);
-                                                    let si = entry.site.as_deref().unwrap_or("");
-                                                    l.find_guiding_text(ev, si)
-                                                }).is_some()
+                                                || lib_opt
+                                                    .as_ref()
+                                                    .and_then(|l| {
+                                                        let ev = entry
+                                                            .event
+                                                            .as_deref()
+                                                            .unwrap_or(&entry.title);
+                                                        let si =
+                                                            entry.site.as_deref().unwrap_or("");
+                                                        l.find_guiding_text(ev, si)
+                                                    })
+                                                    .is_some()
                                             {
                                                 if ui
                                                     .small_button("📖 Report")
-                                                    .on_hover_text("Open the native ChessBase report/table")
+                                                    .on_hover_text(
+                                                        "Open the native ChessBase report/table",
+                                                    )
                                                     .clicked()
                                                 {
                                                     guiding_entry = Some(entry.clone());
@@ -18325,54 +18349,60 @@ impl App {
                             } else {
                                 filtered_reports.len()
                             };
-                            ui.collapsing(
-                                format!("Reports & Tables ({count})"),
-                                |ui| {
-                                    let row_h = 24.0;
-                                    if needle.is_empty() {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("tournament-reports-lazy")
-                                            .max_height(320.0)
-                                            .auto_shrink([false, false])
-                                            .show_rows(ui, row_h, all_report_ids.len(), |ui, range| {
-                                                for &id in &all_report_ids[range] {
-                                                    let title = library
-                                                        .guiding_text_title(id)
-                                                        .unwrap_or_else(|| format!("Report #{id}"));
-                                                    if ui
-                                                        .selectable_label(
-                                                            false,
-                                                            RichText::new(format!("📖 {title}")).small(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        guiding_id_open = Some(id);
-                                                    }
+                            ui.collapsing(format!("Reports & Tables ({count})"), |ui| {
+                                let row_h = 24.0;
+                                if needle.is_empty() {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("tournament-reports-lazy")
+                                        .max_height(320.0)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_h, all_report_ids.len(), |ui, range| {
+                                            for &id in &all_report_ids[range] {
+                                                let title = library
+                                                    .guiding_text_title(id)
+                                                    .unwrap_or_else(|| format!("Report #{id}"));
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        RichText::new(format!("📖 {title}"))
+                                                            .small(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    guiding_id_open = Some(id);
                                                 }
-                                            });
-                                    } else if filtered_reports.is_empty() {
-                                        ui.label(RichText::new("No matching native reports.").weak().small());
-                                    } else {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("tournament-reports-filtered")
-                                            .max_height(320.0)
-                                            .auto_shrink([false, false])
-                                            .show_rows(ui, row_h, filtered_reports.len(), |ui, range| {
+                                            }
+                                        });
+                                } else if filtered_reports.is_empty() {
+                                    ui.label(
+                                        RichText::new("No matching native reports.").weak().small(),
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("tournament-reports-filtered")
+                                        .max_height(320.0)
+                                        .auto_shrink([false, false])
+                                        .show_rows(
+                                            ui,
+                                            row_h,
+                                            filtered_reports.len(),
+                                            |ui, range| {
                                                 for (id, title) in &filtered_reports[range] {
                                                     if ui
                                                         .selectable_label(
                                                             false,
-                                                            RichText::new(format!("📖 {title}")).small(),
+                                                            RichText::new(format!("📖 {title}"))
+                                                                .small(),
                                                         )
                                                         .clicked()
                                                     {
                                                         guiding_id_open = Some(*id);
                                                     }
                                                 }
-                                            });
-                                    }
-                                },
-                            );
+                                            },
+                                        );
+                                }
+                            });
                         }
                     });
             });
@@ -18438,22 +18468,19 @@ impl App {
             .filter_map(|(_, entry)| entry.as_ref())
             .any(|db| db.dirty || db.session_dirty);
 
-        let diff = if can_save
-            && let Some((fmt, target)) = self.writable_save_target()
-        {
-            let key_ok = self.close_confirm_diff_cache.as_ref().is_some_and(
-                |(len, ed, dirty, _)| {
-                    *len == self.session.len() && *ed == self.edited.len() && *dirty == self.dirty
-                },
-            );
+        let diff = if can_save && let Some((fmt, target)) = self.writable_save_target() {
+            let key_ok =
+                self.close_confirm_diff_cache
+                    .as_ref()
+                    .is_some_and(|(len, ed, dirty, _)| {
+                        *len == self.session.len()
+                            && *ed == self.edited.len()
+                            && *dirty == self.dirty
+                    });
             if !key_ok {
                 let computed = self.compute_save_diff(&target, fmt);
-                self.close_confirm_diff_cache = Some((
-                    self.session.len(),
-                    self.edited.len(),
-                    self.dirty,
-                    computed,
-                ));
+                self.close_confirm_diff_cache =
+                    Some((self.session.len(), self.edited.len(), self.dirty, computed));
             }
             self.close_confirm_diff_cache
                 .as_ref()
@@ -22119,10 +22146,9 @@ impl App {
                             let browse_id = format!("player-lib:{idx}");
                             let lib_clone = Arc::clone(library);
                             if self.hover_dwell_ready(ui.ctx(), &browse_id, false) {
-                                self.activate_hovered_game_browse_lazy(
-                                    browse_id,
-                                    move || lib_clone.load(idx).ok(),
-                                );
+                                self.activate_hovered_game_browse_lazy(browse_id, move || {
+                                    lib_clone.load(idx).ok()
+                                });
                             }
                         }
                         if response.clicked() {
@@ -22413,9 +22439,10 @@ impl App {
         let screen = ctx.content_rect();
         let x = (left_panel_right + 12.0)
             .min((screen.right() - card_w - 24.0).max(screen.left() + 8.0));
-        let y = row_rect
-            .top()
-            .clamp(screen.top() + 8.0, (screen.bottom() - 250.0).max(screen.top() + 8.0));
+        let y = row_rect.top().clamp(
+            screen.top() + 8.0,
+            (screen.bottom() - 250.0).max(screen.top() + 8.0),
+        );
 
         let title = self.display_title(player);
         let champion = champions::champion(&player.name, self.champion_lineage);
@@ -22535,11 +22562,10 @@ impl App {
                                         });
                                     }
                                     let db_peak = (player.elo_max > 0).then_some(player.elo_max);
-                                    let peak = player
-                                        .peak_elo
-                                        .map(u32::from)
-                                        .or(db_peak)
-                                        .map(|p| p.max(primary_elo.map(u32::from).unwrap_or(0)));
+                                    let peak =
+                                        player.peak_elo.map(u32::from).or(db_peak).map(|p| {
+                                            p.max(primary_elo.map(u32::from).unwrap_or(0))
+                                        });
                                     if let Some(peak) = peak {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -27078,10 +27104,7 @@ impl App {
         {
             let browse_id = format!("tree-ref:{lib_idx}:{key}");
             if self.hover_dwell_ready(ui.ctx(), &browse_id, false) {
-                self.activate_hovered_game_browse_lazy(
-                    browse_id,
-                    move || lib.load(lib_idx).ok(),
-                );
+                self.activate_hovered_game_browse_lazy(browse_id, move || lib.load(lib_idx).ok());
             }
         }
         if let Some((lib_idx, label)) = load_ref_game
@@ -30228,8 +30251,7 @@ impl App {
     }
 
     fn fetch_live_broadcast_tour_rounds(&mut self, tour_id: String) {
-        if self.live_tour_rounds_cache.contains_key(&tour_id)
-            || self.live_tour_rounds_rx.is_some()
+        if self.live_tour_rounds_cache.contains_key(&tour_id) || self.live_tour_rounds_rx.is_some()
         {
             return;
         }
@@ -30409,8 +30431,16 @@ impl App {
             };
             let mainline_plies = game.mainline_len();
             let (w_clk, b_clk) = crate::live::extract_latest_clocks(&game);
-            let raw_w = resolved.white.clock.map(|c| c.centis).or_else(|| w_clk.map(|c| c.centis));
-            let raw_b = resolved.black.clock.map(|c| c.centis).or_else(|| b_clk.map(|c| c.centis));
+            let raw_w = resolved
+                .white
+                .clock
+                .map(|c| c.centis)
+                .or_else(|| w_clk.map(|c| c.centis));
+            let raw_b = resolved
+                .black
+                .clock
+                .map(|c| c.centis)
+                .or_else(|| b_clk.map(|c| c.centis));
             let init_centis = resolved
                 .initial_centis
                 .or_else(|| crate::live::parse_initial_time_centis(&game));
@@ -30478,13 +30508,15 @@ impl App {
             );
             return;
         }
-        if let Some(crate::live::LiveRefreshTarget::LichessGameId(game_id)) = resolved.refresh_target
+        if let Some(crate::live::LiveRefreshTarget::LichessGameId(game_id)) =
+            resolved.refresh_target
         {
             if self.live_close_on_open {
                 self.hub_open = false;
             }
-            self.live_watching_target =
-                Some(crate::live::LiveRefreshTarget::LichessGameId(game_id.clone()));
+            self.live_watching_target = Some(crate::live::LiveRefreshTarget::LichessGameId(
+                game_id.clone(),
+            ));
             self.live_rematch_rx = None;
             self.live_rematch_watch = Some(LiveRematchWatch {
                 source: resolved.source,
@@ -30613,8 +30645,8 @@ impl App {
                     players::player_key(fresh.black())
                         .unwrap_or_else(|| fresh.black().to_lowercase())
                 );
-                let init_centis = initial_centis
-                    .or_else(|| crate::live::parse_initial_time_centis(&fresh));
+                let init_centis =
+                    initial_centis.or_else(|| crate::live::parse_initial_time_centis(&fresh));
                 self.live_clock_state = Some(update_live_clock_state(
                     self.live_clock_state.as_ref(),
                     gkey,
@@ -30662,8 +30694,9 @@ impl App {
             if self.live_auto_rematch
                 && let Some(next_id) = rematch_id
             {
-                self.live_watching_target =
-                    Some(crate::live::LiveRefreshTarget::LichessGameId(next_id.clone()));
+                self.live_watching_target = Some(crate::live::LiveRefreshTarget::LichessGameId(
+                    next_id.clone(),
+                ));
                 self.live_rematch_watch = self.live_rematch_watch.take().map(|mut w| {
                     w.game_id = next_id.clone();
                     w.game_url = format!("https://lichess.org/{next_id}");
@@ -30712,9 +30745,7 @@ impl App {
                 _ => Duration::from_secs(60),
             };
             if finished_at.elapsed() < max_wait
-                && watch
-                    .last_poll
-                    .is_none_or(|t| t.elapsed() >= interval)
+                && watch.last_poll.is_none_or(|t| t.elapsed() >= interval)
             {
                 watch.last_poll = Some(Instant::now());
                 let src = watch.source;
@@ -30728,7 +30759,12 @@ impl App {
                 std::thread::spawn(move || {
                     let found = match src {
                         crate::live::LiveSource::LichessServer => {
-                            crate::live::poll_lichess_rematch(&gid, &w_name, &b_name, token.as_deref())
+                            crate::live::poll_lichess_rematch(
+                                &gid,
+                                &w_name,
+                                &b_name,
+                                token.as_deref(),
+                            )
                         }
                         crate::live::LiveSource::ChessComLive => {
                             crate::live::poll_chesscom_rematch(&gurl, &w_name, &b_name)
@@ -30774,16 +30810,15 @@ impl App {
                         .flat_map(|e| e.white.avatar_url.iter().chain(e.black.avatar_url.iter()))
                         .cloned()
                         .collect();
-                    let first_to_open = if let Some(expected_rid) =
-                        self.live_auto_open_round_id.take()
-                    {
-                        entries
-                            .iter()
-                            .find(|e| e.pgn_round_id.as_deref() == Some(expected_rid.as_str()))
-                            .cloned()
-                    } else {
-                        None
-                    };
+                    let first_to_open =
+                        if let Some(expected_rid) = self.live_auto_open_round_id.take() {
+                            entries
+                                .iter()
+                                .find(|e| e.pgn_round_id.as_deref() == Some(expected_rid.as_str()))
+                                .cloned()
+                        } else {
+                            None
+                        };
                     self.live_entries = entries;
                     for u in avatar_urls {
                         self.request_live_avatar(&u);
@@ -30929,9 +30964,9 @@ impl App {
                             )
                             .and_then(|mut list| {
                                 list.retain(|e| e.id == game_key);
-                                list.into_iter()
-                                    .next()
-                                    .ok_or_else(|| anyhow::anyhow!("game not found in broadcast round"))
+                                list.into_iter().next().ok_or_else(|| {
+                                    anyhow::anyhow!("game not found in broadcast round")
+                                })
                             })
                             .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(LiveMsg::FullGame {
@@ -31057,19 +31092,25 @@ impl App {
             }
         };
 
-        let render_live_games_list =
-            |this: &Self,
-             ui: &mut Ui,
-             list_h: f32,
-             open_entry: &mut Option<(crate::live::LiveGameEntry, bool)>,
-             add_live_prep: &mut Option<Game>,
-             hovered_raw: &mut Option<(String, Option<(Game, usize)>, Option<String>)>| {
-                let preview_cache = &this.live_preview_cache;
-                let hide_redundant_live = matches!(
-                    this.live_sub_source,
-                    LiveSubSource::LichessServerTv | LiveSubSource::LichessLiveUser
-                );
-                egui::ScrollArea::vertical()
+        let render_live_games_list = |this: &Self,
+                                      ui: &mut Ui,
+                                      list_h: f32,
+                                      open_entry: &mut Option<(
+            crate::live::LiveGameEntry,
+            bool,
+        )>,
+                                      add_live_prep: &mut Option<Game>,
+                                      hovered_raw: &mut Option<(
+            String,
+            Option<(Game, usize)>,
+            Option<String>,
+        )>| {
+            let preview_cache = &this.live_preview_cache;
+            let hide_redundant_live = matches!(
+                this.live_sub_source,
+                LiveSubSource::LichessServerTv | LiveSubSource::LichessLiveUser
+            );
+            egui::ScrollArea::vertical()
                     .id_salt("live-hub-games-scroll")
                     .max_height(list_h.max(160.0))
                     .auto_shrink([false, false])
@@ -31378,7 +31419,7 @@ impl App {
                             ui.add_space(2.0);
                         }
                     });
-            };
+        };
 
         if self.live_sub_source == LiveSubSource::LichessBroadcasts
             && !self.live_broadcasts.is_empty()
@@ -31431,9 +31472,7 @@ impl App {
                                     let show = match self.live_broadcast_filter {
                                         LiveBroadcastFilter::All => true,
                                         LiveBroadcastFilter::LiveOnly => b.ongoing,
-                                        LiveBroadcastFilter::RecentPast => {
-                                            b.is_past || b.finished
-                                        }
+                                        LiveBroadcastFilter::RecentPast => b.is_past || b.finished,
                                     };
                                     if !show {
                                         continue;
@@ -31447,7 +31486,10 @@ impl App {
                                         "● "
                                     } else if b.finished || b.is_past {
                                         "✓ "
-                                    } else if b.is_upcoming || b.starts_at_ms.is_some() || b.starts_after_previous {
+                                    } else if b.is_upcoming
+                                        || b.starts_at_ms.is_some()
+                                        || b.starts_after_previous
+                                    {
                                         "⏱ "
                                     } else {
                                         ""
@@ -31500,10 +31542,14 @@ impl App {
                                         if let Some(t) = b.tier {
                                             meta_parts.push(format!("Tier {t}"));
                                         }
-                                        if let Some(loc) = b.location.as_deref().filter(|s| !s.is_empty()) {
+                                        if let Some(loc) =
+                                            b.location.as_deref().filter(|s| !s.is_empty())
+                                        {
                                             meta_parts.push(loc.to_string());
                                         }
-                                        if let Some(fmt) = b.format.as_deref().filter(|s| !s.is_empty()) {
+                                        if let Some(fmt) =
+                                            b.format.as_deref().filter(|s| !s.is_empty())
+                                        {
                                             meta_parts.push(fmt.to_string());
                                         }
                                         if let Some(tc) = b
@@ -31590,9 +31636,10 @@ impl App {
                                     } else {
                                         "⏱ "
                                     };
-                                    let mut btn = ui
-                                        .selectable_label(active, format!("{badge}{}", r.name));
-                                    if !r.ongoing && !r.finished
+                                    let mut btn =
+                                        ui.selectable_label(active, format!("{badge}{}", r.name));
+                                    if !r.ongoing
+                                        && !r.finished
                                         && let Some(when) = crate::live::format_expected_start(
                                             r.starts_at_ms,
                                             r.starts_after_previous,
@@ -31671,9 +31718,8 @@ impl App {
                     );
                 }
                 Ok((_, added, skipped)) => {
-                    self.live_status = format!(
-                        "Prep: +{added} added ({skipped} duplicates skipped)."
-                    );
+                    self.live_status =
+                        format!("Prep: +{added} added ({skipped} duplicates skipped).");
                 }
                 Err(err) => self.live_status = err,
             }
@@ -32625,10 +32671,7 @@ impl App {
         let req_gen = self.league_dir_gen;
         self.league_season = season;
         self.league_lm_season = season.ligamanager_slug();
-        self.league_status = format!(
-            "Loading LigaManager Bayern leagues ({})…",
-            season.label()
-        );
+        self.league_status = format!("Loading LigaManager Bayern leagues ({})…", season.label());
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -32919,7 +32962,9 @@ impl App {
             TwicDestination::ActiveDb => {
                 let target = self
                     .league_target_shelf_index
-                    .filter(|&idx| idx < self.shelf_entries.len() && !self.shelf_entry_read_only(idx))
+                    .filter(|&idx| {
+                        idx < self.shelf_entries.len() && !self.shelf_entry_read_only(idx)
+                    })
                     .unwrap_or(self.active_db_index);
                 let target_title = self.shelf_entry_title(target);
                 let (added, skipped) = self.copy_games_to_shelf(games, target, None);
@@ -32930,9 +32975,8 @@ impl App {
             TwicDestination::MyGames => {
                 let sec = self.league_my_games_section.clone();
                 self.merge_games_into_my_games_section(games, sec);
-                self.league_status = format!(
-                    "{label}: {downloaded} available, {kept} merged into My Games."
-                );
+                self.league_status =
+                    format!("{label}: {downloaded} available, {kept} merged into My Games.");
             }
             TwicDestination::NewDatabase => {
                 if let Some(path) = self.league_new_db_path.take() {
@@ -32943,19 +32987,14 @@ impl App {
                     let unique: Vec<Game> = merged.into_iter().map(|(_, g)| g).collect();
                     match my_games::write_games_to_path(&path, unique) {
                         Ok(written) => {
-                            self.league_status = format!(
-                                "Saved {} to {}.",
-                                games_label(written),
-                                path.display()
-                            );
+                            self.league_status =
+                                format!("Saved {} to {}.", games_label(written), path.display());
                             self.open_into_new_shelf = true;
                             self.load_file(&path);
                         }
                         Err(err) => {
-                            self.league_status = format!(
-                                "Could not write {}: {err:#}",
-                                path.display()
-                            );
+                            self.league_status =
+                                format!("Could not write {}: {err:#}", path.display());
                         }
                     }
                 }
@@ -33012,9 +33051,7 @@ impl App {
         let can_use_cached_roster = active_roster_source == Some(pgn_url.as_str())
             || (lm_is_all && active_roster_source == Some(pgn_url.as_str()))
             || (dsb_matches && active_roster_source == Some(pgn_url.as_str()));
-        if can_use_cached_roster
-            && let Some(roster) = self.league_roster.as_ref()
-        {
+        if can_use_cached_roster && let Some(roster) = self.league_roster.as_ref() {
             let total = roster.games.len();
             let indices = league_import::filter_roster_game_indices(
                 roster,
@@ -33079,7 +33116,8 @@ impl App {
                         let count = dir.leagues.len();
                         self.league_lm_season = Some(season.clone());
                         self.league_lm_dir = Some(dir);
-                        self.league_status = format!("Loaded {count} LigaManager leagues ({season}).");
+                        self.league_status =
+                            format!("Loaded {count} LigaManager leagues ({season}).");
                         keep = false;
                         break;
                     }
@@ -33112,12 +33150,10 @@ impl App {
                             && let Some(first) = tours
                                 .iter()
                                 .find(|t| {
-                                    self.league_season
-                                        .effective_start_year()
-                                        .is_none_or(|y| {
-                                            t.inferred_season()
-                                                == Some(league_import::LeagueSeason::Split(y))
-                                        })
+                                    self.league_season.effective_start_year().is_none_or(|y| {
+                                        t.inferred_season()
+                                            == Some(league_import::LeagueSeason::Split(y))
+                                    })
                                 })
                                 .or_else(|| tours.first())
                         {
@@ -33727,8 +33763,8 @@ impl App {
                                 ui.label(RichText::new(icon).small().weak());
                             }
                             let has_star = !row.country_code.is_empty();
-                            let btn_w =
-                                (ui.available_width() - if has_star { 26.0 } else { 4.0 }).max(60.0);
+                            let btn_w = (ui.available_width() - if has_star { 26.0 } else { 4.0 })
+                                .max(60.0);
                             let resp = left_aligned_selectable_row(
                                 ui,
                                 row.contains_active,
@@ -33857,16 +33893,15 @@ impl App {
                 } else {
                     leaf.label.clone()
                 };
-                self.league_prefs.toggle_favorite_league(
-                    crate::settings::FavoriteLeague {
+                self.league_prefs
+                    .toggle_favorite_league(crate::settings::FavoriteLeague {
                         id: leaf.id.clone(),
                         country_code: active_provider.country_code.to_string(),
                         provider_id: active_provider.id.to_string(),
                         label,
                         target_kind: kind.to_string(),
                         target_ref: tref,
-                    },
-                );
+                    });
                 self.save_league_prefs();
             }
 
@@ -33900,8 +33935,7 @@ impl App {
                         self.league_cr_selected_url = Some(bulk_pgn_url.clone());
                         self.league_cr_selected_label = leaf.full_title.clone();
                         self.league_excluded_game_indices.clear();
-                        *compile_target =
-                            Some((bulk_pgn_url.clone(), leaf.full_title.clone()));
+                        *compile_target = Some((bulk_pgn_url.clone(), leaf.full_title.clone()));
                     }
                     league_import::LeagueLeafAction::LichessBroadcast {
                         tour_id,
@@ -33910,8 +33944,7 @@ impl App {
                         self.league_broadcast_selected_tour = Some(tour_id.clone());
                         self.league_broadcast_selected_url = Some(all_pgn_url.clone());
                         self.league_broadcast_selected_label = leaf.full_title.clone();
-                        *compile_target =
-                            Some((all_pgn_url.clone(), leaf.full_title.clone()));
+                        *compile_target = Some((all_pgn_url.clone(), leaf.full_title.clone()));
                     }
                     league_import::LeagueLeafAction::PortalLink {
                         pgn_url,
@@ -33928,9 +33961,7 @@ impl App {
                 }
             }
             if !leaf.subtitle.is_empty() {
-                ui.add(
-                    egui::Label::new(RichText::new(&leaf.subtitle).small().weak()).truncate(),
-                );
+                ui.add(egui::Label::new(RichText::new(&leaf.subtitle).small().weak()).truncate());
             }
         });
     }
@@ -33965,9 +33996,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_space((depth as f32) * 12.0);
                 let arrow = if open { "▾" } else { "▸" };
-                let branch_w =
-                    (ui.available_width() - if node.has_sub_branches() { 48.0 } else { 4.0 })
-                        .max(100.0);
+                let branch_w = (ui.available_width()
+                    - if node.has_sub_branches() { 48.0 } else { 4.0 })
+                .max(100.0);
                 let btn = left_aligned_selectable_row(
                     ui,
                     false,
@@ -34065,7 +34096,9 @@ impl App {
             ProviderKind::CustomUrl => vec![league_import::LeagueSeason::Current],
             ProviderKind::LigaManagerBayern
             | ProviderKind::DsbErgebnisdienst
-            | ProviderKind::ChessResultsFederation => league_import::LeagueSeason::recent_options(6),
+            | ProviderKind::ChessResultsFederation => {
+                league_import::LeagueSeason::recent_options(6)
+            }
         }
     }
 
@@ -34128,10 +34161,7 @@ impl App {
             let displayed_season = if season_opts.contains(&self.league_season) {
                 self.league_season
             } else {
-                season_opts
-                    .first()
-                    .copied()
-                    .unwrap_or(self.league_season)
+                season_opts.first().copied().unwrap_or(self.league_season)
             };
             egui::ComboBox::from_id_salt("league-global-season")
                 .selected_text(displayed_season.label())
@@ -34189,7 +34219,10 @@ impl App {
                             ProviderKind::CustomUrl => "Custom",
                         }
                     };
-                    if ui.selectable_label(selected, RichText::new(tab_lbl).small()).clicked() {
+                    if ui
+                        .selectable_label(selected, RichText::new(tab_lbl).small())
+                        .clicked()
+                    {
                         picked = Some(p);
                     }
                 }
@@ -34210,19 +34243,16 @@ impl App {
             ProviderKind::DsbErgebnisdienst => self
                 .league_dsb_dir
                 .as_ref()
-                .map(|d| {
-                    league_import::build_dsb_tree(&self.league_dsb_season_prefix, &d.leagues)
-                })
+                .map(|d| league_import::build_dsb_tree(&self.league_dsb_season_prefix, &d.leagues))
                 .unwrap_or_default(),
-            ProviderKind::ChessResultsFederation => {
-                league_import::build_chess_results_tree(&self.league_cr_fed, &self.league_cr_results)
-            }
-            ProviderKind::LichessBroadcast => {
-                league_import::build_broadcast_tree_for_season(
-                    &self.league_broadcast_tours,
-                    self.league_season,
-                )
-            }
+            ProviderKind::ChessResultsFederation => league_import::build_chess_results_tree(
+                &self.league_cr_fed,
+                &self.league_cr_results,
+            ),
+            ProviderKind::LichessBroadcast => league_import::build_broadcast_tree_for_season(
+                &self.league_broadcast_tours,
+                self.league_season,
+            ),
             ProviderKind::RegionalHtmlPortal | ProviderKind::CustomUrl => {
                 league_import::build_portal_tree_for_season(
                     &self.league_portal_links,
@@ -34276,13 +34306,18 @@ impl App {
                             .hint_text("Lichess broadcast search…"),
                     );
                     if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                        || ui.add_enabled(!busy, egui::Button::new("Search").small()).clicked()
+                        || ui
+                            .add_enabled(!busy, egui::Button::new("Search").small())
+                            .clicked()
                     {
                         let q = (!self.league_broadcast_query.trim().is_empty())
                             .then(|| self.league_broadcast_query.clone());
                         self.fetch_lichess_broadcasts(q);
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Top").small()).clicked() {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Top").small())
+                        .clicked()
+                    {
                         self.league_broadcast_query.clear();
                         self.fetch_lichess_broadcasts(None);
                     }
@@ -34399,8 +34434,8 @@ impl App {
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("{}:", tour.name)).small().strong());
-                let all_active =
-                    self.league_broadcast_selected_url.as_deref() == Some(tour.all_pgn_url.as_str());
+                let all_active = self.league_broadcast_selected_url.as_deref()
+                    == Some(tour.all_pgn_url.as_str());
                 if ui
                     .selectable_label(all_active, RichText::new("All rounds").small().strong())
                     .clicked()
@@ -34420,7 +34455,10 @@ impl App {
                         ""
                     };
                     if ui
-                        .selectable_label(active, RichText::new(format!("{}{badge}", r.name)).small())
+                        .selectable_label(
+                            active,
+                            RichText::new(format!("{}{badge}", r.name)).small(),
+                        )
                         .clicked()
                     {
                         self.league_broadcast_selected_url = Some(r.pgn_url.clone());
@@ -34465,10 +34503,9 @@ impl App {
         let mut action_fill_my_names = false;
         let mut action_open_preview: Option<(Game, String, bool)> = None;
 
-        let render_provider_tree =
-            |this: &mut Self, ui: &mut Ui, tree_max_h: Option<f32>| {
-                this.render_league_sidebar_contents(ui, tree_max_h);
-            };
+        let render_provider_tree = |this: &mut Self, ui: &mut Ui, tree_max_h: Option<f32>| {
+            this.render_league_sidebar_contents(ui, tree_max_h);
+        };
 
         let render_bottom_bar =
             |this: &mut Self,
@@ -34631,29 +34668,29 @@ impl App {
                         })
                     }
                 };
-                let (import_btn_label, roster_allows_import) =
-                    if let Some((target_url, _)) = &selected_target
-                        && let Some(roster) = &this.league_roster
-                        && roster.source_url == *target_url
-                    {
-                        let matched = league_import::filter_roster_game_indices(
-                            roster,
-                            &this.league_selected_players,
-                            &this.league_selected_clubs,
-                            &this.league_player_filter,
-                            &this.league_round_spec,
-                        );
-                        let included = matched
-                            .into_iter()
-                            .filter(|idx| !this.league_excluded_game_indices.contains(idx))
-                            .count();
-                        (
-                            format!("Download & Import ({})", games_label(included)),
-                            included > 0,
-                        )
-                    } else {
-                        ("Download & Import".to_string(), true)
-                    };
+                let (import_btn_label, roster_allows_import) = if let Some((target_url, _)) =
+                    &selected_target
+                    && let Some(roster) = &this.league_roster
+                    && roster.source_url == *target_url
+                {
+                    let matched = league_import::filter_roster_game_indices(
+                        roster,
+                        &this.league_selected_players,
+                        &this.league_selected_clubs,
+                        &this.league_player_filter,
+                        &this.league_round_spec,
+                    );
+                    let included = matched
+                        .into_iter()
+                        .filter(|idx| !this.league_excluded_game_indices.contains(idx))
+                        .count();
+                    (
+                        format!("Download & Import ({})", games_label(included)),
+                        included > 0,
+                    )
+                } else {
+                    ("Download & Import".to_string(), true)
+                };
 
                 ui.horizontal(|ui| {
                     if ui
@@ -34675,36 +34712,40 @@ impl App {
                 });
             };
 
-        let render_workspace =
-            |this: &mut Self,
-             ui: &mut Ui,
-             workspace_h: f32,
-             action_resolve_url: &mut bool,
-             action_select_lm_prefix: &mut Option<String>,
-             action_select_dsb_code: &mut Option<(String, String)>,
-             action_open_browser: &mut Option<String>,
-             action_compile_roster: &mut Option<(String, String)>,
-             action_open_preview: &mut Option<(Game, String, bool)>,
-             secondary_hover: &mut Option<(String, Game, usize, Option<Color>)>| {
-                let has_roster = this.league_roster.is_some();
-                let upper_h = if has_roster {
-                    (workspace_h * 0.30).clamp(110.0, 210.0)
-                } else {
-                    (workspace_h * 0.58).clamp(180.0, 360.0)
-                };
+        let render_workspace = |this: &mut Self,
+                                ui: &mut Ui,
+                                workspace_h: f32,
+                                action_resolve_url: &mut bool,
+                                action_select_lm_prefix: &mut Option<String>,
+                                action_select_dsb_code: &mut Option<(String, String)>,
+                                action_open_browser: &mut Option<String>,
+                                action_compile_roster: &mut Option<(String, String)>,
+                                action_open_preview: &mut Option<(Game, String, bool)>,
+                                secondary_hover: &mut Option<(
+            String,
+            Game,
+            usize,
+            Option<Color>,
+        )>| {
+            let has_roster = this.league_roster.is_some();
+            let upper_h = if has_roster {
+                (workspace_h * 0.30).clamp(110.0, 210.0)
+            } else {
+                (workspace_h * 0.58).clamp(180.0, 360.0)
+            };
 
-                this.render_league_workspace_directory(
-                    ui,
-                    upper_h,
-                    action_compile_roster,
-                    action_select_lm_prefix,
-                    action_select_dsb_code,
-                    action_open_browser,
-                );
+            this.render_league_workspace_directory(
+                ui,
+                upper_h,
+                action_compile_roster,
+                action_select_lm_prefix,
+                action_select_dsb_code,
+                action_open_browser,
+            );
 
-                // Compact direct URL bar
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
+            // Compact direct URL bar
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
                     ui.label(RichText::new("Direct URL:").small().weak());
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut this.league_url_input)
@@ -34720,535 +34761,558 @@ impl App {
                     }
                 });
 
-                let busy_detail = this.league_detail_rx.is_some();
-                let busy_roster = this.league_roster_rx.is_some() || busy_detail;
-                ui.add_space(4.0);
-                ui.separator();
+            let busy_detail = this.league_detail_rx.is_some();
+            let busy_roster = this.league_roster_rx.is_some() || busy_detail;
+            ui.add_space(4.0);
+            ui.separator();
 
-                // Players, Clubs & Rounds Roster Index + Right-hand Browseable Games Preview
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Players, Clubs & Rounds Index:").small().strong());
-                    if let Some(roster) = &this.league_roster {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} ({} games · {} players · {} clubs)",
-                                roster.title,
-                                roster.games.len(),
-                                roster.players.len(),
-                                roster.clubs.len()
-                            ))
-                            .small()
-                            .color(GOLD),
-                        );
-                    } else if busy_detail {
-                        ui.spinner();
-                        ui.label(RichText::new("Fetching league PGN link…").small().weak());
-                    } else if this.league_roster_rx.is_some() {
-                        ui.spinner();
-                        ui.label(RichText::new("Compiling roster index…").small().weak());
-                    } else {
-                        ui.label(
-                            RichText::new("Select a league or tournament above to index players, clubs & games.")
-                                .small()
-                                .weak(),
-                        );
+            // Players, Clubs & Rounds Roster Index + Right-hand Browseable Games Preview
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Players, Clubs & Rounds Index:")
+                        .small()
+                        .strong(),
+                );
+                if let Some(roster) = &this.league_roster {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({} games · {} players · {} clubs)",
+                            roster.title,
+                            roster.games.len(),
+                            roster.players.len(),
+                            roster.clubs.len()
+                        ))
+                        .small()
+                        .color(GOLD),
+                    );
+                } else if busy_detail {
+                    ui.spinner();
+                    ui.label(RichText::new("Fetching league PGN link…").small().weak());
+                } else if this.league_roster_rx.is_some() {
+                    ui.spinner();
+                    ui.label(RichText::new("Compiling roster index…").small().weak());
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Select a league or tournament above to index players, clubs & games.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+                let compile_src = match active_provider.kind {
+                    ProviderKind::LigaManagerBayern => {
+                        this.league_lm_downloads.as_ref().and_then(|d| {
+                            d.all_pgn_url
+                                .clone()
+                                .or_else(|| this.league_lm_selected_url.clone())
+                                .map(|u| (u, d.title.clone()))
+                        })
                     }
-                    let compile_src = match active_provider.kind {
-                        ProviderKind::LigaManagerBayern => this
-                            .league_lm_downloads
-                            .as_ref()
-                            .and_then(|d| {
-                                d.all_pgn_url
-                                    .clone()
-                                    .or_else(|| this.league_lm_selected_url.clone())
-                                    .map(|u| (u, d.title.clone()))
-                            }),
-                        ProviderKind::DsbErgebnisdienst => this
-                            .league_dsb_pgn
-                            .as_ref()
-                            .map(|p| (p.pgn_url.clone(), p.league_name.clone())),
-                        ProviderKind::LichessBroadcast => this
-                            .league_broadcast_selected_tour
-                            .as_deref()
-                            .and_then(|id| this.league_broadcast_tours.iter().find(|t| t.id == id))
-                            .map(|t| (t.all_pgn_url.clone(), t.name.clone())),
-                        ProviderKind::ChessResultsFederation => this
-                            .league_cr_selected_url
-                            .as_ref()
-                            .map(|u| (u.clone(), this.league_cr_selected_label.clone())),
-                        ProviderKind::RegionalHtmlPortal | ProviderKind::CustomUrl => this
-                            .league_portal_selected_url
-                            .as_ref()
-                            .map(|u| (u.clone(), this.league_portal_selected_label.clone())),
-                    };
-                    if let Some((cu, ct)) = compile_src
-                        && this.league_roster.as_ref().is_none_or(|r| r.source_url != cu)
+                    ProviderKind::DsbErgebnisdienst => this
+                        .league_dsb_pgn
+                        .as_ref()
+                        .map(|p| (p.pgn_url.clone(), p.league_name.clone())),
+                    ProviderKind::LichessBroadcast => this
+                        .league_broadcast_selected_tour
+                        .as_deref()
+                        .and_then(|id| this.league_broadcast_tours.iter().find(|t| t.id == id))
+                        .map(|t| (t.all_pgn_url.clone(), t.name.clone())),
+                    ProviderKind::ChessResultsFederation => this
+                        .league_cr_selected_url
+                        .as_ref()
+                        .map(|u| (u.clone(), this.league_cr_selected_label.clone())),
+                    ProviderKind::RegionalHtmlPortal | ProviderKind::CustomUrl => this
+                        .league_portal_selected_url
+                        .as_ref()
+                        .map(|u| (u.clone(), this.league_portal_selected_label.clone())),
+                };
+                if let Some((cu, ct)) = compile_src
+                    && this
+                        .league_roster
+                        .as_ref()
+                        .is_none_or(|r| r.source_url != cu)
+                    && ui
+                        .add_enabled(
+                            !busy_roster,
+                            egui::Button::new("Compile Players & Clubs").small(),
+                        )
+                        .clicked()
+                {
+                    *action_compile_roster = Some((cu, ct));
+                }
+            });
+
+            if let Some(roster) = this.league_roster.take() {
+                let my_matched_names: Vec<String> = roster
+                    .players
+                    .iter()
+                    .filter(|p| this.is_my_league_player(&p.name))
+                    .map(|p| p.name.clone())
+                    .collect();
+                let my_name_set: BTreeSet<&str> =
+                    my_matched_names.iter().map(String::as_str).collect();
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(
+                        &mut this.league_roster_tab,
+                        LeagueRosterTab::Players,
+                        format!("Players ({})", roster.players.len()),
+                    );
+                    ui.selectable_value(
+                        &mut this.league_roster_tab,
+                        LeagueRosterTab::Clubs,
+                        format!("Clubs ({})", roster.clubs.len()),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("Sort:").small().weak());
+                    for (s, lbl) in [
+                        (LeagueRosterSort::GamesDesc, "Games ↓"),
+                        (LeagueRosterSort::EloDesc, "Elo ↓"),
+                        (LeagueRosterSort::Name, "A–Z"),
+                    ] {
+                        ui.selectable_value(&mut this.league_roster_sort, s, lbl);
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut this.league_roster_query)
+                            .desired_width(140.0)
+                            .hint_text("Filter list…"),
+                    );
+                    if !my_matched_names.is_empty()
                         && ui
-                            .add_enabled(
-                                !busy_roster,
-                                egui::Button::new("Compile Players & Clubs").small(),
-                            )
+                            .small_button(format!("★ My names ({})", my_matched_names.len()))
+                            .on_hover_text("Select all players matching your configured names")
                             .clicked()
                     {
-                        *action_compile_roster = Some((cu, ct));
+                        for n in &my_matched_names {
+                            this.league_selected_players.insert(n.clone());
+                        }
+                        this.league_excluded_game_indices.clear();
+                    }
+                    if (!this.league_selected_players.is_empty()
+                        || !this.league_selected_clubs.is_empty())
+                        && ui.small_button("Clear selection").clicked()
+                    {
+                        this.league_selected_players.clear();
+                        this.league_selected_clubs.clear();
+                        this.league_excluded_game_indices.clear();
                     }
                 });
-
-                if let Some(roster) = this.league_roster.take() {
-                    let my_matched_names: Vec<String> = roster
-                        .players
-                        .iter()
-                        .filter(|p| this.is_my_league_player(&p.name))
-                        .map(|p| p.name.clone())
-                        .collect();
-                    let my_name_set: BTreeSet<&str> =
-                        my_matched_names.iter().map(String::as_str).collect();
+                if !roster.rounds.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(
-                            &mut this.league_roster_tab,
-                            LeagueRosterTab::Players,
-                            format!("Players ({})", roster.players.len()),
-                        );
-                        ui.selectable_value(
-                            &mut this.league_roster_tab,
-                            LeagueRosterTab::Clubs,
-                            format!("Clubs ({})", roster.clubs.len()),
-                        );
-                        ui.separator();
-                        ui.label(RichText::new("Sort:").small().weak());
-                        for (s, lbl) in [
-                            (LeagueRosterSort::GamesDesc, "Games ↓"),
-                            (LeagueRosterSort::EloDesc, "Elo ↓"),
-                            (LeagueRosterSort::Name, "A–Z"),
-                        ] {
-                            ui.selectable_value(&mut this.league_roster_sort, s, lbl);
-                        }
+                        ui.label(RichText::new("Rounds:").small().strong());
+                        let prev_rs = this.league_round_spec.clone();
                         ui.add(
-                            egui::TextEdit::singleline(&mut this.league_roster_query)
-                                .desired_width(140.0)
-                                .hint_text("Filter list…"),
+                            egui::TextEdit::singleline(&mut this.league_round_spec)
+                                .desired_width(115.0)
+                                .hint_text("e.g. 1-3, 5"),
                         );
-                        if !my_matched_names.is_empty()
-                            && ui
-                                .small_button(format!("★ My names ({})", my_matched_names.len()))
-                                .on_hover_text("Select all players matching your configured names")
-                                .clicked()
-                        {
-                            for n in &my_matched_names {
-                                this.league_selected_players.insert(n.clone());
-                            }
+                        if this.league_round_spec != prev_rs {
                             this.league_excluded_game_indices.clear();
                         }
-                        if (!this.league_selected_players.is_empty()
-                            || !this.league_selected_clubs.is_empty())
-                            && ui.small_button("Clear selection").clicked()
+                        let mut parsed_rounds =
+                            league_import::parse_round_spec(&this.league_round_spec);
+                        let format_rounds = |set: &BTreeSet<u16>| -> String {
+                            set.iter()
+                                .map(|r| r.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        if ui
+                            .selectable_label(parsed_rounds.is_empty(), "All")
+                            .clicked()
                         {
-                            this.league_selected_players.clear();
-                            this.league_selected_clubs.clear();
+                            this.league_round_spec.clear();
                             this.league_excluded_game_indices.clear();
+                        }
+                        for &r in roster.rounds.iter().take(18) {
+                            let active = parsed_rounds.contains(&r);
+                            if ui.selectable_label(active, format!("R{r}")).clicked() {
+                                if active {
+                                    parsed_rounds.remove(&r);
+                                } else {
+                                    parsed_rounds.insert(r);
+                                }
+                                this.league_round_spec = format_rounds(&parsed_rounds);
+                                this.league_excluded_game_indices.clear();
+                            }
                         }
                     });
-                    if !roster.rounds.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Rounds:").small().strong());
-                            let prev_rs = this.league_round_spec.clone();
-                            ui.add(
-                                egui::TextEdit::singleline(&mut this.league_round_spec)
-                                    .desired_width(115.0)
-                                    .hint_text("e.g. 1-3, 5"),
-                            );
-                            if this.league_round_spec != prev_rs {
-                                this.league_excluded_game_indices.clear();
-                            }
-                            let mut parsed_rounds =
-                                league_import::parse_round_spec(&this.league_round_spec);
-                            let format_rounds = |set: &BTreeSet<u16>| -> String {
-                                set.iter()
-                                    .map(|r| r.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            if ui
-                                .selectable_label(parsed_rounds.is_empty(), "All")
-                                .clicked()
-                            {
-                                this.league_round_spec.clear();
-                                this.league_excluded_game_indices.clear();
-                            }
-                            for &r in roster.rounds.iter().take(18) {
-                                let active = parsed_rounds.contains(&r);
-                                if ui.selectable_label(active, format!("R{r}")).clicked() {
-                                    if active {
-                                        parsed_rounds.remove(&r);
-                                    } else {
-                                        parsed_rounds.insert(r);
-                                    }
-                                    this.league_round_spec = format_rounds(&parsed_rounds);
-                                    this.league_excluded_game_indices.clear();
-                                }
-                            }
-                        });
-                    }
+                }
 
-                    let matched_indices = league_import::filter_roster_game_indices(
-                        &roster,
-                        &this.league_selected_players,
-                        &this.league_selected_clubs,
-                        &this.league_player_filter,
-                        &this.league_round_spec,
-                    );
-                    let included_count = matched_indices
-                        .iter()
-                        .filter(|idx| !this.league_excluded_game_indices.contains(idx))
-                        .count();
+                let matched_indices = league_import::filter_roster_game_indices(
+                    &roster,
+                    &this.league_selected_players,
+                    &this.league_selected_clubs,
+                    &this.league_player_filter,
+                    &this.league_round_spec,
+                );
+                let included_count = matched_indices
+                    .iter()
+                    .filter(|idx| !this.league_excluded_game_indices.contains(idx))
+                    .count();
 
-                    let list_h = ui.available_height().max(160.0);
-                    let split_w = ui.available_width().max(420.0);
-                    let left_w = (split_w * 0.42).clamp(180.0, 360.0);
-                    let right_w = (split_w - left_w - 14.0).max(210.0);
-                    let q_list = this.league_roster_query.trim().to_lowercase();
+                let list_h = ui.available_height().max(160.0);
+                let split_w = ui.available_width().max(420.0);
+                let left_w = (split_w * 0.42).clamp(180.0, 360.0);
+                let right_w = (split_w - left_w - 14.0).max(210.0);
+                let q_list = this.league_roster_query.trim().to_lowercase();
 
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(left_w, list_h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_min_width(left_w);
-                                ui.set_max_width(left_w);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("league-roster-scroll")
-                                    .max_height(list_h)
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(left_w - 8.0);
-                                        match this.league_roster_tab {
-                                    LeagueRosterTab::Players => {
-                                        let mut rows: Vec<(bool, &league_import::LeaguePlayerEntry)> =
-                                            roster
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, list_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            ui.set_max_width(left_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt("league-roster-scroll")
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(left_w - 8.0);
+                                    match this.league_roster_tab {
+                                        LeagueRosterTab::Players => {
+                                            let mut rows: Vec<(
+                                                bool,
+                                                &league_import::LeaguePlayerEntry,
+                                            )> = roster
                                                 .players
                                                 .iter()
                                                 .filter(|p| {
                                                     q_list.is_empty()
                                                         || p.name.to_lowercase().contains(&q_list)
-                                                        || p.clubs
-                                                            .iter()
-                                                            .any(|c| c.to_lowercase().contains(&q_list))
+                                                        || p.clubs.iter().any(|c| {
+                                                            c.to_lowercase().contains(&q_list)
+                                                        })
                                                 })
                                                 .map(|p| (my_name_set.contains(p.name.as_str()), p))
                                                 .collect();
-                                        rows.sort_by(|(my_a, a), (my_b, b)| {
-                                            my_b.cmp(my_a).then_with(|| match this.league_roster_sort {
-                                                LeagueRosterSort::GamesDesc => b
+                                            rows.sort_by(|(my_a, a), (my_b, b)| {
+                                                my_b.cmp(my_a).then_with(|| {
+                                                    match this.league_roster_sort {
+                                                        LeagueRosterSort::GamesDesc => b
+                                                            .games
+                                                            .cmp(&a.games)
+                                                            .then_with(|| a.name.cmp(&b.name)),
+                                                        LeagueRosterSort::EloDesc => b
+                                                            .elo
+                                                            .unwrap_or(0)
+                                                            .cmp(&a.elo.unwrap_or(0))
+                                                            .then_with(|| a.name.cmp(&b.name)),
+                                                        LeagueRosterSort::Name => {
+                                                            a.name.cmp(&b.name)
+                                                        }
+                                                    }
+                                                })
+                                            });
+                                            for (is_me, p) in rows.into_iter().take(300) {
+                                                let selected =
+                                                    this.league_selected_players.contains(&p.name);
+                                                let elo_part = p
+                                                    .elo
+                                                    .map(|e| format!(" ({e})"))
+                                                    .unwrap_or_default();
+                                                let club_part = if p.clubs.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(" · {}", p.clubs.join(", "))
+                                                };
+                                                let prefix = if is_me { "★ " } else { "" };
+                                                let label = format!(
+                                                    "{prefix}{}{elo_part}{club_part} · {}g",
+                                                    p.name, p.games
+                                                );
+                                                let text = if is_me {
+                                                    RichText::new(label)
+                                                        .small()
+                                                        .strong()
+                                                        .color(GOLD)
+                                                } else {
+                                                    RichText::new(label).small()
+                                                };
+                                                if left_aligned_selectable_row(
+                                                    ui,
+                                                    selected,
+                                                    (left_w - 14.0).max(80.0),
+                                                    20.0,
+                                                    text,
+                                                )
+                                                .clicked()
+                                                {
+                                                    if selected {
+                                                        this.league_selected_players
+                                                            .remove(&p.name);
+                                                    } else {
+                                                        this.league_selected_players
+                                                            .insert(p.name.clone());
+                                                    }
+                                                    this.league_excluded_game_indices.clear();
+                                                }
+                                            }
+                                        }
+                                        LeagueRosterTab::Clubs => {
+                                            let mut rows = roster
+                                                .clubs
+                                                .iter()
+                                                .filter(|c| {
+                                                    q_list.is_empty()
+                                                        || c.name.to_lowercase().contains(&q_list)
+                                                })
+                                                .collect::<Vec<_>>();
+                                            rows.sort_by(|a, b| match this.league_roster_sort {
+                                                LeagueRosterSort::GamesDesc
+                                                | LeagueRosterSort::EloDesc => b
                                                     .games
                                                     .cmp(&a.games)
                                                     .then_with(|| a.name.cmp(&b.name)),
-                                                LeagueRosterSort::EloDesc => b
-                                                    .elo
-                                                    .unwrap_or(0)
-                                                    .cmp(&a.elo.unwrap_or(0))
-                                                    .then_with(|| a.name.cmp(&b.name)),
                                                 LeagueRosterSort::Name => a.name.cmp(&b.name),
-                                            })
-                                        });
-                                        for (is_me, p) in rows.into_iter().take(300) {
-                                            let selected =
-                                                this.league_selected_players.contains(&p.name);
-                                            let elo_part = p
-                                                .elo
-                                                .map(|e| format!(" ({e})"))
-                                                .unwrap_or_default();
-                                            let club_part = if p.clubs.is_empty() {
-                                                String::new()
-                                            } else {
-                                                format!(" · {}", p.clubs.join(", "))
-                                            };
-                                            let prefix = if is_me { "★ " } else { "" };
-                                            let label = format!(
-                                                "{prefix}{}{elo_part}{club_part} · {}g",
-                                                p.name, p.games
-                                            );
-                                            let text = if is_me {
-                                                RichText::new(label).small().strong().color(GOLD)
-                                            } else {
-                                                RichText::new(label).small()
-                                            };
-                                            if left_aligned_selectable_row(
-                                                ui,
-                                                selected,
-                                                (left_w - 14.0).max(80.0),
-                                                20.0,
-                                                text,
-                                            )
-                                            .clicked()
-                                            {
-                                                if selected {
-                                                    this.league_selected_players.remove(&p.name);
-                                                } else {
-                                                    this.league_selected_players
-                                                        .insert(p.name.clone());
-                                                }
-                                                this.league_excluded_game_indices.clear();
-                                            }
-                                        }
-                                    }
-                                    LeagueRosterTab::Clubs => {
-                                        let mut rows = roster
-                                            .clubs
-                                            .iter()
-                                            .filter(|c| {
-                                                q_list.is_empty()
-                                                    || c.name.to_lowercase().contains(&q_list)
-                                            })
-                                            .collect::<Vec<_>>();
-                                        rows.sort_by(|a, b| match this.league_roster_sort {
-                                            LeagueRosterSort::GamesDesc | LeagueRosterSort::EloDesc => {
-                                                b.games.cmp(&a.games).then_with(|| a.name.cmp(&b.name))
-                                            }
-                                            LeagueRosterSort::Name => a.name.cmp(&b.name),
-                                        });
-                                        for c in rows.into_iter().take(300) {
-                                            let selected =
-                                                this.league_selected_clubs.contains(&c.name);
-                                            let label = format!(
-                                                "{} · {} players · {}g",
-                                                c.name, c.players, c.games
-                                            );
-                                            if left_aligned_selectable_row(
-                                                ui,
-                                                selected,
-                                                (left_w - 14.0).max(80.0),
-                                                20.0,
-                                                RichText::new(label).small(),
-                                            )
-                                            .clicked()
-                                            {
-                                                if selected {
-                                                    this.league_selected_clubs.remove(&c.name);
-                                                } else {
-                                                    this.league_selected_clubs.insert(c.name.clone());
-                                                }
-                                                this.league_excluded_game_indices.clear();
-                                            }
-                                        }
-                                    }
-                                        }
-                                    });
-                            },
-                        );
-
-                        ui.separator();
-
-                        ui.allocate_ui_with_layout(
-                            vec2(right_w, list_h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_min_width(right_w);
-                                ui.set_max_width(right_w);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Games to import ({included_count}/{})",
-                                            matched_indices.len()
-                                        ))
-                                        .small()
-                                        .strong(),
-                                    );
-                                    if !matched_indices.is_empty() {
-                                        if ui.small_button("All").clicked() {
-                                            this.league_excluded_game_indices.clear();
-                                        }
-                                        if ui.small_button("None").clicked() {
-                                            for &gi in &matched_indices {
-                                                this.league_excluded_game_indices.insert(gi);
-                                            }
-                                        }
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Hover preview · Click load · 2×Click jump")
-                                                    .small()
-                                                    .weak(),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
-                                ui.add_space(3.0);
-                                if matched_indices.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "No games match the selected players, clubs, or rounds.",
-                                        )
-                                        .small()
-                                        .weak()
-                                        .italics(),
-                                    );
-                                    return;
-                                }
-                                let games_scroll_h = (list_h - 24.0).max(110.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("league-preview-games-scroll")
-                                    .max_height(games_scroll_h)
-                                    .auto_shrink([false, false])
-                                    .show_rows(ui, 38.0, matched_indices.len(), |ui, range| {
-                                        ui.set_max_width((right_w - 8.0).max(160.0));
-                                        for pos in range {
-                                            let Some(&g_idx) = matched_indices.get(pos) else {
-                                                continue;
-                                            };
-                                            let Some(game) = roster.games.get(g_idx) else {
-                                                continue;
-                                            };
-                                            let mut checked =
-                                                !this.league_excluded_game_indices.contains(&g_idx);
-                                            let w = game.white();
-                                            let b = game.black();
-                                            let welo = game
-                                                .header("WhiteElo")
-                                                .filter(|s| !s.is_empty() && *s != "?")
-                                                .map(|s| format!(" ({s})"))
-                                                .unwrap_or_default();
-                                            let belo = game
-                                                .header("BlackElo")
-                                                .filter(|s| !s.is_empty() && *s != "?")
-                                                .map(|s| format!(" ({s})"))
-                                                .unwrap_or_default();
-                                            let res = standardize_result_badge(game.result());
-                                            let moves = full_moves(game.mainline_len());
-                                            let r_txt = game
-                                                .header("Round")
-                                                .filter(|s| !s.is_empty() && *s != "?")
-                                                .map(|r| format!("R{r}"))
-                                                .unwrap_or_default();
-                                            let (wt, bt) = roster
-                                                .game_clubs
-                                                .get(g_idx)
-                                                .cloned()
-                                                .unwrap_or_else(|| {
-                                                    league_import::extract_game_clubs(game)
-                                                });
-                                            let teams = match (wt, bt) {
-                                                (Some(a), Some(c)) => format!("{a} – {c}"),
-                                                _ => format!("{} · {}", game.event(), game.date()),
-                                            };
-                                            let sub = if r_txt.is_empty() {
-                                                teams
-                                            } else {
-                                                format!("{r_txt} · {teams}")
-                                            };
-
-                                            ui.horizontal(|ui| {
-                                                if ui.checkbox(&mut checked, "").changed() {
-                                                    if checked {
-                                                        this.league_excluded_game_indices
-                                                            .remove(&g_idx);
-                                                    } else {
-                                                        this.league_excluded_game_indices
-                                                            .insert(g_idx);
-                                                    }
-                                                }
-                                                let row_w = (right_w - 38.0).max(120.0);
-                                                let (rect, row_resp) = ui.allocate_exact_size(
-                                                    vec2(row_w, 34.0),
-                                                    Sense::click(),
-                                                );
-                                                let painter = ui.painter_at(rect);
-                                                let bg = if row_resp.hovered() {
-                                                    ui.visuals().widgets.hovered.bg_fill
-                                                } else if !checked {
-                                                    Color32::from_rgba_unmultiplied(
-                                                        0x14, 0x17, 0x1C, 90,
-                                                    )
-                                                } else {
-                                                    Color32::TRANSPARENT
-                                                };
-                                                painter.rect_filled(rect, 3.0, bg);
-                                                let meta_txt = format!("{res}  {moves}m");
-                                                let meta_g = painter.layout_no_wrap(
-                                                    meta_txt,
-                                                    FontId::monospace(11.0),
-                                                    if checked { GOLD } else { MUTED },
-                                                );
-                                                let meta_x = (rect.right() - meta_g.size().x - 6.0)
-                                                    .max(rect.left() + 60.0);
-                                                painter.galley(
-                                                    pos2(meta_x, rect.top() + 3.0),
-                                                    meta_g,
-                                                    GOLD,
-                                                );
-
-                                                let title_avail =
-                                                    (meta_x - rect.left() - 10.0).max(40.0);
-                                                let mut job = LayoutJob::single_section(
-                                                    format!("{w}{welo} – {b}{belo}"),
-                                                    TextFormat {
-                                                        font_id: FontId::proportional(12.5),
-                                                        color: if checked { TEXT } else { MUTED },
-                                                        ..Default::default()
-                                                    },
-                                                );
-                                                job.wrap.max_width = title_avail;
-                                                job.wrap.max_rows = 1;
-                                                job.wrap.break_anywhere = true;
-                                                let title_g = painter.layout_job(job);
-                                                painter.galley(
-                                                    pos2(rect.left() + 4.0, rect.top() + 2.0),
-                                                    title_g,
-                                                    TEXT,
-                                                );
-
-                                                let mut sub_job = LayoutJob::single_section(
-                                                    sub,
-                                                    TextFormat {
-                                                        font_id: FontId::proportional(10.5),
-                                                        color: MUTED,
-                                                        ..Default::default()
-                                                    },
-                                                );
-                                                sub_job.wrap.max_width =
-                                                    (rect.width() - 10.0).max(40.0);
-                                                sub_job.wrap.max_rows = 1;
-                                                sub_job.wrap.break_anywhere = true;
-                                                let sub_g = painter.layout_job(sub_job);
-                                                painter.galley(
-                                                    pos2(rect.left() + 4.0, rect.top() + 18.0),
-                                                    sub_g,
-                                                    MUTED,
-                                                );
-
-                                                if row_resp.hovered() {
-                                                    let browse_id = format!(
-                                                        "league-roster:{}:{g_idx}",
-                                                        roster.source_url
-                                                    );
-                                                    if this.hover_dwell_ready(ui.ctx(), &browse_id, true) {
-                                                        *secondary_hover =
-                                                            Some((browse_id, game.clone(), 0, None));
-                                                    }
-                                                }
-                                                if row_resp.double_clicked() {
-                                                    *action_open_preview = Some((
-                                                        game.clone(),
-                                                        format!("{} · {w} – {b}", roster.title),
-                                                        true,
-                                                    ));
-                                                } else if row_resp.clicked() {
-                                                    *action_open_preview = Some((
-                                                        game.clone(),
-                                                        format!("{} · {w} – {b}", roster.title),
-                                                        false,
-                                                    ));
-                                                }
                                             });
+                                            for c in rows.into_iter().take(300) {
+                                                let selected =
+                                                    this.league_selected_clubs.contains(&c.name);
+                                                let label = format!(
+                                                    "{} · {} players · {}g",
+                                                    c.name, c.players, c.games
+                                                );
+                                                if left_aligned_selectable_row(
+                                                    ui,
+                                                    selected,
+                                                    (left_w - 14.0).max(80.0),
+                                                    20.0,
+                                                    RichText::new(label).small(),
+                                                )
+                                                .clicked()
+                                                {
+                                                    if selected {
+                                                        this.league_selected_clubs.remove(&c.name);
+                                                    } else {
+                                                        this.league_selected_clubs
+                                                            .insert(c.name.clone());
+                                                    }
+                                                    this.league_excluded_game_indices.clear();
+                                                }
+                                            }
                                         }
-                                    });
-                            },
-                        );
-                    });
-                    this.league_roster = Some(roster);
-                }
-            };
+                                    }
+                                });
+                        },
+                    );
+
+                    ui.separator();
+
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, list_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(right_w);
+                            ui.set_max_width(right_w);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Games to import ({included_count}/{})",
+                                        matched_indices.len()
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                if !matched_indices.is_empty() {
+                                    if ui.small_button("All").clicked() {
+                                        this.league_excluded_game_indices.clear();
+                                    }
+                                    if ui.small_button("None").clicked() {
+                                        for &gi in &matched_indices {
+                                            this.league_excluded_game_indices.insert(gi);
+                                        }
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Hover preview · Click load · 2×Click jump",
+                                            )
+                                            .small()
+                                            .weak(),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0);
+                            if matched_indices.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No games match the selected players, clubs, or rounds.",
+                                    )
+                                    .small()
+                                    .weak()
+                                    .italics(),
+                                );
+                                return;
+                            }
+                            let games_scroll_h = (list_h - 24.0).max(110.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("league-preview-games-scroll")
+                                .max_height(games_scroll_h)
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 38.0, matched_indices.len(), |ui, range| {
+                                    ui.set_max_width((right_w - 8.0).max(160.0));
+                                    for pos in range {
+                                        let Some(&g_idx) = matched_indices.get(pos) else {
+                                            continue;
+                                        };
+                                        let Some(game) = roster.games.get(g_idx) else {
+                                            continue;
+                                        };
+                                        let mut checked =
+                                            !this.league_excluded_game_indices.contains(&g_idx);
+                                        let w = game.white();
+                                        let b = game.black();
+                                        let welo = game
+                                            .header("WhiteElo")
+                                            .filter(|s| !s.is_empty() && *s != "?")
+                                            .map(|s| format!(" ({s})"))
+                                            .unwrap_or_default();
+                                        let belo = game
+                                            .header("BlackElo")
+                                            .filter(|s| !s.is_empty() && *s != "?")
+                                            .map(|s| format!(" ({s})"))
+                                            .unwrap_or_default();
+                                        let res = standardize_result_badge(game.result());
+                                        let moves = full_moves(game.mainline_len());
+                                        let r_txt = game
+                                            .header("Round")
+                                            .filter(|s| !s.is_empty() && *s != "?")
+                                            .map(|r| format!("R{r}"))
+                                            .unwrap_or_default();
+                                        let (wt, bt) =
+                                            roster.game_clubs.get(g_idx).cloned().unwrap_or_else(
+                                                || league_import::extract_game_clubs(game),
+                                            );
+                                        let teams = match (wt, bt) {
+                                            (Some(a), Some(c)) => format!("{a} – {c}"),
+                                            _ => format!("{} · {}", game.event(), game.date()),
+                                        };
+                                        let sub = if r_txt.is_empty() {
+                                            teams
+                                        } else {
+                                            format!("{r_txt} · {teams}")
+                                        };
+
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    this.league_excluded_game_indices
+                                                        .remove(&g_idx);
+                                                } else {
+                                                    this.league_excluded_game_indices.insert(g_idx);
+                                                }
+                                            }
+                                            let row_w = (right_w - 38.0).max(120.0);
+                                            let (rect, row_resp) = ui.allocate_exact_size(
+                                                vec2(row_w, 34.0),
+                                                Sense::click(),
+                                            );
+                                            let painter = ui.painter_at(rect);
+                                            let bg = if row_resp.hovered() {
+                                                ui.visuals().widgets.hovered.bg_fill
+                                            } else if !checked {
+                                                Color32::from_rgba_unmultiplied(
+                                                    0x14, 0x17, 0x1C, 90,
+                                                )
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            painter.rect_filled(rect, 3.0, bg);
+                                            let meta_txt = format!("{res}  {moves}m");
+                                            let meta_g = painter.layout_no_wrap(
+                                                meta_txt,
+                                                FontId::monospace(11.0),
+                                                if checked { GOLD } else { MUTED },
+                                            );
+                                            let meta_x = (rect.right() - meta_g.size().x - 6.0)
+                                                .max(rect.left() + 60.0);
+                                            painter.galley(
+                                                pos2(meta_x, rect.top() + 3.0),
+                                                meta_g,
+                                                GOLD,
+                                            );
+
+                                            let title_avail =
+                                                (meta_x - rect.left() - 10.0).max(40.0);
+                                            let mut job = LayoutJob::single_section(
+                                                format!("{w}{welo} – {b}{belo}"),
+                                                TextFormat {
+                                                    font_id: FontId::proportional(12.5),
+                                                    color: if checked { TEXT } else { MUTED },
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            job.wrap.max_width = title_avail;
+                                            job.wrap.max_rows = 1;
+                                            job.wrap.break_anywhere = true;
+                                            let title_g = painter.layout_job(job);
+                                            painter.galley(
+                                                pos2(rect.left() + 4.0, rect.top() + 2.0),
+                                                title_g,
+                                                TEXT,
+                                            );
+
+                                            let mut sub_job = LayoutJob::single_section(
+                                                sub,
+                                                TextFormat {
+                                                    font_id: FontId::proportional(10.5),
+                                                    color: MUTED,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            sub_job.wrap.max_width =
+                                                (rect.width() - 10.0).max(40.0);
+                                            sub_job.wrap.max_rows = 1;
+                                            sub_job.wrap.break_anywhere = true;
+                                            let sub_g = painter.layout_job(sub_job);
+                                            painter.galley(
+                                                pos2(rect.left() + 4.0, rect.top() + 18.0),
+                                                sub_g,
+                                                MUTED,
+                                            );
+
+                                            if row_resp.hovered() {
+                                                let browse_id = format!(
+                                                    "league-roster:{}:{g_idx}",
+                                                    roster.source_url
+                                                );
+                                                if this.hover_dwell_ready(
+                                                    ui.ctx(),
+                                                    &browse_id,
+                                                    true,
+                                                ) {
+                                                    *secondary_hover =
+                                                        Some((browse_id, game.clone(), 0, None));
+                                                }
+                                            }
+                                            if row_resp.double_clicked() {
+                                                *action_open_preview = Some((
+                                                    game.clone(),
+                                                    format!("{} · {w} – {b}", roster.title),
+                                                    true,
+                                                ));
+                                            } else if row_resp.clicked() {
+                                                *action_open_preview = Some((
+                                                    game.clone(),
+                                                    format!("{} · {w} – {b}", roster.title),
+                                                    false,
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
+                        },
+                    );
+                });
+                this.league_roster = Some(roster);
+            }
+        };
 
         if use_panels {
             egui::Panel::bottom("league-hub-bottom").show(ui, |ui| {
@@ -36278,7 +36342,7 @@ impl App {
                 self.session_revision = self.session_revision.wrapping_add(1);
                 self.games_filter_cache = None;
                 self.player_profile_sorted_games = None;
-        self.clear_tournament_ui_state();
+                self.clear_tournament_ui_state();
                 self.left_tab = LeftTab::Games;
                 if let Some(first_id) = self.session.id_at(0) {
                     self.select_slot(first_id);
@@ -36342,7 +36406,7 @@ impl App {
                 self.session_revision = self.session_revision.wrapping_add(1);
                 self.games_filter_cache = None;
                 self.player_profile_sorted_games = None;
-        self.clear_tournament_ui_state();
+                self.clear_tournament_ui_state();
                 self.left_tab = LeftTab::Games;
                 let skipped = hits.len().saturating_sub(added.len());
                 self.status = if skipped > 0 {
@@ -36412,6 +36476,83 @@ impl App {
             });
         self.games_filter_cache = None;
         self.session_revision = self.session_revision.wrapping_add(1);
+    }
+
+    fn current_board_pattern_preset(&self, fallback_name: &str) -> CustomStructurePreset {
+        let trimmed = self.pos_search_custom_name.trim();
+        let name = if trimmed.is_empty() {
+            fallback_name.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        CustomStructurePreset {
+            name,
+            squares: self.pos_search_query.squares,
+            extra_clauses: self.pos_search_query.extra_clauses.clone(),
+            side_to_move: self.pos_search_query.side_to_move,
+            ignore_color_flip: self.pos_search_query.ignore_color_flip,
+        }
+    }
+
+    fn apply_custom_preset_to_editor(&mut self, preset: &CustomStructurePreset) {
+        self.pos_search_query.set_structure(None);
+        self.pos_search_query.squares = preset.squares;
+        self.pos_search_query.extra_clauses = preset.extra_clauses.clone();
+        self.pos_search_query.side_to_move = preset.side_to_move;
+        self.pos_search_query.ignore_color_flip = preset.ignore_color_flip;
+        self.pos_search_custom_name = preset.name.clone();
+        self.pos_search_paint_target = if self.pos_search_query.extra_clauses.is_empty() {
+            PatternPaintTarget::BaseAnd
+        } else {
+            PatternPaintTarget::Clause(0)
+        };
+        self.pos_search_tab = PositionSearchTab::BoardPattern;
+    }
+
+    fn import_custom_presets_dialog(&mut self, load_first_into_editor: bool) {
+        let Some(path) = open_file_dialog(
+            "Import positional filter(s)",
+            Some(&documents_path()),
+            "Brett filter JSON",
+            "*.json",
+        ) else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(err) => {
+                self.pos_search_status = format!("Could not read filter file: {err}");
+                return;
+            }
+        };
+        let imported = match search::load_custom_presets_json(&text) {
+            Ok(list) => list,
+            Err(err) => {
+                self.pos_search_status = format!("Invalid filter JSON: {err:#}");
+                return;
+            }
+        };
+        let count = imported.len();
+        let first = imported.first().cloned();
+        for preset in imported {
+            if let Some(existing) = self
+                .pos_search_custom_presets
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
+            {
+                *existing = preset;
+            } else {
+                self.pos_search_custom_presets.push(preset);
+            }
+        }
+        if let Err(err) = search::save_custom_presets(&self.pos_search_custom_presets) {
+            self.pos_search_status = format!("Imported {count}, but could not save: {err:#}");
+            return;
+        }
+        if load_first_into_editor && let Some(first_preset) = first {
+            self.apply_custom_preset_to_editor(&first_preset);
+        }
+        self.pos_search_status = format!("Imported {count} positional filter(s).");
     }
 
     fn draw_structure_plan_mini_board(
@@ -37049,11 +37190,7 @@ impl App {
         }
     }
 
-    fn position_search_dialog_body(
-        &mut self,
-        ui: &mut Ui,
-        max_h: f32,
-    ) -> PosSearchFrameActions {
+    fn position_search_dialog_body(&mut self, ui: &mut Ui, max_h: f32) -> PosSearchFrameActions {
         let running = self.pos_search_rx.is_some();
         let mut start_search_batch = false;
         let mut start_search_more = false;
@@ -37179,82 +37316,88 @@ impl App {
                     }
                 });
 
-                // Concise active-criteria strip
-                let mut summary_parts = Vec::new();
-                if let Some(st) = self.pos_search_query.structure {
-                    summary_parts.push(format!("Structure: {}", st.label()));
+        // Concise active-criteria strip
+        let mut summary_parts = Vec::new();
+        if let Some(st) = self.pos_search_query.structure {
+            summary_parts.push(format!("Structure: {}", st.label()));
+        }
+        if let Some(plan_id) = self.pos_search_query.plan
+            && let Some(plan) = crate::structure_plans::find_plan(plan_id)
+        {
+            let side_str = if plan.side == Color::White {
+                "White"
+            } else {
+                "Black"
+            };
+            summary_parts.push(format!(
+                "Plan: {} Plan {} — {}{}",
+                side_str,
+                plan.plan_number,
+                plan.title,
+                if self.pos_search_query.ignore_color_flip {
+                    " (+ reverse color)"
+                } else {
+                    ""
                 }
-                if let Some(plan_id) = self.pos_search_query.plan
-                    && let Some(plan) = crate::structure_plans::find_plan(plan_id)
+            ));
+        }
+        if let Some(eg) = &self.pos_search_query.endgame {
+            summary_parts.push(format!(
+                "Endgame: {}{}",
+                eg.preset.short_label(),
+                if eg.swap_sides { " (swapped)" } else { "" }
+            ));
+        }
+        if self.pos_search_query.has_board_pattern() {
+            summary_parts.push("Board pattern".to_string());
+        }
+        if self.pos_search_query.metadata.medals_mask != 0 {
+            summary_parts.push(format!(
+                "Medals: {}",
+                db_medals::format_short(self.pos_search_query.metadata.medals_mask)
+            ));
+        }
+        if self.pos_search_query.metadata.winner != WinnerFilter::Any {
+            summary_parts.push(self.pos_search_query.metadata.winner.label().to_string());
+        }
+        if !self.pos_search_query.metadata.player_any.trim().is_empty()
+            || !self
+                .pos_search_query
+                .metadata
+                .player_white
+                .trim()
+                .is_empty()
+            || !self
+                .pos_search_query
+                .metadata
+                .player_black
+                .trim()
+                .is_empty()
+        {
+            summary_parts.push("Player filter".to_string());
+        }
+        if self.pos_search_query.metadata.min_elo.is_some()
+            || self.pos_search_query.metadata.max_elo.is_some()
+        {
+            summary_parts.push("Elo filter".to_string());
+        }
+        if !summary_parts.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(summary_parts.join(" · ")).small().color(GOLD));
+                if self.pos_search_query.plan.is_some()
+                    && ui
+                        .small_button("× Clear plan")
+                        .on_hover_text("Clear active chronological plan filter")
+                        .clicked()
                 {
-                    let side_str = if plan.side == Color::White {
-                        "White"
-                    } else {
-                        "Black"
-                    };
-                    summary_parts.push(format!(
-                        "Plan: {} Plan {} — {}{}",
-                        side_str,
-                        plan.plan_number,
-                        plan.title,
-                        if self.pos_search_query.ignore_color_flip {
-                            " (+ reverse color)"
-                        } else {
-                            ""
-                        }
-                    ));
+                    self.pos_search_query.set_plan(None);
                 }
-                if let Some(eg) = &self.pos_search_query.endgame {
-                    summary_parts.push(format!(
-                        "Endgame: {}{}",
-                        eg.preset.short_label(),
-                        if eg.swap_sides { " (swapped)" } else { "" }
-                    ));
-                }
-                if self.pos_search_query.has_board_pattern() {
-                    summary_parts.push("Board pattern".to_string());
-                }
-                if self.pos_search_query.metadata.medals_mask != 0 {
-                    summary_parts.push(format!(
-                        "Medals: {}",
-                        db_medals::format_short(self.pos_search_query.metadata.medals_mask)
-                    ));
-                }
-                if self.pos_search_query.metadata.winner != WinnerFilter::Any {
-                    summary_parts.push(self.pos_search_query.metadata.winner.label().to_string());
-                }
-                if !self.pos_search_query.metadata.player_any.trim().is_empty()
-                    || !self.pos_search_query.metadata.player_white.trim().is_empty()
-                    || !self.pos_search_query.metadata.player_black.trim().is_empty()
-                {
-                    summary_parts.push("Player filter".to_string());
-                }
-                if self.pos_search_query.metadata.min_elo.is_some()
-                    || self.pos_search_query.metadata.max_elo.is_some()
-                {
-                    summary_parts.push("Elo filter".to_string());
-                }
-                if !summary_parts.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(summary_parts.join(" · "))
-                                .small()
-                                .color(GOLD),
-                        );
-                        if self.pos_search_query.plan.is_some()
-                            && ui
-                                .small_button("× Clear plan")
-                                .on_hover_text("Clear active chronological plan filter")
-                                .clicked()
-                        {
-                            self.pos_search_query.set_plan(None);
-                        }
-                    });
-                }
-                ui.separator();
+            });
+        }
+        ui.separator();
 
-                let filter_scroll_max = (max_h - 330.0).clamp(180.0, 380.0);
-                egui::ScrollArea::vertical()
+        let filter_scroll_max = (max_h - 330.0).clamp(180.0, 380.0);
+        egui::ScrollArea::vertical()
                     .id_salt("pos-search-filters-scroll")
                     .max_height(filter_scroll_max)
                     .show(ui, |ui| match self.pos_search_tab {
@@ -37400,60 +37543,88 @@ impl App {
                                     }
                                 });
                             }
-                            if !self.pos_search_custom_presets.is_empty() {
-                                ui.add_space(4.0);
-                                let mut apply_custom: Option<usize> = None;
-                                let mut delete_custom: Option<usize> = None;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("Custom Presets:").small().strong());
-                                    for (idx, preset) in
-                                        self.pos_search_custom_presets.iter().enumerate()
+                            ui.add_space(4.0);
+                            let mut apply_custom: Option<usize> = None;
+                            let mut delete_custom: Option<usize> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Custom Presets:").small().strong());
+                                for (idx, preset) in
+                                    self.pos_search_custom_presets.iter().enumerate()
+                                {
+                                    if ui
+                                        .small_button(&preset.name)
+                                        .on_hover_text(
+                                            "Load custom board pattern and Boolean clauses into the Pattern Editor",
+                                        )
+                                        .clicked()
                                     {
-                                        if ui
-                                            .small_button(&preset.name)
-                                            .on_hover_text(
-                                                "Load custom board pattern and Boolean clauses into the Pattern Editor",
-                                            )
-                                            .clicked()
+                                        apply_custom = Some(idx);
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Delete custom preset")
+                                        .clicked()
+                                    {
+                                        delete_custom = Some(idx);
+                                    }
+                                }
+                                if !self.pos_search_custom_presets.is_empty()
+                                    && ui
+                                        .small_button("Export all…")
+                                        .on_hover_text(
+                                            "Export all saved custom positional filters to a .json file to share or back up",
+                                        )
+                                        .clicked()
+                                {
+                                    let default_path =
+                                        documents_path().join("brett-custom-filters.json");
+                                    if let Some(path) = save_database_dialog(
+                                        &default_path,
+                                        "Export all custom positional filters",
+                                        "Brett filter JSON",
+                                        "*.json",
+                                        true,
+                                    ) {
+                                        match search::export_presets_json(
+                                            &self.pos_search_custom_presets,
+                                        )
+                                        .and_then(|json| Ok(std::fs::write(&path, json)?))
                                         {
-                                            apply_custom = Some(idx);
-                                        }
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text("Delete custom preset")
-                                            .clicked()
-                                        {
-                                            delete_custom = Some(idx);
+                                            Ok(()) => {
+                                                self.pos_search_status = format!(
+                                                    "Exported {} filter(s) to {}.",
+                                                    self.pos_search_custom_presets.len(),
+                                                    path.display()
+                                                );
+                                            }
+                                            Err(err) => {
+                                                self.pos_search_status =
+                                                    format!("Could not export filters: {err:#}");
+                                            }
                                         }
                                     }
-                                });
-                                if let Some(idx) = apply_custom
-                                    && let Some(preset) = self.pos_search_custom_presets.get(idx)
-                                {
-                                    self.pos_search_query.set_structure(None);
-                                    self.pos_search_query.squares = preset.squares;
-                                    self.pos_search_query.extra_clauses =
-                                        preset.extra_clauses.clone();
-                                    self.pos_search_query.side_to_move = preset.side_to_move;
-                                    self.pos_search_query.ignore_color_flip =
-                                        preset.ignore_color_flip;
-                                    self.pos_search_custom_name = preset.name.clone();
-                                    self.pos_search_paint_target =
-                                        if self.pos_search_query.extra_clauses.is_empty() {
-                                            PatternPaintTarget::BaseAnd
-                                        } else {
-                                            PatternPaintTarget::Clause(0)
-                                        };
-                                    self.pos_search_tab = PositionSearchTab::BoardPattern;
                                 }
-                                if let Some(idx) = delete_custom
-                                    && idx < self.pos_search_custom_presets.len()
+                                if ui
+                                    .small_button("Import…")
+                                    .on_hover_text(
+                                        "Import shared positional filter(s) from a .json file",
+                                    )
+                                    .clicked()
                                 {
-                                    self.pos_search_custom_presets.remove(idx);
-                                    let _ = search::save_custom_presets(
-                                        &self.pos_search_custom_presets,
-                                    );
+                                    self.import_custom_presets_dialog(false);
                                 }
+                            });
+                            if let Some(idx) = apply_custom
+                                && let Some(preset) = self.pos_search_custom_presets.get(idx).cloned()
+                            {
+                                self.apply_custom_preset_to_editor(&preset);
+                            }
+                            if let Some(idx) = delete_custom
+                                && idx < self.pos_search_custom_presets.len()
+                            {
+                                self.pos_search_custom_presets.remove(idx);
+                                let _ =
+                                    search::save_custom_presets(&self.pos_search_custom_presets);
                             }
                             ui.add_space(6.0);
                             ui.separator();
@@ -37564,9 +37735,11 @@ impl App {
                                             .color(GOLD),
                                         );
                                     }
+                                    cols[1].add_space(3.0);
                                     cols[1].label(
-                                        RichText::new(active_plan.summary).small().weak(),
+                                        RichText::new(active_plan.summary).small().color(MUTED),
                                     );
+                                    cols[1].add_space(4.0);
                                     let is_active_plan =
                                         self.pos_search_query.plan == Some(active_plan.id());
                                     let mut launch_plan_search = false;
@@ -38512,26 +38685,18 @@ impl App {
                                             .desired_width(150.0)
                                             .hint_text("Custom preset name…"),
                                         );
+                                        let has_pattern =
+                                            self.pos_search_query.has_board_pattern();
                                         let can_save = !self.pos_search_custom_name.trim().is_empty()
-                                            && self.pos_search_query.has_board_pattern();
+                                            && has_pattern;
                                         if ui
                                             .add_enabled(can_save, egui::Button::new("Save preset"))
                                             .clicked()
                                         {
-                                            let name =
-                                                self.pos_search_custom_name.trim().to_string();
-                                            let preset = CustomStructurePreset {
-                                                name: name.clone(),
-                                                squares: self.pos_search_query.squares,
-                                                extra_clauses: self
-                                                    .pos_search_query
-                                                    .extra_clauses
-                                                    .clone(),
-                                                side_to_move: self.pos_search_query.side_to_move,
-                                                ignore_color_flip: self
-                                                    .pos_search_query
-                                                    .ignore_color_flip,
-                                            };
+                                            let preset = self.current_board_pattern_preset(
+                                                "Untitled position filter",
+                                            );
+                                            let name = preset.name.clone();
                                             if let Some(existing) = self
                                                 .pos_search_custom_presets
                                                 .iter_mut()
@@ -38550,6 +38715,84 @@ impl App {
                                                 self.pos_search_status =
                                                     format!("Saved custom preset '{name}'.");
                                             }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                has_pattern,
+                                                egui::Button::new("Export JSON…").small(),
+                                            )
+                                            .on_hover_text(
+                                                "Save this board pattern and its AND/OR/NONE clauses as a .json file you can share or attach to a GitHub issue",
+                                            )
+                                            .clicked()
+                                        {
+                                            let preset = self.current_board_pattern_preset(
+                                                "Untitled position filter",
+                                            );
+                                            let default_path = documents_path().join(
+                                                search::sanitize_preset_filename(&preset.name),
+                                            );
+                                            if let Some(path) = save_database_dialog(
+                                                &default_path,
+                                                "Export positional filter",
+                                                "Brett filter JSON",
+                                                "*.json",
+                                                true,
+                                            ) {
+                                                match search::export_single_preset_json(&preset)
+                                                    .and_then(|json| Ok(std::fs::write(&path, json)?))
+                                                {
+                                                    Ok(()) => {
+                                                        self.pos_search_status = format!(
+                                                            "Exported filter '{}' to {}.",
+                                                            preset.name,
+                                                            path.display()
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        self.pos_search_status = format!(
+                                                            "Could not export filter: {err:#}"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                has_pattern,
+                                                egui::Button::new("Copy JSON").small(),
+                                            )
+                                            .on_hover_text(
+                                                "Copy this filter's JSON to the clipboard so you can paste it directly into a GitHub issue or feedback form",
+                                            )
+                                            .clicked()
+                                        {
+                                            let preset = self.current_board_pattern_preset(
+                                                "Untitled position filter",
+                                            );
+                                            match search::export_single_preset_json(&preset) {
+                                                Ok(json) => {
+                                                    ui.ctx().copy_text(json);
+                                                    self.pos_search_status = format!(
+                                                        "Copied filter '{}' JSON to clipboard — paste it into a GitHub issue to share!",
+                                                        preset.name
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    self.pos_search_status = format!(
+                                                        "Could not copy filter JSON: {err:#}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if ui
+                                            .small_button("Import JSON…")
+                                            .on_hover_text(
+                                                "Import one or more shared positional filters from a .json file",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.import_custom_presets_dialog(true);
                                         }
                                     });
                                 });
@@ -38848,9 +39091,9 @@ impl App {
                         }
                     });
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
                     if running {
                         if ui.button("Cancel").clicked() {
                             cancel_search = true;
@@ -38892,72 +39135,76 @@ impl App {
                         ui.label(RichText::new(&self.pos_search_status).small().weak());
                     }
                 });
-                if !self.pos_search_hits.is_empty() {
-                    let is_endgame = self.pos_search_query.endgame.is_some();
-                    let structure_side_label = match self
-                        .pos_search_query
-                        .structure
-                        .map(|preset| preset.primary_side())
-                    {
-                        Some(Color::White) => "Structure side (White)",
-                        Some(Color::Black) => "Structure side (Black)",
-                        None => "Structure side",
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("View games from:").small().strong());
-                        for (persp, label) in [
-                            (search::SearchBoardPerspective::StructureSide, structure_side_label),
-                            (search::SearchBoardPerspective::OpponentSide, "Opponent side"),
-                            (search::SearchBoardPerspective::FixedWhite, "Fixed White"),
-                        ] {
-                            ui.selectable_value(&mut self.pos_search_perspective, persp, label);
-                        }
-                        ui.separator();
-                        if ui
-                            .button("Load into Games list")
-                            .on_hover_text("Open these search hits in a new shelf database tab")
-                            .clicked()
-                        {
-                            load_hits_into_list = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.active_db_is_read_only(),
-                                egui::Button::new("Append to current DB"),
-                            )
-                            .on_hover_text("Append non-duplicate search hits to the active database")
-                            .clicked()
-                        {
-                            append_hits_to_db = true;
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Sort results:").small().strong());
-                        for sort in search::PositionHitSort::ALL {
-                            let label = match (sort, is_endgame) {
-                                (search::PositionHitSort::StructureEloDesc, true) => {
-                                    "Featured side Elo ↓"
-                                }
-                                (search::PositionHitSort::StructureEloDesc, false) => {
-                                    "Structure holder Elo ↓"
-                                }
-                                _ => sort.label(),
-                            };
-                            if ui
-                                .selectable_label(self.pos_search_sort == sort, label)
-                                .clicked()
-                            {
-                                self.pos_search_sort = sort;
-                                search::sort_position_hits(&mut self.pos_search_hits, sort);
-                            }
-                        }
-                    });
+        if !self.pos_search_hits.is_empty() {
+            let is_endgame = self.pos_search_query.endgame.is_some();
+            let structure_side_label = match self
+                .pos_search_query
+                .structure
+                .map(|preset| preset.primary_side())
+            {
+                Some(Color::White) => "Structure side (White)",
+                Some(Color::Black) => "Structure side (Black)",
+                None => "Structure side",
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("View games from:").small().strong());
+                for (persp, label) in [
+                    (
+                        search::SearchBoardPerspective::StructureSide,
+                        structure_side_label,
+                    ),
+                    (
+                        search::SearchBoardPerspective::OpponentSide,
+                        "Opponent side",
+                    ),
+                    (search::SearchBoardPerspective::FixedWhite, "Fixed White"),
+                ] {
+                    ui.selectable_value(&mut self.pos_search_perspective, persp, label);
                 }
-
                 ui.separator();
-                let hit_count = self.pos_search_hits.len();
-                let mut pos_hit_medal: Option<(usize, MedalMenuAction)> = None;
-                egui::ScrollArea::vertical()
+                if ui
+                    .button("Load into Games list")
+                    .on_hover_text("Open these search hits in a new shelf database tab")
+                    .clicked()
+                {
+                    load_hits_into_list = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.active_db_is_read_only(),
+                        egui::Button::new("Append to current DB"),
+                    )
+                    .on_hover_text("Append non-duplicate search hits to the active database")
+                    .clicked()
+                {
+                    append_hits_to_db = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Sort results:").small().strong());
+                for sort in search::PositionHitSort::ALL {
+                    let label = match (sort, is_endgame) {
+                        (search::PositionHitSort::StructureEloDesc, true) => "Featured side Elo ↓",
+                        (search::PositionHitSort::StructureEloDesc, false) => {
+                            "Structure holder Elo ↓"
+                        }
+                        _ => sort.label(),
+                    };
+                    if ui
+                        .selectable_label(self.pos_search_sort == sort, label)
+                        .clicked()
+                    {
+                        self.pos_search_sort = sort;
+                        search::sort_position_hits(&mut self.pos_search_hits, sort);
+                    }
+                }
+            });
+        }
+
+        ui.separator();
+        let hit_count = self.pos_search_hits.len();
+        let mut pos_hit_medal: Option<(usize, MedalMenuAction)> = None;
+        egui::ScrollArea::vertical()
                     .id_salt("pos-search-hits")
                     .max_height(190.0)
                     .show_rows(ui, 22.0, hit_count, |ui, range| {
@@ -39009,22 +39256,20 @@ impl App {
                             });
                         }
                     });
-                if let Some((idx, action)) = pos_hit_medal
-                    && let Some(hit) = self.pos_search_hits.get_mut(idx)
-                {
-                    let game_index = hit.game_index;
-                    hit.medals = Self::apply_medal_mask(hit.medals, action);
-                    let target_matches_active = self
-                        .pos_search_target_lib
-                        .as_ref()
-                        .zip(self.library.as_ref())
-                        .is_some_and(|(a, b)| same_path(a.path(), b.path()));
-                    if target_matches_active
-                        && let Some(slot_id) = self.session.source_slot(game_index)
-                    {
-                        self.apply_medal_toggle_to_slots(&[slot_id], action);
-                    }
-                }
+        if let Some((idx, action)) = pos_hit_medal
+            && let Some(hit) = self.pos_search_hits.get_mut(idx)
+        {
+            let game_index = hit.game_index;
+            hit.medals = Self::apply_medal_mask(hit.medals, action);
+            let target_matches_active = self
+                .pos_search_target_lib
+                .as_ref()
+                .zip(self.library.as_ref())
+                .is_some_and(|(a, b)| same_path(a.path(), b.path()));
+            if target_matches_active && let Some(slot_id) = self.session.source_slot(game_index) {
+                self.apply_medal_toggle_to_slots(&[slot_id], action);
+            }
+        }
         let resolved_hover = hovered_hit.and_then(|hit_idx| {
             let hit = self.pos_search_hits.get(hit_idx)?.clone();
             let browse_id = format!("pos-hit:{}:{}", hit.game_index, hit.matched_ply);
@@ -39060,7 +39305,9 @@ impl App {
     }
 
     fn finish_position_search_frame(&mut self, ctx: &egui::Context, act: PosSearchFrameActions) {
-        if act.cancel_search && let Some(cancel) = &self.pos_search_cancel {
+        if act.cancel_search
+            && let Some(cancel) = &self.pos_search_cancel
+        {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             self.pos_search_status = "Cancelling search…".to_string();
         }
@@ -39224,7 +39471,7 @@ impl App {
                     self.session_revision = self.session_revision.wrapping_add(1);
                     self.games_filter_cache = None;
                     self.player_profile_sorted_games = None;
-        self.clear_tournament_ui_state();
+                    self.clear_tournament_ui_state();
                     if self.active_db_is_my_games()
                         && !self.active_db_is_read_only()
                         && self.session.len() <= 10_000
@@ -39245,7 +39492,7 @@ impl App {
                 if position < self.prep_merged_games.len() {
                     self.prep_merged_games.remove(position);
                     self.player_profile_sorted_games = None;
-        self.clear_tournament_ui_state();
+                    self.clear_tournament_ui_state();
                     if let Some(prep) = &self.prep {
                         self.player_book = Some(PlayerBook::from_merged_games(
                             prep.player_key.clone(),
@@ -40847,7 +41094,8 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("A native Linux chess preparation workspace.");
+                ui.label(RichText::new(format!("Brett v{}", env!("CARGO_PKG_VERSION"))).strong());
+                ui.label("A native chess preparation workspace and database suite.");
                 ui.add_space(6.0);
                 ui.label("Piece set: cburnett by Colin M. L. Burnett, CC BY-SA 3.0.");
                 ui.label("Rules and SAN: cozy-chess. PGN: Brett's own streaming parser.");
@@ -40861,9 +41109,33 @@ impl App {
                 );
                 ui.label("Chess symbols: DejaVu Sans, Bitstream Vera / public-domain licence.");
                 ui.add_space(6.0);
-                if ui.button("Close").clicked() {
-                    self.show_about = false;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Copy system info")
+                        .on_hover_text("Copy Brett version & OS info for bug reports")
+                        .clicked()
+                    {
+                        let base = format!(
+                            "Brett v{} | OS: {} ({})",
+                            env!("CARGO_PKG_VERSION"),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                        );
+                        let info = if cfg!(target_os = "linux") {
+                            let de = std::env::var("XDG_CURRENT_DESKTOP")
+                                .unwrap_or_else(|_| "unknown".to_string());
+                            let session = std::env::var("XDG_SESSION_TYPE")
+                                .unwrap_or_else(|_| "unknown".to_string());
+                            format!("{base} | Desktop: {de} ({session})")
+                        } else {
+                            base
+                        };
+                        ctx.copy_text(info);
+                    }
+                    if ui.button("Close").clicked() {
+                        self.show_about = false;
+                    }
+                });
             });
     }
 
@@ -41163,9 +41435,9 @@ impl eframe::App for App {
                 || self.league_download_rx.is_some()
                 || self.account_finder_rx.is_some()
                 || self.pos_search_rx.is_some())
-            {
-                ctx.request_repaint_after(Duration::from_millis(150));
-            }
+        {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
         if self.hub_open
             && (self.league_dir_rx.is_some()
                 || self.league_detail_rx.is_some()
@@ -41743,14 +42015,7 @@ fn is_supported_save_variant(raw: &str) -> bool {
         || lower.contains("fischer")
         || matches!(
             lower.as_str(),
-            "standard"
-                | "chess"
-                | "normal"
-                | "classical"
-                | "classic"
-                | "from position"
-                | "?"
-                | "-"
+            "standard" | "chess" | "normal" | "classical" | "classic" | "from position" | "?" | "-"
         )
 }
 
@@ -42063,7 +42328,10 @@ fn player_strip(
         team_job.wrap.break_anywhere = true;
         let team_clip = Rect::from_min_max(
             pos2(after_flag_x, rect.top()),
-            pos2((base_right_limit - 2.0).max(after_flag_x + 4.0), rect.bottom()),
+            pos2(
+                (base_right_limit - 2.0).max(after_flag_x + 4.0),
+                rect.bottom(),
+            ),
         );
         let team_painter = ui.painter_at(team_clip);
         let team_galley = team_painter.layout_job(team_job);
@@ -42113,9 +42381,10 @@ fn player_strip(
                 }
             })
             .unwrap_or_else(|| "--:--".to_string());
-        let raw_frac = player.clock.zip(player.initial_clock_centis).and_then(|(clk, init)| {
-            (init > 0).then(|| (clk.centis as f32 / init as f32).max(0.0))
-        });
+        let raw_frac = player
+            .clock
+            .zip(player.initial_clock_centis)
+            .and_then(|(clk, init)| (init > 0).then(|| (clk.centis as f32 / init as f32).max(0.0)));
         let bar_frac = raw_frac.map(|f| f.clamp(0.0, 1.0));
         #[derive(Clone, Copy)]
         enum TimeSeverity {
@@ -42170,10 +42439,7 @@ fn player_strip(
         let pill_w = clock_galley.size().x + 14.0 + dot_w;
         let pill_h = 26.0;
         let pill_rect = egui::Rect::from_min_size(
-            pos2(
-                rect.right() - pill_w - 4.0,
-                rect.center().y - pill_h / 2.0,
-            ),
+            pos2(rect.right() - pill_w - 4.0, rect.center().y - pill_h / 2.0),
             vec2(pill_w, pill_h),
         );
         painter.rect_filled(pill_rect, 4.0, pill_bg);
@@ -42209,7 +42475,11 @@ fn player_strip(
                 pos2(pill_rect.left() + bar_margin, pill_rect.bottom() - 4.0),
                 pos2(pill_rect.right() - bar_margin, pill_rect.bottom() - 1.5),
             );
-            painter.rect_filled(track, 1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+            painter.rect_filled(
+                track,
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
             let fill_w = (track.width() * f).max(if f > 0.0 { 2.0 } else { 0.0 });
             if fill_w > 0.0 {
                 let fill_rect = Rect::from_min_size(track.min, vec2(fill_w, track.height()));
@@ -42224,7 +42494,11 @@ fn player_strip(
         let clock_resp = ui.interact(pill_rect, response.id.with("clock"), Sense::hover());
         if let Some(clk) = player.clock {
             let tip = match (raw_frac, player.clock_ticking) {
-                (Some(f), true) => format!("{} ({:.0}% of start time) · Clock ticking", clk.display(), f * 100.0),
+                (Some(f), true) => format!(
+                    "{} ({:.0}% of start time) · Clock ticking",
+                    clk.display(),
+                    f * 100.0
+                ),
                 (Some(f), false) => format!("{} ({:.0}% of start time)", clk.display(), f * 100.0),
                 (None, true) => format!("{} · Clock ticking", clk.display()),
                 (None, false) => clk.display(),
@@ -42644,11 +42918,9 @@ fn move_review_nag(mov: &review::MoveReview) -> Option<u8> {
         Quality::Inaccuracy => Some(6), // ?!
         Quality::Mistake => Some(2),    // ?
         Quality::Blunder => Some(4),    // ??
-        Quality::Best
-        | Quality::Excellent
-        | Quality::Good
-        | Quality::Forced
-        | Quality::Unknown => None,
+        Quality::Best | Quality::Excellent | Quality::Good | Quality::Forced | Quality::Unknown => {
+            None
+        }
     }
 }
 
@@ -42878,9 +43150,7 @@ fn review_graph(
             let Some(dt) = mov.move_time_secs else {
                 continue;
             };
-            let pos_idx = review
-                .position_index_for_node(mov.node)
-                .unwrap_or(idx + 1);
+            let pos_idx = review.position_index_for_node(mov.node).unwrap_or(idx + 1);
             let x = rect.left() + 8.0 + (pos_idx as f32 / denominator) * (rect.width() - 16.0);
             let frac = (dt / max_dt).clamp(0.06, 1.0) as f32;
             let bar_h = frac * (clock_h - 10.0);
@@ -42905,7 +43175,10 @@ fn review_graph(
         let cur_x =
             eval_rect.left() + 8.0 + (cur_idx as f32 / denominator) * (eval_rect.width() - 16.0);
         painter.line_segment(
-            [pos2(cur_x, rect.top() + 3.0), pos2(cur_x, rect.bottom() - 3.0)],
+            [
+                pos2(cur_x, rect.top() + 3.0),
+                pos2(cur_x, rect.bottom() - 3.0),
+            ],
             Stroke::new(1.5, SELECT_ACCENT),
         );
         if let Some(&(_, cur_cp)) = points.iter().find(|&&(i, _)| i == cur_idx) {
@@ -42937,7 +43210,11 @@ fn review_graph(
                 pos2(eval_rect.right() - g.size().x - 14.0, eval_rect.top() + 3.0),
                 vec2(g.size().x + 8.0, g.size().y + 2.0),
             );
-            painter.rect_filled(bg_rect, 3.0, Color32::from_rgba_unmultiplied(0x11, 0x13, 0x17, 210));
+            painter.rect_filled(
+                bg_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(0x11, 0x13, 0x17, 210),
+            );
             painter.galley(pos2(bg_rect.left() + 4.0, bg_rect.top() + 1.0), g, TEXT);
         }
     }
@@ -42977,8 +43254,7 @@ fn review_graph(
     if let Some(hnode) = ptr_hover_node.or(external_hover_node)
         && let Some(h_idx) = review.position_index_for_node(hnode)
     {
-        let hx =
-            eval_rect.left() + 8.0 + (h_idx as f32 / denominator) * (eval_rect.width() - 16.0);
+        let hx = eval_rect.left() + 8.0 + (h_idx as f32 / denominator) * (eval_rect.width() - 16.0);
         painter.line_segment(
             [pos2(hx, rect.top() + 3.0), pos2(hx, rect.bottom() - 3.0)],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 150)),
@@ -43253,7 +43529,9 @@ fn game_tags_card(
                                 if has_native_report
                                     && ui
                                         .small_button("📖 Report")
-                                        .on_hover_text("Open native ChessBase tournament report / table")
+                                        .on_hover_text(
+                                            "Open native ChessBase tournament report / table",
+                                        )
                                         .clicked()
                                 {
                                     *report_clicked = true;
@@ -44045,9 +44323,17 @@ fn paint_game_row_medals(ui: &Ui, rect: Rect, mask: u16, has_badge: bool) {
         pos2(right_x, rect.top() + 18.0),
     );
     painter.rect_filled(pill_rect, 3.0, Color32::from_rgb(0x14, 0x17, 0x1C));
-    painter.rect_stroke(pill_rect, 3.0, Stroke::new(1.0, fg.linear_multiply(0.65)), StrokeKind::Inside);
+    painter.rect_stroke(
+        pill_rect,
+        3.0,
+        Stroke::new(1.0, fg.linear_multiply(0.65)),
+        StrokeKind::Inside,
+    );
     painter.galley(
-        pos2(pill_rect.left() + 4.0, pill_rect.center().y - galley.size().y * 0.5),
+        pos2(
+            pill_rect.left() + 4.0,
+            pill_rect.center().y - galley.size().y * 0.5,
+        ),
         galley,
         fg,
     );
@@ -44058,7 +44344,10 @@ fn medals_context_submenu(ui: &mut Ui, current_mask: u16) -> Option<MedalMenuAct
     let header = if current_mask == 0 {
         "Flags & Medals ▸".to_string()
     } else {
-        format!("Flags & Medals ({}) ▸", db_medals::format_short(current_mask))
+        format!(
+            "Flags & Medals ({}) ▸",
+            db_medals::format_short(current_mask)
+        )
     };
     ui.menu_button(header, |ui| {
         ui.set_min_width(220.0);
@@ -44117,7 +44406,9 @@ fn game_flags_section(
                 )
                 .frame(false),
             )
-            .on_hover_text("Expand or collapse game classification flags (ChessBase-compatible Medals)")
+            .on_hover_text(
+                "Expand or collapse game classification flags (ChessBase-compatible Medals)",
+            )
             .clicked()
         {
             *expanded = !*expanded;
@@ -44134,7 +44425,10 @@ fn game_flags_section(
                 let resp = ui
                     .add(
                         egui::Button::new(
-                            RichText::new(format!("[{code}]")).monospace().small().color(col),
+                            RichText::new(format!("[{code}]"))
+                                .monospace()
+                                .small()
+                                .color(col),
                         )
                         .fill(Color32::from_rgb(0x14, 0x17, 0x1C))
                         .stroke(Stroke::new(1.0, col.linear_multiply(0.7))),
@@ -44187,10 +44481,7 @@ fn game_flags_section(
                         } else {
                             PANEL
                         })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if active { col } else { BORDER },
-                        ));
+                        .stroke(Stroke::new(1.0, if active { col } else { BORDER }));
                     let resp = ui.add_enabled(editable, btn);
                     if resp.clicked() {
                         action = Some(MedalMenuAction::Toggle(bit));
@@ -50295,7 +50586,10 @@ mod tests {
         app.goto(3); // after 2. Nf3, no eval at node 3: must return None rather than stale book/ancestor score
         let (eval, computing) = app.current_board_eval_with_hold();
         assert!(!computing);
-        assert_eq!(eval, None, "un-evaluated ply must return None for neutral grey bar");
+        assert_eq!(
+            eval, None,
+            "un-evaluated ply must return None for neutral grey bar"
+        );
         app.goto(1);
         let (direct_eval, _) = app.current_board_eval_with_hold();
         assert_eq!(direct_eval.unwrap().score, crate::eval::WhiteScore::Cp(35));
@@ -52054,8 +52348,11 @@ mod tests {
         app.cached_analyses_pos = Some(key0);
         app.cached_analyses = vec![crate::analysis_cache::CachedAnalysis {
             pos_hash: key0,
-            fen: Fen::from_position(&app.current.as_ref().unwrap().nodes[0].pos, EnPassantMode::Legal)
-                .to_string(),
+            fen: Fen::from_position(
+                &app.current.as_ref().unwrap().nodes[0].pos,
+                EnPassantMode::Legal,
+            )
+            .to_string(),
             engine_family: crate::analysis_cache::EngineFamily::Stockfish,
             engine_name: "Stockfish".to_string(),
             multipv: 1,
@@ -52106,8 +52403,8 @@ mod tests {
         let mut all_nodes = vec![0usize];
         all_nodes.extend_from_slice(&mainline);
         for (i, &node_idx) in all_nodes.iter().enumerate() {
-            let fen = Fen::from_position(&game.nodes[node_idx].pos, EnPassantMode::Legal)
-                .to_string();
+            let fen =
+                Fen::from_position(&game.nodes[node_idx].pos, EnPassantMode::Legal).to_string();
             let score = match i {
                 0..=3 => Score::Cp(20),
                 _ => Score::Cp(600), // White is +6.00 after 2... Ke7!
@@ -52204,7 +52501,10 @@ mod tests {
         // Navigate A -> B -> A without making a fresh edit after returning to A
         app.select_slot(slot_b);
         app.select_slot(slot_a);
-        assert!(app.dirty, "revisiting edited game A must retain dirty state");
+        assert!(
+            app.dirty,
+            "revisiting edited game A must retain dirty state"
+        );
 
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -54737,16 +55037,7 @@ mod tests {
                 initial_clock_centis: None,
                 color: Color::White,
             };
-            let _ = player_strip(
-                ui,
-                560.0,
-                &badge,
-                true,
-                None,
-                PhotoSize::Small,
-                None,
-                None,
-            );
+            let _ = player_strip(ui, 560.0, &badge, true, None, PhotoSize::Small, None, None);
             strip_rect = ui.min_rect();
         });
         output.textures_delta.clear();
@@ -54774,7 +55065,10 @@ mod tests {
         let loaded = DisplayPrefs::from_json(&app.display_prefs().to_json());
         assert!(loaded.show_annotations);
         assert!(!loaded.show_pgn_tags);
-        assert_eq!(loaded.review_preset, crate::settings::ReviewPreset::Thorough);
+        assert_eq!(
+            loaded.review_preset,
+            crate::settings::ReviewPreset::Thorough
+        );
         assert_eq!(
             loaded.review_engine_preset,
             Some(crate::settings::EnginePreset::Light)
@@ -56064,8 +56358,10 @@ mod tests {
         );
 
         // Once elapsed exceeds delay, dwell activates cleanly.
-        app.hover_game_pending =
-            Some(("session:2".to_string(), Instant::now() - Duration::from_millis(600)));
+        app.hover_game_pending = Some((
+            "session:2".to_string(),
+            Instant::now() - Duration::from_millis(600),
+        ));
         assert!(app.hover_dwell_ready(&ctx, "session:2", false));
 
         // Secondary viewport dwell state is isolated from root hover state.
