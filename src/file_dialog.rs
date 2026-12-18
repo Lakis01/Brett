@@ -1,0 +1,71 @@
+use std::path::{Path, PathBuf};
+
+use rfd::FileDialog;
+
+pub fn open_file_dialog_ex(
+    title: &str,
+    initial_dir: Option<&Path>,
+    filters: &[(&str, &[&str])],
+) -> Option<PathBuf> {
+    use rfd::FileDialog;
+
+    let mut fd = FileDialog::new();
+    fd = fd.set_title(title);
+    if let Some(initial_dir) = initial_dir {
+        fd = fd.set_directory(&initial_dir);
+    }
+    for (name, rule) in filters {
+        fd = fd.add_filter(*name, rule);
+    }
+    fd.pick_file()
+}
+
+pub fn open_dialog(initial_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+    open_file_dialog_ex(
+        "Open",
+        initial_dir,
+        &[
+            ("Chess databases", &["pgn", "si4", "si3", "cbh", "2cbh"]),
+            ("PGN files", &["pgn", "PGN"]),
+            ("SCID databases", &["si4", "si3"]),
+            ("ChessBase databases", &["cbh", "CBH", "2cbh", "2CBH"]),
+            ("Any", &["*"]),
+        ],
+    )
+}
+
+pub fn open_file_dlg_single_filter(
+    title: &str,
+    initial: Option<&Path>,
+    filter_name: &str,
+    filter: &[&str],
+) -> Option<PathBuf> {
+    open_file_dialog_ex(title, initial, &[(filter_name, filter)])
+}
+
+pub fn open_file_dialog_any(title: &str) -> Option<PathBuf> {
+    open_file_dialog_ex(title, None, &[])
+}
+
+pub fn save_file_dialog(
+    title: &str,
+    path: Option<&Path>,
+    filters: &[(&str, &[&str])],
+) -> Option<PathBuf> {
+    let mut fd = FileDialog::new();
+    fd = fd.set_title(title);
+    if let Some(path) = path {
+        if let Some(filename) = path.file_name() {
+            if let Some(filename) = filename.to_str() {
+                fd = fd.set_file_name(filename);
+            }
+        }
+        if let Some(parent) = path.parent() {
+            fd = fd.set_directory(parent);
+        }
+    }
+    for (fname, frule) in filters {
+        fd = fd.add_filter(*fname, frule);
+    }
+    fd.save_file()
+}

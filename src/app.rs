@@ -25,6 +25,7 @@ use crate::domain::{self, Clock, Game, Shape, Token};
 use crate::engine::{EngineEvent, EngineHandle, EngineInfo, EngineOptions, Score, SearchLimit};
 use crate::eval::{self, BoardEval};
 use crate::fide;
+use crate::file_dialog::*;
 use crate::flags;
 use crate::league_import::{
     self, DiscoveredPgnLink, DsbDirectory, DsbLeaguePgn, LeaguePortal, LeagueRosterIndex,
@@ -6622,7 +6623,7 @@ impl App {
             .unwrap_or(self.default_database_format);
         let default = self.default_database_save_path(format);
         match save_database_as_native_dialog(format, &default) {
-            NativeSaveDialogResult::Selected(mut path) => {
+            Option::Some(mut path) => {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     let lower = ext.to_ascii_lowercase();
                     if matches!(
@@ -6659,11 +6660,8 @@ impl App {
                 }
                 self.start_format_save(chosen_format, Some(path), close_after);
             }
-            NativeSaveDialogResult::Cancelled => {
-                self.status = "Save cancelled.".to_string();
-            }
-            NativeSaveDialogResult::Unavailable => {
-                self.open_save_database_dialog(true, close_after, format);
+            Option::None => {
+                self.status = "Nothing saved.".to_string();
             }
         }
     }
@@ -8767,22 +8765,25 @@ impl App {
         if choose_book {
             let initial = self.last_database_dir.clone();
             self.spawn_file_dialog(FileDialogTarget::ReferenceSetupBook, move || {
-                open_file_dialog(
+                open_file_dlg_single_filter(
                     "Choose default opening book",
                     initial.as_deref(),
                     "Opening books",
-                    "*.bin *.BIN *.ctg *.CTG *.abk *.ABK *.bkt *.BKT",
+                    &["bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"],
                 )
             });
         }
         if choose_ref {
             let initial = self.last_database_dir.clone();
             self.spawn_file_dialog(FileDialogTarget::ReferenceSetupDb, move || {
-                open_file_dialog(
+                open_file_dlg_single_filter(
                     "Choose default reference database",
                     initial.as_deref(),
                     "Reference databases",
-                    "*.2cbh *.2CBH *.cbh *.CBH *.si4 *.SI4 *.pgn *.PGN *.bin *.BIN *.ctg *.CTG *.abk *.ABK *.bkt *.BKT",
+                    &[
+                        "2cbh", "2CBH", "cbh", "CBH", "si4", "SI4", "pgn", "PGN", "bin", "BIN",
+                        "ctg", "CTG", "abk", "ABK", "bkt", "BKT",
+                    ],
                 )
             });
         }
@@ -22186,11 +22187,15 @@ impl App {
             self.spawn_file_dialog(
                 FileDialogTarget::PlayerPortrait(player.name.clone()),
                 || {
-                    open_file_dialog(
+                    open_file_dlg_single_filter(
                         "Choose player portrait",
                         None,
-                        "Images | *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP *.gif *.GIF *.bmp *.BMP",
-                        "*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP *.gif *.GIF *.bmp *.BMP",
+                        "Images",
+                        &[
+                            "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif",
+                            "GIF", "bmp", "BMP", "*.png", "PNG", "jpg", "JPG", "jpeg", "JPEG",
+                            "webp", "WEBP", "gif", "GIF", "bmp", "BMP",
+                        ],
                     )
                 },
             );
@@ -28371,11 +28376,11 @@ impl App {
                     if ui.small_button("Choose…").clicked() {
                         let initial = self.last_database_dir.clone();
                         self.spawn_file_dialog(FileDialogTarget::PrepReference, move || {
-                            open_file_dialog(
+                            open_file_dlg_single_filter(
                                 "Choose reference database or book",
                                 initial.as_deref(),
                                 "Reference databases and opening books",
-                                "*.2cbh *.2CBH *.cbh *.CBH *.si4 *.SI4 *.pgn *.PGN *.bin *.BIN *.ctg *.CTG *.abk *.ABK *.bkt *.BKT",
+                                &["*.2cbh", "2CBH", "cbh", "CBH", "si4", "SI4", "pgn", "PGN", "bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"]
                             )
                         });
                     }
@@ -36510,11 +36515,11 @@ impl App {
     }
 
     fn import_custom_presets_dialog(&mut self, load_first_into_editor: bool) {
-        let Some(path) = open_file_dialog(
+        let Some(path) = open_file_dlg_single_filter(
             "Import positional filter(s)",
             Some(&documents_path()),
             "Brett filter JSON",
-            "*.json",
+            &["json"],
         ) else {
             return;
         };
@@ -37578,12 +37583,11 @@ impl App {
                                 {
                                     let default_path =
                                         documents_path().join("brett-custom-filters.json");
-                                    if let Some(path) = save_database_dialog(
-                                        &default_path,
+                                    if let Some(path) = save_file_dialog(
                                         "Export all custom positional filters",
-                                        "Brett filter JSON",
-                                        "*.json",
-                                        true,
+                                        Some(&default_path),
+                                        &[("Brett filter JSON",
+                                        &["*.json"])],
                                     ) {
                                         match search::export_presets_json(
                                             &self.pos_search_custom_presets,
@@ -38732,12 +38736,11 @@ impl App {
                                             let default_path = documents_path().join(
                                                 search::sanitize_preset_filename(&preset.name),
                                             );
-                                            if let Some(path) = save_database_dialog(
-                                                &default_path,
+                                            if let Some(path) = save_file_dialog(
                                                 "Export positional filter",
-                                                "Brett filter JSON",
-                                                "*.json",
-                                                true,
+                                                Some(&default_path),
+                                                &[("Brett filter JSON",
+                                                &["*.json"])]
                                             ) {
                                                 match search::export_single_preset_json(&preset)
                                                     .and_then(|json| Ok(std::fs::write(&path, json)?))
@@ -40555,12 +40558,11 @@ impl App {
                                                 {
                                                     let default_path = documents_path()
                                                         .join("brett_analysis_backup.db");
-                                                    if let Some(target) = save_database_dialog(
-                                                        &default_path,
+                                                    if let Some(target) = save_file_dialog(
                                                         "Export Analysis Cache",
-                                                        "SQLite database",
-                                                        "*.db",
-                                                        true,
+                                                        Some(&default_path),
+                                                        &[("SQLite database",
+                                                        &["db"],)]
                                                     ) {
                                                         match cache.export_to(&target) {
                                                             Ok(()) => {
@@ -40585,11 +40587,11 @@ impl App {
                                                     self.spawn_file_dialog(
                                                         FileDialogTarget::ImportAnalysisCache,
                                                         || {
-                                                            open_file_dialog(
+                                                            open_file_dlg_single_filter(
                                                                 "Import Analysis Cache",
                                                                 None,
                                                                 "SQLite database",
-                                                                "*.db",
+                                                                &["db"],
                                                             )
                                                         },
                                                     );
@@ -40964,12 +40966,10 @@ impl App {
         }
         if export_settings {
             let default_path = documents_path().join("brett_settings.json");
-            if let Some(target) = save_database_dialog(
-                &default_path,
+            if let Some(target) = save_file_dialog(
                 "Export All Settings",
-                "JSON settings bundle",
-                "*.json",
-                true,
+                Some(&default_path),
+                &[("JSON settings bundle", &["*.json"])],
             ) {
                 match crate::settings::SettingsBundle::current().export_to_file(&target) {
                     Ok(()) => {
@@ -40984,11 +40984,11 @@ impl App {
         }
         if import_settings {
             self.spawn_file_dialog(FileDialogTarget::ImportSettings, || {
-                open_file_dialog(
+                open_file_dlg_single_filter(
                     "Import Settings Bundle",
                     None,
                     "JSON settings bundle",
-                    "*.json",
+                    &["json"],
                 )
             });
         }
@@ -41253,12 +41253,11 @@ impl App {
                             .clicked()
                     {
                         let default_path = documents_path().join("brett_analysis_backup.db");
-                        if let Some(target) = save_database_dialog(
-                            &default_path,
+                        if let Some(target) = save_file_dialog(
                             "Export Analysis Cache Backup",
-                            "SQLite database",
-                            "*.db",
-                            true,
+                            Some(&default_path,),
+                            &[("SQLite database",
+                            &["*.db"],)]
                         ) {
                             match cache.export_to(&target) {
                                 Ok(()) => {
@@ -49172,39 +49171,9 @@ fn opening_tree_table(
 
 /// Native executable picker for an arbitrary UCI engine.
 fn open_engine_dialog() -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
-    let dialogs: [(&str, &[&str]); 2] = [
-        (
-            "zenity",
-            &[
-                "--file-selection",
-                "--title=Select UCI engine",
-                "--file-filter=All files | *",
-            ],
-        ),
-        ("kdialog", &["--getopenfilename", ".", "*|All files"]),
-    ];
-
-    for (program, args) in dialogs {
-        match Command::new(program).args(args).output() {
-            Ok(out) if out.status.success() => {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
-            }
-            Ok(_) => return None,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        }
-    }
-
-    None
+    open_file_dialog_any("Select UCI engine executable")
 }
 
-/// Native file dialog. Prefers zenity/kdialog (both common on Linux desktops)
-/// and returns `None` when no dialog is available or the user cancels.
-/// The first priority name is the user's own name. It is labelled **You** in
-/// the player list.
 fn top_priority_player_key(names: &[String]) -> Option<String> {
     names.first().and_then(|name| {
         let (_, clean) = players::parse_player_alias(name);
@@ -49492,51 +49461,6 @@ fn download_and_unpack_correspondence(
     ctx.request_repaint();
 }
 
-fn open_dialog(initial_dir: Option<&Path>) -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
-    let mut zenity = vec![
-        "--file-selection".to_string(),
-        "--title=Open chess database".to_string(),
-        "--file-filter=Chess databases | *.pgn *.PGN *.si4 *.si3 *.cbh *.CBH *.2cbh *.2CBH"
-            .to_string(),
-        "--file-filter=PGN files | *.pgn *.PGN".to_string(),
-        "--file-filter=SCID databases | *.si4 *.si3".to_string(),
-        "--file-filter=ChessBase databases | *.cbh *.CBH *.2cbh *.2CBH".to_string(),
-        "--file-filter=All files | *".to_string(),
-    ];
-    if let Some(dir) = initial_dir.filter(|path| path.is_dir()) {
-        zenity.push(format!("--filename={}", dir.display()));
-    }
-    match Command::new("zenity").args(&zenity).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
-        }
-        // The dialog ran but the user cancelled it.
-        Ok(_) => return None,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-
-    let start = initial_dir
-        .filter(|path| path.is_dir())
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| ".".to_string());
-    let kdialog = [
-        "--getopenfilename",
-        start.as_str(),
-        "*.pgn *.PGN *.si4 *.si3 *.cbh *.CBH *.2cbh *.2CBH|Chess databases",
-    ];
-    match Command::new("kdialog").args(kdialog).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!path.is_empty()).then(|| std::path::PathBuf::from(path))
-        }
-        _ => None,
-    }
-}
-
 fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -49558,114 +49482,42 @@ fn is_book_file(path: &Path) -> bool {
 }
 
 fn open_book_dialog(initial_dir: Option<&Path>) -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
-    let mut zenity = vec![
-        "--file-selection".to_string(),
-        "--title=Open opening book".to_string(),
-        "--file-filter=Opening books | *.bin *.BIN *.ctg *.CTG *.abk *.ABK *.bkt *.BKT".to_string(),
-        "--file-filter=Polyglot books (*.bin) | *.bin *.BIN".to_string(),
-        "--file-filter=ChessBase books (*.ctg) | *.ctg *.CTG".to_string(),
-        "--file-filter=Arena books (*.abk) | *.abk *.ABK".to_string(),
-        "--file-filter=All files | *".to_string(),
-    ];
-    if let Some(dir) = initial_dir.filter(|path| path.is_dir()) {
-        zenity.push(format!("--filename={}", dir.display()));
-    }
-    match Command::new("zenity").args(&zenity).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
-        }
-        Ok(_) => return None,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-
-    let start = initial_dir
-        .filter(|path| path.is_dir())
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| ".".to_string());
-    let kdialog = [
-        "--getopenfilename",
-        start.as_str(),
-        "*.bin *.BIN *.ctg *.CTG *.abk *.ABK *.bkt *.BKT|Opening books",
-    ];
-    match Command::new("kdialog").args(kdialog).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!path.is_empty()).then(|| std::path::PathBuf::from(path))
-        }
-        _ => None,
-    }
+    open_file_dialog_ex(
+        "Open opening book",
+        initial_dir,
+        &[
+            (
+                "Opening books",
+                &["bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"],
+            ),
+            ("Polyglot books", &["bin", "BIN"]),
+            ("ChessBase books (*.ctg)", &["ctg", "CTG"]),
+            ("Arena books (*.abk)", &["abk", "ABK"]),
+        ],
+    )
 }
 
-fn open_file_dialog(
-    title: &str,
-    initial_dir: Option<&Path>,
-    filter_name: &str,
-    filter_glob: &str,
-) -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
-    let mut zenity = vec![
-        "--file-selection".to_string(),
-        format!("--title={title}"),
-        format!("--file-filter={filter_name} | {filter_glob}"),
-        "--file-filter=All files | *".to_string(),
-    ];
-    if let Some(dir) = initial_dir.filter(|path| path.is_dir()) {
-        zenity.push(format!("--filename={}", dir.display()));
-    }
-    match Command::new("zenity").args(&zenity).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
-        }
-        Ok(_) => return None,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-
-    let start = initial_dir
-        .filter(|path| path.is_dir())
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| ".".to_string());
-    let filter = format!("{filter_glob}|{filter_name}");
-    let kdialog = ["--getopenfilename", start.as_str(), filter.as_str()];
-    match Command::new("kdialog").args(kdialog).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!path.is_empty()).then(|| std::path::PathBuf::from(path))
-        }
-        _ => None,
-    }
-}
-
-/// Native Save As dialog for one database format. SCID and classic CBH
-/// overwrite confirmation is handled in-app because their companion files
-/// must be replaced together.
+/// Native Save As dialog for one database format.
+/// Uses rfd for dialogs on every OS.
+/// It usually asks explicitly to avoid overwriting
+/// existing files.
 fn save_format_dialog(
     format: DatabaseFormat,
     default_path: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    save_database_dialog(
-        default_path,
+    save_file_dialog(
         &format!("Save database as {}", format.short_label()),
-        format.filter_name(),
-        &format!("*.{}", format.extension()),
-        format == DatabaseFormat::Pgn,
+        Some(default_path),
+        &[(format.filter_name(), &[format.extension()])],
     )
 }
 
 /// Native Save As dialog for a Typst print export.
 fn save_print_dialog(default_path: &std::path::Path) -> Option<std::path::PathBuf> {
-    save_database_dialog(
-        default_path,
+    save_file_dialog(
         "Export current game as Typst",
-        "Typst source",
-        "*.typ",
-        false,
+        Some(default_path),
+        &[("Typst source", &["typ"])],
     )
 }
 
@@ -49965,132 +49817,18 @@ fn toggle_diagram(diagrams: &mut BTreeSet<usize>, node: usize) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NativeSaveDialogResult {
-    Selected(std::path::PathBuf),
-    Cancelled,
-    Unavailable,
-}
-
-fn prefer_kdialog_over_zenity() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .map(|v| v.to_ascii_uppercase().contains("KDE"))
-        .unwrap_or(false)
-}
-
-fn run_zenity_save_dialog(
-    default_path: &std::path::Path,
-    title: &str,
-    filters: &[(&str, &str)],
-    confirm_overwrite: bool,
-) -> NativeSaveDialogResult {
-    use std::process::Command;
-
-    let mut args = vec![
-        "--file-selection".to_string(),
-        "--save".to_string(),
-        format!("--title={title}"),
-        format!("--filename={}", default_path.display()),
-    ];
-    for (name, glob) in filters {
-        args.push(format!("--file-filter={name} | {glob}"));
-    }
-    args.push("--file-filter=All files | *".to_string());
-    if confirm_overwrite {
-        args.insert(2, "--confirm-overwrite".to_string());
-    }
-    match Command::new("zenity").args(&args).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout)
-                .trim_end_matches(['\r', '\n'])
-                .to_string();
-            if path.is_empty() {
-                NativeSaveDialogResult::Cancelled
-            } else {
-                NativeSaveDialogResult::Selected(std::path::PathBuf::from(path))
-            }
-        }
-        Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => {
-            NativeSaveDialogResult::Cancelled
-        }
-        _ => NativeSaveDialogResult::Unavailable,
-    }
-}
-
-fn run_kdialog_save_dialog(
-    default_path: &std::path::Path,
-    title: &str,
-    filters: &[(&str, &str)],
-) -> NativeSaveDialogResult {
-    use std::process::Command;
-
-    let default = default_path.display().to_string();
-    let mut filter_parts: Vec<String> = filters
-        .iter()
-        .map(|(name, glob)| format!("{glob}|{name}"))
-        .collect();
-    filter_parts.push("*|All files".to_string());
-    let filter = filter_parts.join("\n");
-    let args = [
-        "--title",
-        title,
-        "--getsavefilename",
-        default.as_str(),
-        filter.as_str(),
-    ];
-    match Command::new("kdialog").args(args).output() {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout)
-                .trim_end_matches(['\r', '\n'])
-                .to_string();
-            if path.is_empty() {
-                NativeSaveDialogResult::Cancelled
-            } else {
-                NativeSaveDialogResult::Selected(std::path::PathBuf::from(path))
-            }
-        }
-        Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => {
-            NativeSaveDialogResult::Cancelled
-        }
-        _ => NativeSaveDialogResult::Unavailable,
-    }
-}
-
-fn save_database_dialog_with_filters(
-    default_path: &std::path::Path,
-    title: &str,
-    filters: &[(&str, &str)],
-    confirm_overwrite: bool,
-) -> NativeSaveDialogResult {
-    if prefer_kdialog_over_zenity() {
-        match run_kdialog_save_dialog(default_path, title, filters) {
-            NativeSaveDialogResult::Unavailable => {
-                run_zenity_save_dialog(default_path, title, filters, confirm_overwrite)
-            }
-            res => res,
-        }
-    } else {
-        match run_zenity_save_dialog(default_path, title, filters, confirm_overwrite) {
-            NativeSaveDialogResult::Unavailable => {
-                run_kdialog_save_dialog(default_path, title, filters)
-            }
-            res => res,
-        }
-    }
-}
-
 fn save_database_as_native_dialog(
     default_format: DatabaseFormat,
     default_path: &std::path::Path,
-) -> NativeSaveDialogResult {
-    let mut filters: Vec<(&str, &str)> = Vec::with_capacity(DatabaseFormat::WRITABLE.len() + 1);
+) -> Option<PathBuf> {
+    let mut filters: Vec<(&str, &[&str])> = Vec::with_capacity(DatabaseFormat::WRITABLE.len() + 1);
     filters.push((
         default_format.filter_name(),
         match default_format {
-            DatabaseFormat::Pgn => "*.pgn",
-            DatabaseFormat::Scid => "*.si4",
-            DatabaseFormat::Cbh => "*.cbh",
-            DatabaseFormat::TwoCbh => "*.2cbh",
+            DatabaseFormat::Pgn => &["pgn"],
+            DatabaseFormat::Scid => &["si4"],
+            DatabaseFormat::Cbh => &["cbh"],
+            DatabaseFormat::TwoCbh => &["2cbh"],
         },
     ));
     for fmt in DatabaseFormat::WRITABLE {
@@ -50100,33 +49838,15 @@ fn save_database_as_native_dialog(
         filters.push((
             fmt.filter_name(),
             match fmt {
-                DatabaseFormat::Pgn => "*.pgn",
-                DatabaseFormat::Scid => "*.si4",
-                DatabaseFormat::Cbh => "*.cbh",
-                DatabaseFormat::TwoCbh => "*.2cbh",
+                DatabaseFormat::Pgn => &["pgn"],
+                DatabaseFormat::Scid => &["si4"],
+                DatabaseFormat::Cbh => &["cbh"],
+                DatabaseFormat::TwoCbh => &["2cbh"],
             },
         ));
     }
-    filters.push(("All supported databases", "*.pgn *.si4 *.cbh *.2cbh"));
-    save_database_dialog_with_filters(default_path, "Save database as", &filters, false)
-}
-
-fn save_database_dialog(
-    default_path: &std::path::Path,
-    title: &str,
-    filter_name: &str,
-    filter_glob: &str,
-    confirm_overwrite: bool,
-) -> Option<std::path::PathBuf> {
-    match save_database_dialog_with_filters(
-        default_path,
-        title,
-        &[(filter_name, filter_glob)],
-        confirm_overwrite,
-    ) {
-        NativeSaveDialogResult::Selected(path) => Some(path),
-        NativeSaveDialogResult::Cancelled | NativeSaveDialogResult::Unavailable => None,
-    }
+    filters.push(("All supported databases", &["pgn", "si4", "cbh", "2cbh"]));
+    save_file_dialog("Save database as", Some(default_path), &filters)
 }
 
 #[cfg(test)]
