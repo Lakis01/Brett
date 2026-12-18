@@ -12,7 +12,7 @@ echo "Checking that your correctly started this script from the project root."
 [ "$(basename "$PWD")" = "Brett" ]
 
 mkdir -p tmp
-
+mkdir -p target
 cp ./assets/brett.png "./tmp/$PKG_NAME.png"
 cp ./assets/brett_flatpak.desktop "./tmp/$PKG_NAME.desktop"
 cp ./assets/brett_flatpak.appdata.xml "./tmp/$PKG_NAME.metainfo.xml"
