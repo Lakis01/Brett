@@ -13,9 +13,8 @@ with both the X11 and Wayland backends. Other mainstream distributions should
 work with the prerequisites below, but they have not been validated; package
 names and desktop integration vary. Windows and macOS builds are
 **experimental and not yet regularly tested**: automated release workflows
-produce `.zip` and `.dmg` builds, but native file dialogs (replacing
-`zenity`/`kdialog`), platform-specific config/cache paths, and the
-windowing/rendering stack still need validation and fixes. Windows and macOS
+produce `.zip` and `.dmg` builds, but platform-specific config/cache paths, and 
+the windowing/rendering stack still need validation and fixes. Windows and macOS
 testers and platform contributors are very welcome!
 
 ## Prerequisites
@@ -23,8 +22,8 @@ testers and platform contributors are very welcome!
 - Rust 1.97 or newer (edition 2024; `eframe`/`egui` set the floor).
 - A C toolchain and the usual X11/Wayland development packages required by
   `eframe`/`winit`.
-- `zenity` or `kdialog` for native file dialogs. Without one, **Open…** and
-  **Choose…** cannot show a picker.
+- A file dialog compatible with [rfd](https://crates.io/crates/rfd). This should
+  be the case for most Operating Systems, but hasn't been tested everywhere yet.
 - Optional: a UCI engine such as Stockfish. Brett looks for `$BRETT_ENGINE`,
   then `/usr/bin/stockfish`; any UCI engine can be selected in the Engine tab.
 - Optional: a Lichess API token for the Lichess opening explorer. See

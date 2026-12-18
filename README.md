@@ -78,8 +78,7 @@ cargo run --release
 ```
 
 You need Rust 1.97 or newer (the chess and PGN crates require it), a C
-toolchain, the X11/Wayland development packages required by `eframe`, and
-`zenity` or `kdialog` for file dialogs.
+toolchain and the X11/Wayland development packages required by `eframe`.
 Stockfish is optional: Brett looks for `$BRETT_ENGINE`, then
 `/usr/bin/stockfish`, and any UCI engine can be selected in the Engine tab.
 
@@ -95,11 +94,16 @@ secrets live outside the repository; see [CONTRIBUTING.md](CONTRIBUTING.md) and
 Linux is the supported and tested platform. Brett has been built and visually
 tested on **Arch Linux with KDE Plasma Wayland plus Xwayland**; the binary is
 built with both the X11 and Wayland backends. Other mainstream Linux
-distributions should work when the Rust/X11/Wayland build dependencies and
-`zenity` or `kdialog` are installed, but they have not been validated here.
-Package names and desktop integration vary by distribution.
+distributions should work if the Rust/X11/Wayland build dependencies and
+GTK, GNOME, or KDE XDG Desktop Portal backends (required by 
+[rfd](https://crates.io/crates/rfd)) are installed, but they have not been 
+validated here. Package names and desktop integration vary by distribution.
 
-**Windows and macOS are experimental and not yet regularly tested.** Automated builds produce Windows (`.zip`) and macOS (`.dmg`) release artifacts, but file dialogs (`zenity`/`kdialog`), XDG directory assumptions, and the windowing/rendering stack still need real-world validation and platform-specific polish on both OSes. **Windows and macOS testers are strongly encouraged** to try the [release builds](https://github.com/Lakis01/Brett/releases) and file [bug reports](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml).
+**Windows and macOS are experimental and not yet regularly tested.** Automated builds produce
+Windows (`.zip`) and macOS (`.dmg`) release artifacts, but file dialogs (see 
+[rfd](https://crates.io/crates/rfd)), XDG directory assumptions, and the windowing/rendering stack still need real-world validation and platform-specific polish on both OSes. **Windows and macOS testers are 
+strongly encouraged** to try the [release builds](https://github.com/Lakis01/Brett/releases) 
+and file [bug reports](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml).
 
 ## ICCF database notice
 
