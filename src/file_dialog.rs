@@ -47,6 +47,14 @@ pub fn open_file_dialog_any(title: &str) -> Option<PathBuf> {
     open_file_dialog_ex(title, None, &[])
 }
 
+pub fn open_folder_dialog(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut fd = FileDialog::new().set_title(title);
+    if let Some(dir) = initial_dir.filter(|path| path.is_dir()) {
+        fd = fd.set_directory(dir);
+    }
+    fd.pick_folder()
+}
+
 pub fn save_file_dialog(
     title: &str,
     path: Option<&Path>,

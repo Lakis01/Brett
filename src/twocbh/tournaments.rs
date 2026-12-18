@@ -15,6 +15,7 @@ pub struct MegaTournamentEntry {
     pub year: Option<u32>,
     pub game_slots: Vec<u32>,
     pub text_slot: Option<u32>,
+    pub text_title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,37 +27,69 @@ pub struct MegaTournamentCategory {
 /// Parse the Mega tournament index HTML into categories of entries.
 pub fn parse_mega_tournament_index(html: &str) -> Vec<MegaTournamentCategory> {
     let headings = collect_headings(html);
+    let mut nested_ranges: Vec<(usize, usize, String)> = Vec::new();
     let mut categories: Vec<MegaTournamentCategory> = Vec::new();
 
     let mut search_from = 0usize;
     while let Some(entry_at) = find_forclick_li(html, search_from) {
-        let (title, li_end) = read_li_title(html, entry_at);
-        let ul_block = read_following_ul(html, li_end);
-        let (game_slots, event, site, year, text_slot) =
-            ul_block.map(parse_ul_block).unwrap_or_default();
-        let title = strip_tags(&title);
-        if !title.is_empty() && (!game_slots.is_empty() || event.is_some() || text_slot.is_some())
-        {
-            let category_name = category_for(&headings, entry_at)
-                .unwrap_or("Tournaments")
-                .to_string();
-            let entry = MegaTournamentEntry {
-                title,
-                event,
-                site,
-                year,
-                game_slots,
-                text_slot,
-            };
-            match categories.last_mut() {
-                Some(last) if last.name == category_name => last.entries.push(entry),
-                _ => categories.push(MegaTournamentCategory {
-                    name: category_name,
-                    entries: vec![entry],
-                }),
+        let (raw_title, li_end) = read_li_title(html, entry_at);
+        let title = strip_tags(&raw_title);
+        if let Some((ul_start, ul_end, ul_block)) = read_following_ul_range(html, li_end) {
+            if find_forclick_li(ul_block, 0).is_some() {
+                if !title.is_empty() {
+                    nested_ranges.push((ul_start, ul_end, title));
+                }
+                search_from = li_end.max(entry_at + 1);
+                continue;
             }
+            let (game_slots, event, site, year, text_slot, text_title) = parse_ul_block(ul_block);
+            if !title.is_empty()
+                && (!game_slots.is_empty()
+                    || event.is_some()
+                    || text_slot.is_some()
+                    || text_title.is_some())
+            {
+                let nested_cat: Vec<&str> = nested_ranges
+                    .iter()
+                    .filter(|(s, e, _)| entry_at >= *s && entry_at < *e)
+                    .map(|(_, _, name)| name.as_str())
+                    .collect();
+                let category_name = if !nested_cat.is_empty() {
+                    if nested_cat.len() >= 2 {
+                        format!(
+                            "{} · {}",
+                            nested_cat[nested_cat.len() - 2],
+                            nested_cat[nested_cat.len() - 1]
+                        )
+                    } else {
+                        nested_cat[0].to_string()
+                    }
+                } else {
+                    category_for(&headings, entry_at)
+                        .unwrap_or("Tournaments")
+                        .to_string()
+                };
+                let entry = MegaTournamentEntry {
+                    title,
+                    event,
+                    site,
+                    year,
+                    game_slots,
+                    text_slot,
+                    text_title,
+                };
+                match categories.last_mut() {
+                    Some(last) if last.name == category_name => last.entries.push(entry),
+                    _ => categories.push(MegaTournamentCategory {
+                        name: category_name,
+                        entries: vec![entry],
+                    }),
+                }
+            }
+            search_from = ul_end.max(li_end).max(entry_at + 1);
+        } else {
+            search_from = li_end.max(entry_at + 1);
         }
-        search_from = li_end.max(entry_at + 1);
     }
 
     categories
@@ -70,12 +103,14 @@ fn parse_ul_block(
     Option<String>,
     Option<u32>,
     Option<u32>,
+    Option<String>,
 ) {
     let mut slots: Vec<u32> = Vec::new();
     let mut event: Option<String> = None;
     let mut site: Option<String> = None;
     let mut year: Option<u32> = None;
     let mut text_slot: Option<u32> = None;
+    let mut text_title: Option<String> = None;
 
     let mut from = 0usize;
     while let Some(call) = block[from..].find("CBLink") {
@@ -84,7 +119,7 @@ fn parse_ul_block(
             break;
         };
         let mut pos = base + open + 1;
-        let Some((tag, next)) = parse_quoted(block, pos) else {
+        let Some((tag, next)) = parse_cblink_arg(block, pos) else {
             from = pos;
             continue;
         };
@@ -96,7 +131,7 @@ fn parse_ul_block(
                     if block.get(pos..).is_none_or(|s| s.starts_with(')')) {
                         break;
                     }
-                    let (num_text, quoted) = parse_number_text(block, pos);
+                    let (num_text, consumed_until) = parse_number_or_arg(block, pos);
                     if num_text.is_empty() {
                         break;
                     }
@@ -105,11 +140,7 @@ fn parse_ul_block(
                     {
                         slots.push(slot);
                     }
-                    pos += if quoted {
-                        num_text.len() + 2
-                    } else {
-                        num_text.len()
-                    };
+                    pos = consumed_until;
                     let rest = &block[pos..];
                     if rest.starts_with(')') {
                         break;
@@ -130,36 +161,57 @@ fn parse_ul_block(
             }
             "tag_table" => {
                 pos = skip_ws_comma(block, pos);
-                if let Some((ev, n1)) = parse_quoted(block, pos) {
+                if let Some((ev, n1)) = parse_cblink_arg(block, pos) {
                     pos = skip_ws_comma(block, n1);
-                    if let Some((si, n2)) = parse_quoted(block, pos) {
-                        pos = skip_ws_comma(block, n2);
-                        let (year_text, _) = parse_number_text(block, pos);
-                        event = non_empty(ev);
-                        site = non_empty(si);
-                        year = year_text.parse::<u32>().ok();
-                        from = pos + year_text.len();
-                        continue;
+                    let (si, n2) = parse_cblink_arg(block, pos).unwrap_or((String::new(), pos));
+                    pos = skip_ws_comma(block, n2);
+                    let (year_text, n3) = parse_number_or_arg(block, pos);
+                    if let Some(ev_non) = non_empty(ev) {
+                        event = Some(ev_non);
                     }
+                    if let Some(si_non) = non_empty(si) {
+                        site = Some(si_non);
+                    }
+                    if let Ok(y) = year_text.parse::<u32>() {
+                        year = Some(y);
+                    }
+                    from = n3;
+                    continue;
                 }
                 from = pos;
             }
             "tag_text" => {
                 pos = skip_ws_comma(block, pos);
-                let (slot_text, quoted) = parse_number_text(block, pos);
-                if let Ok(slot) = slot_text.parse::<u32>()
-                    && slot > 0
-                {
-                    text_slot = Some(slot);
-                    from = pos
-                        + if quoted {
-                            slot_text.len() + 2
-                        } else {
-                            slot_text.len()
-                        };
-                } else {
-                    from = pos;
+                if let Some((arg1, n1)) = parse_cblink_arg(block, pos) {
+                    if let Ok(slot) = arg1.trim().parse::<u32>()
+                        && slot > 0
+                    {
+                        text_slot = Some(slot);
+                        from = n1;
+                        continue;
+                    }
+                    if let Some(title_non) = non_empty(arg1) {
+                        text_title = Some(title_non);
+                    }
+                    pos = skip_ws_comma(block, n1);
+                    let (ev, n2) = parse_cblink_arg(block, pos).unwrap_or((String::new(), pos));
+                    pos = skip_ws_comma(block, n2);
+                    let (si, n3) = parse_cblink_arg(block, pos).unwrap_or((String::new(), pos));
+                    pos = skip_ws_comma(block, n3);
+                    let (yr, n4) = parse_number_or_arg(block, pos);
+                    if event.is_none() {
+                        event = non_empty(ev);
+                    }
+                    if site.is_none() {
+                        site = non_empty(si);
+                    }
+                    if year.is_none() {
+                        year = yr.parse::<u32>().ok();
+                    }
+                    from = n4;
+                    continue;
                 }
+                from = pos;
             }
             _ => {
                 // `tag_game` (singular) and anything else is ignored.
@@ -168,7 +220,52 @@ fn parse_ul_block(
         }
     }
 
-    (slots, event, site, year, text_slot)
+    (slots, event, site, year, text_slot, text_title)
+}
+
+fn parse_cblink_arg(text: &str, mut pos: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let ch = *bytes.get(pos)?;
+    if ch == b'\'' || ch == b'"' {
+        return parse_quoted(text, pos);
+    }
+    if ch == b')' {
+        return None;
+    }
+    let start = pos;
+    while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b')' {
+        pos += 1;
+    }
+    let value = text[start..pos].trim().to_string();
+    Some((value, pos))
+}
+
+fn parse_number_or_arg(text: &str, mut pos: usize) -> (String, usize) {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+        if bytes[pos] == b',' {
+            pos += 1;
+            break;
+        }
+        pos += 1;
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos < bytes.len()
+        && (bytes[pos] == b'\'' || bytes[pos] == b'"')
+        && let Some((value, next)) = parse_quoted(text, pos)
+    {
+        return (value, next);
+    }
+    let start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    (text[start..pos].to_string(), pos)
 }
 
 fn parse_quoted(text: &str, mut pos: usize) -> Option<(String, usize)> {
@@ -190,34 +287,6 @@ fn parse_quoted(text: &str, mut pos: usize) -> Option<(String, usize)> {
     }
     let value = text[start..pos].to_string();
     Some((value, pos + 1))
-}
-
-fn parse_number_text(text: &str, mut pos: usize) -> (String, bool) {
-    let bytes = text.as_bytes();
-    while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
-        // `skip_ws_comma` already ran; tolerate strays without looping forever.
-        if bytes[pos] == b',' {
-            pos += 1;
-            break;
-        }
-        pos += 1;
-    }
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    let mut quoted = false;
-    if pos < bytes.len() && (bytes[pos] == b'\'' || bytes[pos] == b'"') {
-        if let Some((value, _)) = parse_quoted(text, pos) {
-            return (value, true);
-        }
-        quoted = true;
-    }
-    let start = pos;
-    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    let _ = quoted;
-    (text[start..pos].to_string(), false)
 }
 
 fn skip_ws_comma(text: &str, mut pos: usize) -> usize {
@@ -315,14 +384,64 @@ fn read_li_title(html: &str, li_at: usize) -> (String, usize) {
     }
 }
 
-fn read_following_ul(html: &str, from: usize) -> Option<&str> {
+fn read_following_ul_range(html: &str, from: usize) -> Option<(usize, usize, &str)> {
     let tail = html.get(from..)?;
     let lower = tail.to_ascii_lowercase();
-    let ul_rel = lower.find("<ul")?;
-    let ul_base = from + ul_rel;
-    let tag_end = html[ul_base..].find('>')? + ul_base + 1;
-    let close_rel = html[tag_end..].to_ascii_lowercase().find("</ul>")?;
-    html.get(tag_end..tag_end + close_rel)
+    let mut scan = 0usize;
+    while scan < lower.len() {
+        let rest = &lower[scan..];
+        let b = rest.as_bytes()[0];
+        if b.is_ascii_whitespace() {
+            scan += 1;
+            continue;
+        }
+        if rest.starts_with("<ul") {
+            let ul_base = from + scan;
+            let tag_end = html[ul_base..].find('>')? + ul_base + 1;
+            let close = find_matching_ul_close(html, tag_end);
+            let slice = html.get(tag_end..close)?;
+            let end = (close + "</ul>".len()).min(html.len());
+            return Some((tag_end, end, slice));
+        }
+        break;
+    }
+    None
+}
+
+fn find_matching_ul_close(html: &str, content_start: usize) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let mut depth = 1usize;
+    let mut cursor = content_start;
+    while cursor < lower.len() {
+        let mut search = cursor;
+        let next_open = loop {
+            let Some(rel) = lower[search..].find("<ul") else {
+                break None;
+            };
+            let abs = search + rel;
+            let after = lower.as_bytes().get(abs + 3).copied();
+            if after.is_none_or(|b| b == b'>' || b.is_ascii_whitespace() || b == b'/') {
+                break Some(abs);
+            }
+            search = abs + 3;
+        };
+        let next_close = lower[cursor..].find("</ul>").map(|rel| cursor + rel);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                cursor = o + 3;
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return c;
+                }
+                cursor = c + 5;
+            }
+            (_, None) => return html.len(),
+        }
+    }
+    html.len()
 }
 
 fn strip_tags(raw: &str) -> String {
@@ -542,5 +661,36 @@ mod tests {
         assert_eq!(cats[0].entries.len(), 1);
         assert_eq!(cats[0].entries[0].game_slots, vec![101, 102, 103]);
         assert_eq!(cats[0].entries[0].text_slot, Some(55));
+    }
+
+    #[test]
+    fn parses_mega_2026_nested_forclick_and_unquoted_cblink() {
+        let html = r#"
+<ul>
+  <li class="forclick">World Championships</li>
+  <ul class="sub">
+    <li class="forclick">2024: Ding Liren - Gukesh</li>
+    <ul class="sub2">
+      <li><a href="javascript:CBLink(tag_game_set,11300750,11300751)">Games</a></li>
+      <li><a href="javascript:CBLink(tag_table,World-ch Ding-Gukesh,Singapore,2024)">Crosstable</a></li>
+      <li><a href="javascript:CBLink(tag_text,World Chess Championship 2024,World-ch Ding-Gukesh,Singapore,2024)">Report</a></li>
+    </ul>
+  </ul>
+</ul>
+"#;
+        let cats = parse_mega_tournament_index(html);
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].name, "World Championships");
+        assert_eq!(cats[0].entries.len(), 1);
+        let e = &cats[0].entries[0];
+        assert_eq!(e.title, "2024: Ding Liren - Gukesh");
+        assert_eq!(e.game_slots, vec![11300750, 11300751]);
+        assert_eq!(e.event.as_deref(), Some("World-ch Ding-Gukesh"));
+        assert_eq!(e.site.as_deref(), Some("Singapore"));
+        assert_eq!(e.year, Some(2024));
+        assert_eq!(
+            e.text_title.as_deref(),
+            Some("World Chess Championship 2024")
+        );
     }
 }

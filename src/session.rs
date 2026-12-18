@@ -5,13 +5,14 @@
 //! a merged database, or owns a copied game. Reordering slots changes only the
 //! session; saving materialises the games in the chosen order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 
 use crate::domain::Game;
-use crate::library::{GameLibrary, SharedStr};
+use crate::library::{GameLibrary, SharedStr, parse_date_num, parse_result_code};
 
 struct LocalSlot {
     game: Game,
@@ -431,6 +432,107 @@ impl GameList {
         Some(self.insert_game(game, insert_at))
     }
 
+    /// Insert a slice of pre-deduplicated games starting at `insert_at` (or append
+    /// when `None`) and return their newly assigned slot IDs.
+    pub fn insert_games_batch(
+        &mut self,
+        games: Vec<Game>,
+        mut insert_at: Option<usize>,
+    ) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(games.len());
+        self.slots.reserve(games.len());
+        for game in games {
+            let id = self.insert_game(game, insert_at);
+            ids.push(id);
+            if let Some(pos) = insert_at.as_mut() {
+                *pos += 1;
+            }
+        }
+        ids
+    }
+
+    /// Build a thread-safe snapshot of the list's existing games for fast batch
+    /// deduplication without mutating primary lazy header caches.
+    pub fn dedup_snapshot(&self, edited: &HashMap<usize, Game>) -> ExistingDedupSnapshot {
+        let primary = self.primary.clone();
+        let mut extra_by_key: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        let mut untouched_primary = 0usize;
+
+        for slot in &self.slots {
+            if let Some(game) = edited.get(&slot.id) {
+                let mut pool = crate::library::StringPool::default();
+                let headers = crate::library::intern_headers(game.headers.clone(), &mut pool);
+                let ml = mainline(game, 12);
+                if !ml.is_empty() {
+                    extra_by_key
+                        .entry(duplicate_key(&headers))
+                        .or_default()
+                        .push(ml);
+                }
+                continue;
+            }
+            if matches!(slot.source, SlotSource::Primary { .. }) && !slot.has_header_override() {
+                untouched_primary += 1;
+                continue;
+            }
+            let headers = slot.headers_with(primary.as_ref());
+            let key = duplicate_key(headers);
+            if let Ok(game) = self.load(slot.id, edited) {
+                let ml = mainline(&game, 12);
+                if !ml.is_empty() {
+                    extra_by_key.entry(key).or_default().push(ml);
+                }
+            }
+        }
+
+        let mut primary_excluded = HashSet::new();
+        if let Some(lib) = primary.as_ref()
+            && untouched_primary < lib.len()
+        {
+            let mut present = vec![false; lib.len()];
+            for slot in &self.slots {
+                if !edited.contains_key(&slot.id)
+                    && !slot.has_header_override()
+                    && let SlotSource::Primary { index } = slot.source
+                    && index < present.len()
+                {
+                    present[index] = true;
+                }
+            }
+            for (idx, is_present) in present.into_iter().enumerate() {
+                if !is_present {
+                    primary_excluded.insert(idx);
+                }
+            }
+        }
+
+        ExistingDedupSnapshot {
+            primary,
+            primary_excluded,
+            extra_by_key,
+        }
+    }
+
+    /// Deduplicate `games` against the list in O(N + M) and insert only unique rows.
+    /// Returns `(inserted_ids, skipped_count)`.
+    pub fn insert_games_dedup(
+        &mut self,
+        games: Vec<Game>,
+        edited: &HashMap<usize, Game>,
+        insert_at: Option<usize>,
+    ) -> (Vec<usize>, usize) {
+        if games.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let snapshot = self.dedup_snapshot(edited);
+        let cancel = AtomicBool::new(false);
+        let (unique, skipped) =
+            filter_duplicate_games_against_snapshot(games, &snapshot, &cancel)
+                .unwrap_or_else(|_| (Vec::new(), 0));
+        let ids = self.insert_games_batch(unique, insert_at);
+        (ids, skipped)
+    }
+
     /// Copy an existing row into a new independent row.
     pub fn duplicate_game(
         &mut self,
@@ -454,6 +556,10 @@ impl GameList {
     ) -> Result<MergeReport> {
         let mut report = MergeReport::default();
         let count = library.len();
+        if count == 0 {
+            return Ok(report);
+        }
+        let mut incoming_keys = Vec::with_capacity(count);
         for index in 0..count {
             let headers_vec;
             let headers = if let Some(indexed) = library.games().get(index) {
@@ -462,13 +568,18 @@ impl GameList {
                 headers_vec = library.game_headers(index);
                 &headers_vec
             };
-            let candidates = self.duplicate_candidate_ids(headers);
-            if !candidates.is_empty() {
+            incoming_keys.push((duplicate_key(headers), headers_date_result(headers)));
+        }
+        let candidates_map =
+            self.duplicate_candidates_batch(incoming_keys.iter().map(|(k, dr)| (k.as_str(), *dr)));
+
+        for (index, (key, _)) in incoming_keys.into_iter().enumerate() {
+            if let Some(candidates) = candidates_map.get(&key) {
                 let incoming = library
                     .load(index)
                     .with_context(|| format!("loading merged game {}", index + 1))?;
                 let mut duplicate = false;
-                for id in candidates {
+                for &id in candidates {
                     let existing = self.load(id, edited)?;
                     if same_game(&existing, &incoming) {
                         duplicate = true;
@@ -511,6 +622,26 @@ impl GameList {
         deduplicate: bool,
     ) -> Result<Vec<(usize, usize)>> {
         let mut added = Vec::new();
+        let candidates_map = if deduplicate && indices.len() > 1 {
+            let mut key_dates = Vec::with_capacity(indices.len());
+            for &index in indices {
+                if index >= library.len() {
+                    continue;
+                }
+                let headers_vec;
+                let headers = if let Some(indexed) = library.games().get(index) {
+                    indexed.headers()
+                } else {
+                    headers_vec = library.game_headers(index);
+                    &headers_vec
+                };
+                key_dates.push((duplicate_key(headers), headers_date_result(headers)));
+            }
+            Some(self.duplicate_candidates_batch(key_dates.iter().map(|(k, dr)| (k.as_str(), *dr))))
+        } else {
+            None
+        };
+
         for (input_pos, &index) in indices.iter().enumerate() {
             if index >= library.len() {
                 continue;
@@ -523,7 +654,11 @@ impl GameList {
                     headers_vec = library.game_headers(index);
                     &headers_vec
                 };
-                let candidates = self.duplicate_candidate_ids(headers);
+                let candidates: Vec<usize> = if let Some(map) = candidates_map.as_ref() {
+                    map.get(&duplicate_key(headers)).cloned().unwrap_or_default()
+                } else {
+                    self.duplicate_candidate_ids(headers)
+                };
                 if !candidates.is_empty() {
                     let incoming = library
                         .load(index)
@@ -638,13 +773,48 @@ impl GameList {
     ) -> Result<MergeReport> {
         let mut report = MergeReport::default();
         let source_primary = source.primary.as_ref();
+        let candidates_map = if deduplicate && source.slots.len() > 1 {
+            let mut key_dates = Vec::with_capacity(source.slots.len());
+            for slot in &source.slots {
+                if let Some(edited_game) = source_edited.get(&slot.id) {
+                    let mut pool = crate::library::StringPool::default();
+                    let hdrs =
+                        crate::library::intern_headers(edited_game.headers.clone(), &mut pool);
+                    key_dates.push((duplicate_key(&hdrs), headers_date_result(&hdrs)));
+                } else {
+                    let hdrs = slot.headers_with(source_primary);
+                    key_dates.push((duplicate_key(hdrs), headers_date_result(hdrs)));
+                }
+            }
+            Some(self.duplicate_candidates_batch(key_dates.iter().map(|(k, dr)| (k.as_str(), *dr))))
+        } else {
+            None
+        };
+
         for slot in &source.slots {
             if let Some(edited_game) = source_edited.get(&slot.id) {
                 if deduplicate {
-                    if self
-                        .insert_game_dedup(edited_game.clone(), target_edited, None)
-                        .is_some()
-                    {
+                    let candidates: Vec<usize> = if let Some(map) = candidates_map.as_ref() {
+                        let mut pool = crate::library::StringPool::default();
+                        let hdrs =
+                            crate::library::intern_headers(edited_game.headers.clone(), &mut pool);
+                        map.get(&duplicate_key(&hdrs)).cloned().unwrap_or_default()
+                    } else {
+                        let mut pool = crate::library::StringPool::default();
+                        let hdrs =
+                            crate::library::intern_headers(edited_game.headers.clone(), &mut pool);
+                        self.duplicate_candidate_ids(&hdrs)
+                    };
+                    let mut duplicate = false;
+                    for id in candidates {
+                        let existing = self.load(id, target_edited)?;
+                        if same_game(&existing, edited_game) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if !duplicate {
+                        self.insert_game(edited_game.clone(), None);
                         report.added += 1;
                     } else {
                         report.skipped += 1;
@@ -657,7 +827,11 @@ impl GameList {
             }
             if deduplicate {
                 let headers = slot.headers_with(source_primary);
-                let candidates = self.duplicate_candidate_ids(headers);
+                let candidates: Vec<usize> = if let Some(map) = candidates_map.as_ref() {
+                    map.get(&duplicate_key(headers)).cloned().unwrap_or_default()
+                } else {
+                    self.duplicate_candidate_ids(headers)
+                };
                 if !candidates.is_empty() {
                     let incoming = source.load(slot.id, source_edited)?;
                     let mut duplicate = false;
@@ -795,6 +969,219 @@ impl GameList {
             .map(|slot| slot.id)
             .collect()
     }
+
+    /// Single-pass O(N) duplicate candidate lookup across many incoming keys.
+    /// Uses `game_record_meta` to skip reading headers on untouched primary slots
+    /// whose `(date_num, result)` cannot match any incoming key.
+    fn duplicate_candidates_batch<'a>(
+        &self,
+        incoming: impl IntoIterator<Item = (&'a str, (u32, u8))>,
+    ) -> HashMap<String, Vec<usize>> {
+        let mut wanted_keys: HashSet<String> = HashSet::new();
+        let mut date_results: HashSet<(u32, u8)> = HashSet::new();
+        let mut partial_year_results: HashSet<(u16, u8)> = HashSet::new();
+        let mut all_year_results: HashSet<(u16, u8)> = HashSet::new();
+
+        for (key, (date_num, result)) in incoming {
+            wanted_keys.insert(key.to_string());
+            date_results.insert((date_num, result));
+            let year = (date_num / 10_000) as u16;
+            all_year_results.insert((year, result));
+            if date_num == 0 || date_num % 100 == 0 {
+                partial_year_results.insert((year, result));
+            }
+        }
+
+        let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+        if wanted_keys.is_empty() {
+            return out;
+        }
+        let primary = self.primary.as_ref();
+        for slot in &self.slots {
+            if let Some(lib) = primary
+                && !slot.has_header_override()
+                && let SlotSource::Primary { index } = slot.source
+            {
+                let meta = lib.game_record_meta(index);
+                let date_matches = date_results.contains(&(meta.date_num, meta.result))
+                    || partial_year_results.contains(&(meta.year, meta.result))
+                    || ((meta.date_num == 0 || meta.date_num % 100 == 0)
+                        && all_year_results.contains(&(meta.year, meta.result)));
+                if !date_matches {
+                    continue;
+                }
+            }
+            let key = duplicate_key(slot.headers_with(primary));
+            if wanted_keys.contains(&key) {
+                out.entry(key).or_default().push(slot.id);
+            }
+        }
+        out
+    }
+}
+
+/// Thread-safe snapshot of a `GameList`'s existing games for fast off-UI-thread
+/// batch deduplication (such as TWIC imports into large 2CBH databases).
+pub struct ExistingDedupSnapshot {
+    primary: Option<Arc<dyn GameLibrary>>,
+    primary_excluded: HashSet<usize>,
+    extra_by_key: HashMap<String, Vec<Vec<String>>>,
+}
+
+fn game_date_result(game: &Game) -> (u32, u8) {
+    let date = game.header("Date").unwrap_or("");
+    let result = game.header("Result").unwrap_or("*");
+    (parse_date_num(date), parse_result_code(result))
+}
+
+fn headers_date_result(headers: &[(SharedStr, SharedStr)]) -> (u32, u8) {
+    let header = |key: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+    };
+    (parse_date_num(header("Date")), parse_result_code(header("Result")))
+}
+
+/// Filter `games` against `snapshot` and intra-batch duplicates in O(N + M).
+/// Returns `(unique_games, skipped_count)`.
+pub fn filter_duplicate_games_against_snapshot(
+    games: Vec<Game>,
+    snapshot: &ExistingDedupSnapshot,
+    cancel: &AtomicBool,
+) -> Result<(Vec<Game>, usize)> {
+    if games.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    struct Candidate {
+        game: Game,
+        ml: Vec<String>,
+        skipped: bool,
+    }
+
+    let mut candidates = Vec::with_capacity(games.len());
+    let mut intra_batch: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut date_results: HashSet<(u32, u8)> = HashSet::new();
+    let mut partial_year_results: HashSet<(u16, u8)> = HashSet::new();
+    let mut all_year_results: HashSet<(u16, u8)> = HashSet::new();
+    let mut remaining_against_primary = 0usize;
+    let mut skipped = 0usize;
+
+    for game in games {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Deduplication cancelled.");
+        }
+        let mut pool = crate::library::StringPool::default();
+        let headers = crate::library::intern_headers(game.headers.clone(), &mut pool);
+        let key = duplicate_key(&headers);
+        let ml = mainline(&game, 12);
+
+        let is_intra_dup = !ml.is_empty()
+            && intra_batch
+                .get(&key)
+                .is_some_and(|existing| existing.iter().any(|e| e == &ml));
+        let is_extra_dup = !is_intra_dup
+            && !ml.is_empty()
+            && snapshot
+                .extra_by_key
+                .get(&key)
+                .is_some_and(|existing| existing.iter().any(|e| e == &ml));
+
+        if is_intra_dup || is_extra_dup {
+            skipped += 1;
+            candidates.push(Candidate {
+                game,
+                ml,
+                skipped: true,
+            });
+            continue;
+        }
+
+        if !ml.is_empty() {
+            intra_batch.entry(key.clone()).or_default().push(ml.clone());
+        }
+        let (date_num, result_code) = game_date_result(&game);
+        date_results.insert((date_num, result_code));
+        let year = (date_num / 10_000) as u16;
+        all_year_results.insert((year, result_code));
+        if date_num == 0 || date_num % 100 == 0 {
+            partial_year_results.insert((year, result_code));
+        }
+
+        let idx = candidates.len();
+        by_key.entry(key).or_default().push(idx);
+        remaining_against_primary += 1;
+        candidates.push(Candidate {
+            game,
+            ml,
+            skipped: false,
+        });
+    }
+
+    if remaining_against_primary > 0
+        && let Some(lib) = snapshot.primary.as_ref()
+    {
+        let total = lib.len();
+        for idx in 0..total {
+            if idx & 4095 == 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Deduplication cancelled.");
+                }
+                if remaining_against_primary == 0 {
+                    break;
+                }
+            }
+            if snapshot.primary_excluded.contains(&idx) {
+                continue;
+            }
+            let meta = lib.game_record_meta(idx);
+            let date_matches = date_results.contains(&(meta.date_num, meta.result))
+                || partial_year_results.contains(&(meta.year, meta.result))
+                || ((meta.date_num == 0 || meta.date_num % 100 == 0)
+                    && all_year_results.contains(&(meta.year, meta.result)));
+            if !date_matches {
+                continue;
+            }
+            let hdrs_vec;
+            let hdrs = if let Some(g) = lib.games().get(idx) {
+                g.headers()
+            } else {
+                hdrs_vec = lib.game_headers(idx);
+                &hdrs_vec
+            };
+            let key = duplicate_key(hdrs);
+            let Some(cand_indices) = by_key.get(&key) else {
+                continue;
+            };
+            if cand_indices.iter().all(|&ci| candidates[ci].skipped) {
+                continue;
+            }
+            if let Ok(existing) = lib.load(idx) {
+                let existing_ml = mainline(&existing, 12);
+                if !existing_ml.is_empty() {
+                    for &ci in cand_indices {
+                        let cand = &mut candidates[ci];
+                        if !cand.skipped && cand.ml == existing_ml {
+                            cand.skipped = true;
+                            skipped += 1;
+                            remaining_against_primary = remaining_against_primary.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let unique = candidates
+        .into_iter()
+        .filter(|c| !c.skipped)
+        .map(|c| c.game)
+        .collect();
+    Ok((unique, skipped))
 }
 
 fn duplicate_key(headers: &[(SharedStr, SharedStr)]) -> String {
@@ -1264,5 +1651,43 @@ mod tests {
         assert_eq!(list.position_of(id_a), Some(0));
         assert_eq!(list.position_of(id_b), Some(1));
         assert_eq!(list.position_of(id_c), Some(2));
+    }
+
+    #[test]
+    fn snapshot_batch_dedup_skips_exact_duplicates_and_keeps_distinct_moves() {
+        let path = std::env::temp_dir().join(format!(
+            "brett-session-snapshot-{}-{}.pgn",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let base_pgn = concat!(
+            "[Event \"T1\"]\n[White \"Carlsen, Magnus\"]\n[Black \"Nakamura, Hikaru\"]\n[Date \"2026.05.01\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n\n",
+            "[Event \"T2\"]\n[White \"Gukesh, D\"]\n[Black \"Praggnanandhaa, R\"]\n[Date \"2026.05.02\"]\n[Result \"1/2-1/2\"]\n\n1. d4 Nf6 1/2-1/2\n"
+        );
+        std::fs::write(&path, base_pgn).unwrap();
+        let lib: Arc<dyn GameLibrary> = Arc::new(PgnLibrary::build(&path).unwrap());
+        let list = GameList::from_library(lib);
+        let snapshot = list.dedup_snapshot(&HashMap::new());
+
+        let incoming_pgn = concat!(
+            // Duplicate of game 1
+            "[Event \"TWIC\"]\n[White \"Carlsen, Magnus\"]\n[Black \"Nakamura, Hikaru\"]\n[Date \"2026.05.01\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n\n",
+            // Different moves on same date/players -> should be kept
+            "[Event \"TWIC\"]\n[White \"Carlsen, Magnus\"]\n[Black \"Nakamura, Hikaru\"]\n[Date \"2026.05.01\"]\n[Result \"1-0\"]\n\n1. d4 d5 2. c4 e6 1-0\n\n",
+            // Duplicate within the same incoming batch -> second one skipped
+            "[Event \"TWIC\"]\n[White \"Carlsen, Magnus\"]\n[Black \"Nakamura, Hikaru\"]\n[Date \"2026.05.01\"]\n[Result \"1-0\"]\n\n1. d4 d5 2. c4 e6 1-0\n\n",
+            // Brand new game -> kept
+            "[Event \"TWIC\"]\n[White \"Keymer, Vincent\"]\n[Black \"Abdusattorov, Nodirbek\"]\n[Date \"2026.05.03\"]\n[Result \"0-1\"]\n\n1. c4 e5 0-1\n"
+        );
+        let incoming = crate::domain::parse_pgn(incoming_pgn.as_bytes()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (unique, skipped) =
+            filter_duplicate_games_against_snapshot(incoming, &snapshot, &cancel).unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(unique[0].header("White"), Some("Carlsen, Magnus"));
+        assert_eq!(unique[1].header("White"), Some("Keymer, Vincent"));
+
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -117,6 +117,7 @@ pub struct LiveGameEntry {
     pub white: LivePlayerInfo,
     pub black: LivePlayerInfo,
     pub time_control: String,
+    pub board_number: Option<u32>,
     pub ongoing: bool,
     pub status_text: String,
     pub pgn_round_id: Option<String>,
@@ -848,6 +849,58 @@ pub fn fetch_lichess_broadcast_tour_rounds(tour_id: &str) -> Result<Vec<LichessB
         .collect())
 }
 
+/// Parse a broadcast board number from `[Board "..."]` or dotted `[Round "7.1"]`.
+#[must_use]
+pub fn parse_board_number(game: &Game) -> Option<u32> {
+    if let Some(board) = game
+        .header("Board")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return Some(board);
+    }
+    let round = game.header("Round")?.trim();
+    let (_, board_part) = round.rsplit_once('.')?;
+    board_part.trim().parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+/// Summarize a shared time control across a broadcast round's games.
+/// Returns `Some(tc)` when a clear majority (>= 60%) of non-empty game time
+/// controls match, or falls back to the tournament metadata time control.
+#[must_use]
+pub fn summarize_round_time_control(
+    entries: &[LiveGameEntry],
+    fallback: Option<&str>,
+) -> Option<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut total = 0usize;
+    for entry in entries {
+        let tc = entry.time_control.trim();
+        if tc.is_empty() || tc == "?" || tc == "-" {
+            continue;
+        }
+        total += 1;
+        if let Some((_, count)) = counts
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(tc))
+        {
+            *count += 1;
+        } else {
+            counts.push((tc.to_string(), 1));
+        }
+    }
+    if total > 0
+        && let Some((top_tc, top_count)) = counts.into_iter().max_by_key(|(_, c)| *c)
+        && top_count * 5 >= total * 3
+    {
+        return Some(top_tc);
+    }
+    fallback
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "?" && *s != "-")
+        .map(str::to_string)
+}
+
 fn game_to_live_entry(
     mut game: Game,
     source: LiveSource,
@@ -856,6 +909,7 @@ fn game_to_live_entry(
     pgn_round_id: Option<String>,
     refresh_target: Option<LiveRefreshTarget>,
 ) -> LiveGameEntry {
+    let board_number = parse_board_number(&game);
     let (w_clk, b_clk) = extract_latest_clocks(&game);
     let white = LivePlayerInfo {
         name: game.white().to_string(),
@@ -911,6 +965,7 @@ fn game_to_live_entry(
         white,
         black,
         time_control: tc,
+        board_number,
         ongoing: ongoing || res == "*",
         status_text,
         pgn_round_id,
@@ -1075,13 +1130,14 @@ pub fn fetch_lichess_broadcast_round_games(
     let games = parse_pgn(pgn_text.as_bytes()).with_context(|| "parsing broadcast round PGN")?;
     let mut entries: Vec<LiveGameEntry> = games
         .into_iter()
-        .map(|mut g| {
+        .enumerate()
+        .map(|(idx, mut g)| {
             let key = format!("{}|{}", g.white(), g.black());
             if g.event().trim().is_empty() || g.event() == "?" {
                 g.set_header("Event", tour_name.to_string());
             }
             let ongoing = g.result().trim() == "*";
-            game_to_live_entry(
+            let mut entry = game_to_live_entry(
                 g,
                 LiveSource::LichessBroadcast,
                 format!("https://lichess.org/broadcast/-/-/{round_id}"),
@@ -1091,7 +1147,11 @@ pub fn fetch_lichess_broadcast_round_games(
                     round_id: round_id.to_string(),
                     game_key: key,
                 }),
-            )
+            );
+            if entry.board_number.is_none() {
+                entry.board_number = Some((idx + 1) as u32);
+            }
+            entry
         })
         .collect();
     if let Ok(meta) = fetch_lichess_broadcast_round_meta(round_id) {
@@ -1215,6 +1275,7 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
             white,
             black,
             time_control: channel.to_string(),
+            board_number: None,
             ongoing: true,
             status_text,
             pgn_round_id: None,
@@ -1304,6 +1365,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
     let initial_centis = parse_initial_time_centis(&game);
     let increment_centis =
         parse_broadcast_tc_centis(&time_control).and_then(|(_, increment)| increment);
+    let board_number = parse_board_number(&game);
     let mut entry = LiveGameEntry {
         id: id.clone(),
         source: LiveSource::LichessServer,
@@ -1312,6 +1374,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
         white,
         black,
         time_control,
+        board_number,
         ongoing,
         status_text: v
             .get("status")
@@ -1684,6 +1747,7 @@ pub fn stream_lichess_game(
                             white: white.clone(),
                             black: black.clone(),
                             time_control: tc_header.clone(),
+                            board_number: None,
                             ongoing,
                             status_text: status_text.clone(),
                             pgn_round_id: None,
@@ -1820,6 +1884,7 @@ pub fn stream_lichess_game(
                         white: white.clone(),
                         black: black.clone(),
                         time_control: tc_header.clone(),
+                        board_number: None,
                         ongoing,
                         status_text: status_text.clone(),
                         pgn_round_id: None,
@@ -1867,6 +1932,7 @@ pub fn stream_lichess_game(
             white,
             black,
             time_control: tc_header,
+            board_number: None,
             ongoing,
             status_text,
             pgn_round_id: None,
@@ -2615,5 +2681,46 @@ mod tests {
         assert!(fin_overlays[0].finished);
         apply_broadcast_round_overlays(&mut entries, &fin_overlays);
         assert!(!entries[0].ongoing);
+    }
+
+    #[test]
+    fn parses_board_numbers_and_summarizes_round_time_controls() {
+        let g_round = parse_pgn(b"[Round \"7.14\"]\n[TimeControl \"90 min + 30 s/move\"]\n\n1. e4 *\n")
+            .unwrap()
+            .remove(0);
+        assert_eq!(parse_board_number(&g_round), Some(14));
+
+        let g_board = parse_pgn(b"[Round \"3\"]\n[Board \"4\"]\n\n1. d4 *\n")
+            .unwrap()
+            .remove(0);
+        assert_eq!(parse_board_number(&g_board), Some(4));
+
+        let g_plain = parse_pgn(b"[Round \"5\"]\n\n1. c4 *\n")
+            .unwrap()
+            .remove(0);
+        assert_eq!(parse_board_number(&g_plain), None);
+
+        let e1 = game_to_live_entry(
+            g_round,
+            LiveSource::LichessBroadcast,
+            "https://lichess.org/b/1".to_string(),
+            true,
+            None,
+            None,
+        );
+        let e2 = game_to_live_entry(
+            g_board,
+            LiveSource::LichessBroadcast,
+            "https://lichess.org/b/2".to_string(),
+            true,
+            None,
+            None,
+        );
+        let mut e3 = e1.clone();
+        e3.time_control = "90 min + 30 s/move".to_string();
+        assert_eq!(
+            summarize_round_time_control(&[e1, e2, e3], Some("fallback")).as_deref(),
+            Some("90 min + 30 s/move")
+        );
     }
 }

@@ -13,6 +13,40 @@ pub(crate) const SELECTED: Color32 = Color32::from_rgba_premultiplied(0x12, 0x51
 const TARGET: Color32 = Color32::from_rgba_premultiplied(0x06, 0x13, 0x06, 0x66);
 const DROP_TARGET: Color32 = Color32::from_rgba_premultiplied(0xE6, 0xF0, 0xDA, 0x38);
 
+/// Visual styling for rendering a chessboard (square palette and coordinate labels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardStyle {
+    pub light: Color32,
+    pub dark: Color32,
+    pub last_move: Color32,
+    pub selected: Color32,
+    pub show_coords: bool,
+}
+
+impl Default for BoardStyle {
+    fn default() -> Self {
+        Self {
+            light: LIGHT,
+            dark: DARK,
+            last_move: LAST_MOVE,
+            selected: SELECTED,
+            show_coords: true,
+        }
+    }
+}
+
+impl BoardStyle {
+    pub fn from_rgb(light_rgb: [u8; 3], dark_rgb: [u8; 3], show_coords: bool) -> Self {
+        Self {
+            light: Color32::from_rgb(light_rgb[0], light_rgb[1], light_rgb[2]),
+            dark: Color32::from_rgb(dark_rgb[0], dark_rgb[1], dark_rgb[2]),
+            last_move: LAST_MOVE,
+            selected: SELECTED,
+            show_coords,
+        }
+    }
+}
+
 pub struct BoardAnimData {
     time_elapsed: f32,
     animated: HashMap<Square, Square>,
@@ -113,8 +147,19 @@ pub fn mix_rects_for_anim(anim_prog: f32, rect1: Rect, rect2: Rect) -> Rect {
     Rect::from_center_size(center_mixed, rect2.size())
 }
 
-/// Draw an interactive board. Pieces can be moved by clicking or by dragging.
+/// Draw an interactive board with default styling. Pieces can be moved by clicking or by dragging.
 pub fn draw(ui: &mut Ui, tex: &PieceTextures, st: BoardState<'_>, side: f32) -> Option<BoardEvent> {
+    draw_with_style(ui, tex, st, side, BoardStyle::default())
+}
+
+/// Draw an interactive board using custom colors and coordinate visibility.
+pub fn draw_with_style(
+    ui: &mut Ui,
+    tex: &PieceTextures,
+    st: BoardState<'_>,
+    side: f32,
+    style: BoardStyle,
+) -> Option<BoardEvent> {
     let side = side.clamp(64.0, 4096.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
@@ -208,47 +253,49 @@ pub fn draw(ui: &mut Ui, tex: &PieceTextures, st: BoardState<'_>, side: f32) -> 
                 Vec2::splat(cell),
             );
             let dark = is_dark(sq);
-            painter.rect_filled(cell_rect, 0.0, if dark { DARK } else { LIGHT });
+            painter.rect_filled(cell_rect, 0.0, if dark { style.dark } else { style.light });
 
             if let Some((from, to)) = st.last_move
                 && (sq == from || sq == to)
             {
-                painter.rect_filled(cell_rect, 0.0, LAST_MOVE);
+                painter.rect_filled(cell_rect, 0.0, style.last_move);
             }
             if st.selected == Some(sq) {
-                painter.rect_filled(cell_rect, 0.0, SELECTED);
+                painter.rect_filled(cell_rect, 0.0, style.selected);
             }
         }
     }
 
     // Coordinates, drawn inside the edge squares.
-    let font = egui::FontId::proportional((cell * 0.16).max(9.0));
-    for i in 0..8u32 {
-        let file_sq = Square::from_coords(File::new(i), Rank::First);
-        let (fc, fr) = coords(file_sq, st.orientation);
-        painter.text(
-            pos2(
-                rect.left() + fc as f32 * cell + cell * 0.93,
-                rect.top() + fr as f32 * cell + cell * 0.93,
-            ),
-            egui::Align2::RIGHT_BOTTOM,
-            File::new(i).to_string(),
-            font.clone(),
-            contrast_text(is_dark(file_sq)),
-        );
+    if style.show_coords {
+        let font = egui::FontId::proportional((cell * 0.16).max(9.0));
+        for i in 0..8u32 {
+            let file_sq = Square::from_coords(File::new(i), Rank::First);
+            let (fc, fr) = coords(file_sq, st.orientation);
+            painter.text(
+                pos2(
+                    rect.left() + fc as f32 * cell + cell * 0.93,
+                    rect.top() + fr as f32 * cell + cell * 0.93,
+                ),
+                egui::Align2::RIGHT_BOTTOM,
+                File::new(i).to_string(),
+                font.clone(),
+                contrast_text_for_style(is_dark(file_sq), style),
+            );
 
-        let rank_sq = Square::from_coords(File::A, Rank::new(i));
-        let (rc, rr) = coords(rank_sq, st.orientation);
-        painter.text(
-            pos2(
-                rect.left() + rc as f32 * cell + cell * 0.07,
-                rect.top() + rr as f32 * cell + cell * 0.07,
-            ),
-            egui::Align2::LEFT_TOP,
-            (i + 1).to_string(),
-            font.clone(),
-            contrast_text(is_dark(rank_sq)),
-        );
+            let rank_sq = Square::from_coords(File::A, Rank::new(i));
+            let (rc, rr) = coords(rank_sq, st.orientation);
+            painter.text(
+                pos2(
+                    rect.left() + rc as f32 * cell + cell * 0.07,
+                    rect.top() + rr as f32 * cell + cell * 0.07,
+                ),
+                egui::Align2::LEFT_TOP,
+                (i + 1).to_string(),
+                font.clone(),
+                contrast_text_for_style(is_dark(rank_sq), style),
+            );
+        }
     }
 
     for sq in st.targets {
@@ -534,8 +581,17 @@ pub(crate) fn is_dark(sq: Square) -> bool {
     (sq.file().to_u32() + sq.rank().to_u32()).is_multiple_of(2)
 }
 
-fn contrast_text(dark_square: bool) -> Color32 {
-    if dark_square { LIGHT } else { DARK }
+fn contrast_text_for_style(dark_square: bool, style: BoardStyle) -> Color32 {
+    let bg = if dark_square { style.dark } else { style.light };
+    let other = if dark_square { style.light } else { style.dark };
+    let lum = |c: Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
+    if (lum(bg) - lum(other)).abs() >= 45.0 {
+        other
+    } else if lum(bg) >= 128.0 {
+        Color32::from_rgb(30, 34, 42)
+    } else {
+        Color32::from_rgb(236, 239, 244)
+    }
 }
 
 pub(crate) fn coords(sq: Square, orientation: Color) -> (i32, i32) {

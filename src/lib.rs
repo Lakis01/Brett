@@ -33,6 +33,7 @@ pub mod photos;
 pub mod players;
 pub mod position;
 pub mod print;
+pub mod puzzles;
 pub mod recent;
 pub mod repertoire;
 pub mod review;

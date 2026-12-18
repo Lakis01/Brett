@@ -572,7 +572,8 @@ pub fn parse_year_archive_html(html: &str) -> Vec<TwicTournament> {
 fn twic_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
         .build()
 }
 

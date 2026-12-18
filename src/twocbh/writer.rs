@@ -1253,6 +1253,36 @@ fn temp_path(target: &Path, unique: &str) -> PathBuf {
 const LID_TEAM_SEC: usize = 4;
 const DEFAULT_MAX_FIDE_PROBE: usize = 128;
 
+/// Fast incremental append of `games` into an existing `.2cbh` database
+/// (preserving all existing records, appending new players/events/sources, and
+/// rebuilding `.2lgd` without rewriting the entire database).
+pub fn append_games_to_2cbh(target_cbh: &Path, games: &[Game]) -> Result<TwoCbhWriteReport> {
+    if games.is_empty() {
+        return Ok(TwoCbhWriteReport { games: 0, bytes: 0 });
+    }
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("brett-2cbh-append-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let _guard = TempDirGuard(dir.clone());
+    let batch_path = dir.join("append_batch.2cbh");
+    write_database_with_options(
+        &batch_path,
+        TwoCbhWriteOptions {
+            allow_annotation_loss: true,
+            ..Default::default()
+        },
+        games.iter().cloned().map(Ok),
+    )?;
+    merge_updates_into_2cbh(target_cbh, &[batch_path])
+}
+
 /// Merge every `.2cbh` update directory/file and `.cbv` classic archive in
 /// `update_sources` into `target_cbh`, deduplicating entities and games,
 /// backfilling missing FIDE IDs, and rebuilding the `.2lgd` accelerator.

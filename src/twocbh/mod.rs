@@ -36,8 +36,9 @@ mod tests;
 
 pub use writer::{
     ALL_EXTENSIONS, CORE_EXTENSIONS, DERIVED_EXTENSIONS, TwoCbhWriteOptions, TwoCbhWriteReport,
-    core_companion_files, existing_companion_files, has_unsupported_annotations,
-    merge_updates_into_2cbh, write_database, write_database_with_options,
+    append_games_to_2cbh, core_companion_files, existing_companion_files,
+    has_unsupported_annotations, merge_updates_into_2cbh, write_database,
+    write_database_with_options,
 };
 
 use std::collections::HashMap;
@@ -472,13 +473,18 @@ impl TwoCbhFile {
         (1..self.count).filter(|&id| self.is_text(id)).collect()
     }
 
-    /// Decode a text record (such as the Mega tournament index in slot 1) as
-    /// HTML. The `.2cbg` payload starts with the usual magic, a length word
-    /// `a` at header bytes 8..12, and the content at `offset + 24`. The
-    /// English HTML block is located by searching for `<!DOCTYPE` or `<html`
-    /// and decoded with the shared UTF-8/Windows-1252 fallback. All bounds
-    /// are validated; this never panics.
-    pub fn text_html(&self, id: u32) -> Result<String> {
+    /// Returns `true` when `html` contains readable visible text outside HTML tags/head/style/script.
+    /// Rejects empty `<BODY></BODY>` stubs present as Block 0 in 2CBH multi-language records.
+    pub fn html_has_readable_text_slice(html: &str) -> bool {
+        html_has_readable_text(html)
+    }
+
+    /// Decode all non-empty language variants of a 2CBH text record.
+    ///
+    /// Modern 2CBH text records store a `00 10 05 00 | total_len | num_blocks` container
+    /// followed by `(lang_id: u32, block_len: u32, html_bytes)` entries where Block 0
+    /// (`lang_id = 0`) is often an empty `<BODY></BODY>` stub and `0x2a` is English.
+    pub fn text_html_variants(&self, id: u32) -> Result<Vec<crate::library::GuidingTextVariant>> {
         let record = self.record(id)?;
         let offset = le_u64(&record[8..16]) as usize;
         let header = self
@@ -501,13 +507,56 @@ impl TwoCbhFile {
                 self.cbg_path.display()
             )
         })?;
+
+        let mut variants: Vec<crate::library::GuidingTextVariant> = Vec::new();
+        if bytes.len() >= 12 && bytes[0..4] == [0x00, 0x10, 0x05, 0x00] {
+            let num_blocks = le_u32(&bytes[8..12]) as usize;
+            let mut off = 12usize;
+            for _ in 0..num_blocks.min(64) {
+                if off + 8 > bytes.len() {
+                    break;
+                }
+                let lang_id = le_u32(&bytes[off..off + 4]);
+                let block_len = le_u32(&bytes[off + 4..off + 8]) as usize;
+                off += 8;
+                let Some(end) = off.checked_add(block_len) else {
+                    break;
+                };
+                if end > bytes.len() {
+                    break;
+                }
+                let raw_block = &bytes[off..end];
+                off = end;
+                let nul_end = raw_block
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_block.len());
+                let decoded = decode_text(&raw_block[..nul_end]);
+                if !html_has_readable_text(&decoded) {
+                    continue;
+                }
+                let (code, label) = text_lang_info(lang_id);
+                if !variants.iter().any(|v| v.lang_id == lang_id) {
+                    variants.push(crate::library::GuidingTextVariant {
+                        lang_id,
+                        code,
+                        label,
+                        html: decoded,
+                    });
+                }
+            }
+            // Prefer English (0x2a) first if present.
+            variants.sort_by_key(|v| if v.lang_id == 0x2a { 0 } else { 1 });
+            if !variants.is_empty() {
+                return Ok(variants);
+            }
+        }
+
+        // Legacy / fallback: scan for HTML documents delimited by `<html>`/`<!doctype`.
         let lower = bytes
             .iter()
             .map(|byte| byte.to_ascii_lowercase())
             .collect::<Vec<u8>>();
-        // Stop cleanly at NUL or the first closing `</html>` so multi-language
-        // or trailing binary padding in `.2cbg` text records isn't duplicated.
-        let mut html_blocks: Vec<&[u8]> = Vec::new();
         let mut scan = 0usize;
         while scan < lower.len() {
             let doctype_at = find_subslice(&lower[scan..], b"<!doctype").map(|r| scan + r);
@@ -529,29 +578,43 @@ impl TwoCbhFile {
                 });
             let block = &bytes[start..close_end];
             if !block.is_empty() {
-                html_blocks.push(block);
+                let decoded = decode_text(block);
+                if html_has_readable_text(&decoded) {
+                    variants.push(crate::library::GuidingTextVariant {
+                        lang_id: 0,
+                        code: "EN",
+                        label: "Default",
+                        html: decoded,
+                    });
+                }
             }
             if close_end <= start {
                 break;
             }
             scan = close_end;
         }
-        let slice = if let Some(first) = html_blocks.first().copied() {
-            // If multiple language variants exist, prefer an English/neutral block when detectable.
-            html_blocks
-                .iter()
-                .copied()
-                .find(|blk| {
-                    let s = decode_text(blk);
-                    let l = s.to_ascii_lowercase();
-                    !l.contains("lang=\"de\"") && !l.contains("lang=\"fr\"")
-                })
-                .unwrap_or(first)
-        } else {
+        if variants.is_empty() {
             let nul_end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            &bytes[..nul_end]
-        };
-        Ok(decode_text(slice))
+            let decoded = decode_text(&bytes[..nul_end]);
+            if html_has_readable_text(&decoded) {
+                variants.push(crate::library::GuidingTextVariant {
+                    lang_id: 0,
+                    code: "EN",
+                    label: "Default",
+                    html: decoded,
+                });
+            }
+        }
+        Ok(variants)
+    }
+
+    /// Decode the primary (English-preferred) HTML block of a 2CBH text record.
+    pub fn text_html(&self, id: u32) -> Result<String> {
+        let mut variants = self.text_html_variants(id)?;
+        if variants.is_empty() {
+            bail!("2CBG text record {id} has no readable content");
+        }
+        Ok(variants.remove(0).html)
     }
 
     /// Read and validate one `.2cbg` record.
@@ -957,6 +1020,14 @@ impl TwoCbhLibrary {
         self.file.text_html(id).ok()
     }
 
+    /// All non-empty language variants of a text record, English first when present.
+    pub fn text_html_variants(&self, id: u32) -> Option<Vec<crate::library::GuidingTextVariant>> {
+        self.file
+            .text_html_variants(id)
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+
     fn text_event_map(&self) -> &HashMap<String, Vec<(String, u32)>> {
         self.text_event_index.get_or_init(|| {
             let mut map: HashMap<String, Vec<(String, u32)>> = HashMap::new();
@@ -1043,28 +1114,34 @@ impl TwoCbhLibrary {
                     out.extend(ids);
                 }
             }
-            if !out.is_empty() {
-                out.sort_unstable();
-                out.dedup();
-                return out;
-            }
+            out.sort_unstable();
+            out.dedup();
+            return out;
         }
-        // Fallback: scan headers.
+        // Fallback: match event entity ids first, then scan raw `.2cbh` records
+        // without allocating headers (bounded so large unindexed DBs never stall the UI).
+        let bound = self.entity_bound();
+        let mut matching_events = std::collections::HashSet::new();
+        for entity in 0..bound as u32 {
+            let (place, title) = self.names.event(entity);
+            if title.trim().to_lowercase() != want_event {
+                continue;
+            }
+            if !want_site.is_empty() && place.trim().to_lowercase() != want_site {
+                continue;
+            }
+            matching_events.insert(entity);
+        }
+        if matching_events.is_empty() || self.len() > 100_000 {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for index in 0..self.len() {
-            let headers = self.game_headers(index);
-            let header = |key: &str| {
-                headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
-                    .map(|(_, value)| value.to_string())
-                    .unwrap_or_default()
-            };
-            if header("Event").trim().to_lowercase() == want_event
-                && (want_site.is_empty() || header("Site").trim().to_lowercase() == want_site)
-                && let Some(id) = self.record_id_for_index(index)
-            {
-                out.push(id);
+        for entry in &self.entries {
+            if let Ok(record) = self.file.record(entry.id) {
+                let event_id = le_u32(&record[0x10..0x14]);
+                if matching_events.contains(&event_id) {
+                    out.push(entry.id);
+                }
             }
         }
         out
@@ -1674,6 +1751,10 @@ impl GameLibrary for TwoCbhLibrary {
         TwoCbhLibrary::text_html(self, id).map(|html| vec![html])
     }
 
+    fn guiding_text_variants(&self, id: u32) -> Option<Vec<crate::library::GuidingTextVariant>> {
+        TwoCbhLibrary::text_html_variants(self, id)
+    }
+
     fn find_guiding_text(&self, event: &str, site: &str) -> Option<u32> {
         TwoCbhLibrary::find_text_for_event(self, event, site)
     }
@@ -1691,10 +1772,10 @@ impl GameLibrary for TwoCbhLibrary {
                 indices.push(index);
             }
         }
-        if indices.is_empty() {
-            return None;
-        }
         let _ = accelerator.block_count();
+        if indices.is_empty() {
+            return Some(Vec::new());
+        }
         indices.sort_unstable();
         indices.dedup();
         if let Some(want_year) = year {
@@ -2245,4 +2326,61 @@ fn start_id_from_record(record: &[u8]) -> Option<u16> {
     (START_ID_BASE..=u32::from(u16::MAX))
         .contains(&value)
         .then(|| (value - START_ID_BASE) as u16)
+}
+
+fn text_lang_info(lang_id: u32) -> (&'static str, &'static str) {
+    match lang_id {
+        0x2a => ("EN", "English"),
+        0x35 => ("DE", "Deutsch"),
+        0x31 => ("ES", "Español"),
+        0x2b => ("FR", "Français"),
+        0x46 => ("IT", "Italiano"),
+        0x67 => ("NL", "Nederlands"),
+        0x75 => ("PL", "Polski"),
+        0x00 => ("EN", "Default"),
+        _ => ("ALT", "Other"),
+    }
+}
+
+/// Returns `true` when decoded HTML contains readable visible text outside tags/head/style/script.
+pub fn html_has_readable_text(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < html.len() {
+        let b = html.as_bytes()[i];
+        if b == b'<' {
+            for skip in ["<head", "<style", "<script", "<!--"] {
+                if lower[i..].starts_with(skip) {
+                    let close = match skip {
+                        "<!--" => "-->",
+                        "<head" => "</head>",
+                        "<style" => "</style>",
+                        _ => "</script>",
+                    };
+                    if let Some(end_rel) = lower[i..].find(close) {
+                        i += end_rel + close.len();
+                        break;
+                    }
+                    return false;
+                }
+            }
+            if let Some(gt) = html[i..].find('>') {
+                i += gt + 1;
+                continue;
+            }
+            break;
+        }
+        let Some(ch) = html[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() && ch != '\u{a0}' {
+            if html[i..].starts_with("&nbsp;") {
+                i += "&nbsp;".len();
+                continue;
+            }
+            return true;
+        }
+        i += ch.len_utf8();
+    }
+    false
 }

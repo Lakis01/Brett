@@ -180,15 +180,17 @@ enum RightTab {
     /// Only shown while a preparation session is active.
     Preparation,
     Repertoire,
+    Puzzles,
 }
 
 impl RightTab {
-    const ALL: [RightTab; 5] = [
+    const ALL: [RightTab; 6] = [
         RightTab::Moves,
         RightTab::Tree,
         RightTab::Engine,
         RightTab::Preparation,
         RightTab::Repertoire,
+        RightTab::Puzzles,
     ];
 
     fn index(self) -> usize {
@@ -198,6 +200,7 @@ impl RightTab {
             Self::Engine => 2,
             Self::Preparation => 3,
             Self::Repertoire => 4,
+            Self::Puzzles => 5,
         }
     }
 
@@ -208,6 +211,7 @@ impl RightTab {
             Self::Engine => "Engine",
             Self::Preparation => "Prep",
             Self::Repertoire => "Repertoire",
+            Self::Puzzles => "Puzzles",
         }
     }
 
@@ -218,6 +222,7 @@ impl RightTab {
             Self::Engine => "Engine",
             Self::Preparation => "Prep",
             Self::Repertoire => "Repertoire",
+            Self::Puzzles => "Puzzles",
         }
     }
 
@@ -228,6 +233,7 @@ impl RightTab {
             "engine" => Some(Self::Engine),
             "prep" | "preparation" => Some(Self::Preparation),
             "repertoire" | "train" => Some(Self::Repertoire),
+            "puzzles" | "puzzle" => Some(Self::Puzzles),
             _ => None,
         }
     }
@@ -268,6 +274,7 @@ enum FileDialogTarget {
     ImportRepertoirePgn,
     EngineBrowse(usize),
     PlayerPortrait(String),
+    PieceSetFolder,
     ImportSettings,
     ImportAnalysisCache,
     SetupImage,
@@ -311,7 +318,23 @@ enum TwicIndexMsg {
 
 enum TwicDownloadMsg {
     Progress(usize, usize, String),
-    Done(Result<(Vec<Game>, Option<u32>), String>),
+    DoneActiveDb {
+        target_shelf: usize,
+        unique_games: Vec<Game>,
+        skipped: usize,
+        total: usize,
+        max_issue: Option<u32>,
+    },
+    DoneNewDatabase {
+        path: PathBuf,
+        written: usize,
+        max_issue: Option<u32>,
+    },
+    DoneGames {
+        games: Vec<Game>,
+        max_issue: Option<u32>,
+    },
+    Failed(String),
 }
 
 enum LeagueDirMsg {
@@ -747,6 +770,7 @@ impl EngineLimitMode {
 enum SettingsTab {
     #[default]
     General,
+    Appearance,
     Databases,
     MyGames,
     Engines,
@@ -754,8 +778,9 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
+        Self::Appearance,
         Self::Databases,
         Self::MyGames,
         Self::Engines,
@@ -765,6 +790,7 @@ impl SettingsTab {
     const fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Databases => "Databases & Prep",
             Self::MyGames => "My Games & Online",
             Self::Engines => "Engines",
@@ -1922,6 +1948,10 @@ pub struct App {
     guiding_open: bool,
     guiding_title: String,
     guiding_document: crate::guiding::GuidingTextDocument,
+    guiding_variants: Vec<crate::library::GuidingTextVariant>,
+    guiding_selected_lang: usize,
+    guiding_event_hint: Option<(String, String)>,
+    report_catalog_cache: Option<(PathBuf, usize, Vec<(u32, String)>)>,
     guiding_db_path: Option<PathBuf>,
     guiding_images: HashMap<String, egui::TextureHandle>,
     retired_textures_prev: Vec<egui::TextureHandle>,
@@ -2007,14 +2037,22 @@ pub struct App {
     right_tab: RightTab,
     /// Show several right-panel sections at once.
     multi_view: bool,
-    visible_tabs: [bool; 5],
+    visible_tabs: [bool; 6],
     repertoires: Vec<Repertoire>,
     selected_repertoire: Option<usize>,
     repertoire_mode: RepertoireMode,
     repertoire_new_name: String,
     repertoire_new_color: Color,
+    repertoire_help_open: bool,
     repertoire_status: String,
     train_session: Option<TrainSession>,
+    puzzle_stats: crate::puzzles::PuzzleStats,
+    active_puzzle: Option<crate::puzzles::ActivePuzzleSession>,
+    puzzle_queue: VecDeque<crate::puzzles::PuzzleData>,
+    puzzle_theme: crate::puzzles::PuzzleTheme,
+    puzzle_rx: Option<mpsc::Receiver<Result<Vec<crate::puzzles::PuzzleData>, String>>>,
+    puzzle_loading: bool,
+    puzzle_status: String,
     players: PlayerDirectory,
     players_rx: Option<mpsc::Receiver<PlayerDirectoryMessage>>,
     players_job: Option<PathBuf>,
@@ -2224,6 +2262,16 @@ pub struct App {
     /// Championship lineage used for the gold crown.
     champion_lineage: ChampionLineage,
     category_colors: settings::GameCategoryColors,
+    board_theme: settings::BoardTheme,
+    board_light_rgb: [u8; 3],
+    board_dark_rgb: [u8; 3],
+    board_show_coords: bool,
+    piece_set: settings::PieceSetChoice,
+    custom_piece_set_dir: Option<String>,
+    piece_set_status: Option<String>,
+    ui_scale_percent: u16,
+    font_scale_percent: u16,
+    last_applied_scale: (u16, u16),
     /// Player whose portrait is open in the standalone viewer.
     photo_viewer: Option<String>,
     show_nav_buttons: bool,
@@ -2634,6 +2682,14 @@ pub struct App {
     settings_trend_min_games: u32,
     settings_trend_source: crate::recent::TrendSource,
     settings_category_colors: settings::GameCategoryColors,
+    settings_board_theme: settings::BoardTheme,
+    settings_board_light_rgb: [u8; 3],
+    settings_board_dark_rgb: [u8; 3],
+    settings_board_show_coords: bool,
+    settings_piece_set: settings::PieceSetChoice,
+    settings_custom_piece_set_dir: String,
+    settings_ui_scale_percent: u16,
+    settings_font_scale_percent: u16,
     settings_token: String,
     settings_token_visible: bool,
     settings_token_from_env: bool,
@@ -2850,6 +2906,10 @@ impl App {
             guiding_open: false,
             guiding_title: String::new(),
             guiding_document: crate::guiding::GuidingTextDocument::default(),
+            guiding_variants: Vec::new(),
+            guiding_selected_lang: 0,
+            guiding_event_hint: None,
+            report_catalog_cache: None,
             guiding_db_path: None,
             guiding_images: HashMap::new(),
             retired_textures_prev: Vec::new(),
@@ -2924,14 +2984,22 @@ impl App {
             left_tab: LeftTab::Games,
             right_tab: RightTab::Moves,
             multi_view: false,
-            visible_tabs: [true, false, false, false, false],
+            visible_tabs: [true, false, false, false, false, false],
             repertoires: repertoire::list_repertoires(),
             selected_repertoire: None,
             repertoire_mode: RepertoireMode::Build,
             repertoire_new_name: String::new(),
             repertoire_new_color: Color::White,
+            repertoire_help_open: false,
             repertoire_status: String::new(),
             train_session: None,
+            puzzle_stats: crate::puzzles::PuzzleStats::load(),
+            active_puzzle: None,
+            puzzle_queue: VecDeque::new(),
+            puzzle_theme: crate::puzzles::PuzzleTheme::default(),
+            puzzle_rx: None,
+            puzzle_loading: false,
+            puzzle_status: String::new(),
             players: PlayerDirectory::default(),
             players_rx: None,
             players_job: None,
@@ -3097,6 +3165,16 @@ impl App {
             photo_size: display_prefs.photo_size,
             champion_lineage: display_prefs.champion_lineage,
             category_colors: display_prefs.category_colors,
+            board_theme: display_prefs.board_theme,
+            board_light_rgb: display_prefs.board_light_rgb,
+            board_dark_rgb: display_prefs.board_dark_rgb,
+            board_show_coords: display_prefs.board_show_coords,
+            piece_set: display_prefs.piece_set,
+            custom_piece_set_dir: display_prefs.custom_piece_set_dir.clone(),
+            piece_set_status: None,
+            ui_scale_percent: display_prefs.ui_scale_percent.clamp(80, 160),
+            font_scale_percent: display_prefs.font_scale_percent.clamp(85, 150),
+            last_applied_scale: (0, 0),
             photo_viewer: None,
             show_nav_buttons: display_prefs.show_nav_buttons,
             touch_mode: display_prefs.touch_mode,
@@ -3490,6 +3568,17 @@ impl App {
             settings_trend_min_games: display_prefs.trend_min_games,
             settings_trend_source: display_prefs.trend_source,
             settings_category_colors: display_prefs.category_colors,
+            settings_board_theme: display_prefs.board_theme,
+            settings_board_light_rgb: display_prefs.board_light_rgb,
+            settings_board_dark_rgb: display_prefs.board_dark_rgb,
+            settings_board_show_coords: display_prefs.board_show_coords,
+            settings_piece_set: display_prefs.piece_set,
+            settings_custom_piece_set_dir: display_prefs
+                .custom_piece_set_dir
+                .clone()
+                .unwrap_or_default(),
+            settings_ui_scale_percent: display_prefs.ui_scale_percent.clamp(80, 160),
+            settings_font_scale_percent: display_prefs.font_scale_percent.clamp(85, 150),
             settings_token: String::new(),
             settings_token_visible: false,
             settings_token_from_env: false,
@@ -3498,6 +3587,8 @@ impl App {
             textures: PieceTextures::load(&cc.egui_ctx),
             ctx: cc.egui_ctx.clone(),
         };
+        app.reload_piece_textures(&cc.egui_ctx);
+        app.apply_ui_and_font_scale(&cc.egui_ctx);
 
         app.default_database_format =
             DatabaseFormat::from_config(&display_prefs.default_database_format);
@@ -3507,7 +3598,7 @@ impl App {
             app.selected_repertoire = Some(0);
         }
         app.multi_view = display_prefs.multi_view;
-        let mut restored_tabs = [false; 5];
+        let mut restored_tabs = [false; 6];
         for name in &display_prefs.visible_tab_names {
             if let Some(tab) = RightTab::from_config_name(name)
                 && tab != RightTab::Preparation
@@ -4665,7 +4756,7 @@ impl App {
                                 .map(|s| s.to_string_lossy().to_string())
                                 .unwrap_or_else(|| "Repertoire".to_string());
                             let id = repertoire::unique_id_for_name(&name, &self.repertoires);
-                            let mut rep = Repertoire::new(id, name.clone(), self.orientation);
+                            let mut rep = Repertoire::new(id, name.clone(), self.repertoire_new_color);
                             rep.set_game(&game);
                             let _ = repertoire::save_repertoire(&rep);
                             self.repertoires.push(rep);
@@ -4716,6 +4807,15 @@ impl App {
                             self.status = format!("Could not save the portrait: {err:#}");
                         }
                     }
+                }
+                FileDialogTarget::PieceSetFolder => {
+                    let s = path.display().to_string();
+                    self.settings_piece_set = crate::settings::PieceSetChoice::CustomFolder;
+                    self.settings_custom_piece_set_dir = s.clone();
+                    self.piece_set = crate::settings::PieceSetChoice::CustomFolder;
+                    self.custom_piece_set_dir = Some(s);
+                    let ctx = self.ctx.clone();
+                    self.reload_piece_textures(&ctx);
                 }
                 FileDialogTarget::ImportSettings => {
                     match crate::settings::SettingsBundle::import_from_file(&path) {
@@ -5924,24 +6024,18 @@ impl App {
         let target_title = self.shelf_entry_title(target_shelf_index);
         let mut added = 0usize;
         let mut skipped = 0usize;
-        let mut new_ids = Vec::new();
-        let mut at = insert_at;
 
         if target_shelf_index == self.active_db_index {
             self.persist_current_edit();
-            for game in games {
-                if let Some(id) = self.session.insert_game_dedup(game, &self.edited, at) {
-                    added += 1;
-                    new_ids.push(id);
-                    if let Some(pos) = at.as_mut() {
-                        *pos += 1;
-                    }
-                } else {
-                    skipped += 1;
-                }
-            }
+            let (new_ids, count_skipped) =
+                self.session
+                    .insert_games_dedup(games, &self.edited, insert_at);
+            added = new_ids.len();
+            skipped = count_skipped;
             if added > 0 {
                 self.session_dirty = true;
+                self.session_revision = self.session_revision.wrapping_add(1);
+                self.games_filter_cache = None;
                 self.selected_slots = new_ids.iter().copied().collect();
                 self.selection_anchor = new_ids.last().copied();
                 if self.current_slot.is_none()
@@ -5951,20 +6045,12 @@ impl App {
                 }
             }
         } else if let Some(Some(parked)) = self.shelf_entries.get_mut(target_shelf_index) {
-            for game in games {
-                if parked
+            let (inserted_ids, count_skipped) =
+                parked
                     .session
-                    .insert_game_dedup(game, &parked.edited, at)
-                    .is_some()
-                {
-                    added += 1;
-                    if let Some(pos) = at.as_mut() {
-                        *pos += 1;
-                    }
-                } else {
-                    skipped += 1;
-                }
-            }
+                    .insert_games_dedup(games, &parked.edited, insert_at);
+            added = inserted_ids.len();
+            skipped = count_skipped;
             if added > 0 {
                 parked.session_dirty = true;
             }
@@ -6191,13 +6277,48 @@ impl App {
         {
             return Some((DatabaseFormat::from_path(path), path.to_path_buf()));
         }
-        if let Some(library) = self.library.as_ref()
-            && Self::is_writable_in_place_path(library.path())
-        {
+        if let Some(library) = self.library.as_ref() {
             let path = library.path();
-            return Some((DatabaseFormat::from_path(path), path.to_path_buf()));
+            if Self::is_writable_in_place_path(path)
+                || (DatabaseFormat::from_path(path) == DatabaseFormat::TwoCbh
+                    && !is_read_only_export_target(path)
+                    && self.pure_append_2cbh_slots(path).is_some())
+            {
+                return Some((DatabaseFormat::from_path(path), path.to_path_buf()));
+            }
         }
         None
+    }
+
+    /// Returns the appended slot IDs when the current session preserves all
+    /// primary `.2cbh` rows untouched at the front and only adds new rows at
+    /// the tail, allowing an O(appended) incremental `.2cbh` append + `.2lgd`
+    /// rebuild instead of rewriting all records.
+    fn pure_append_2cbh_slots(&self, path: &Path) -> Option<Vec<usize>> {
+        if DatabaseFormat::from_path(path) != DatabaseFormat::TwoCbh {
+            return None;
+        }
+        let lib = self.library.as_ref()?;
+        if !self.two_cbh_export_would_overwrite_source(path) {
+            return None;
+        }
+        let orig_len = lib.len();
+        let slots = self.session.slots();
+        if slots.len() <= orig_len {
+            return None;
+        }
+        for (pos, slot) in slots[..orig_len].iter().enumerate() {
+            if slot.source_index() != Some(pos)
+                || !slot.is_primary()
+                || slot.has_header_override()
+                || self.edited.contains_key(&slot.id)
+                || (self.dirty && self.current_slot == Some(slot.id))
+            {
+                return None;
+            }
+        }
+        let appended: Vec<usize> = slots[orig_len..].iter().map(|s| s.id).collect();
+        Some(appended)
     }
 
     fn clear_all_dirty_flags(&mut self) {
@@ -6358,47 +6479,6 @@ impl App {
             let mut kept_primary = vec![false; orig_len];
 
             for slot in self.session.slots() {
-                let (white, black, event, result, variant) =
-                    if let Some(game) = self.edited.get(&slot.id) {
-                        (
-                            game.header("White").unwrap_or("?").to_string(),
-                            game.header("Black").unwrap_or("?").to_string(),
-                            game.header("Event").unwrap_or("?").to_string(),
-                            game.header("Result").unwrap_or("*").to_string(),
-                            game.header("Variant").unwrap_or("").to_string(),
-                        )
-                    } else if self.current_slot == Some(slot.id)
-                        && let Some(game) = self.current.as_ref()
-                    {
-                        (
-                            game.header("White").unwrap_or("?").to_string(),
-                            game.header("Black").unwrap_or("?").to_string(),
-                            game.header("Event").unwrap_or("?").to_string(),
-                            game.header("Result").unwrap_or("*").to_string(),
-                            game.header("Variant").unwrap_or("").to_string(),
-                        )
-                    } else {
-                        let hdrs = slot.headers_with(Some(lib));
-                        (
-                            header_val(hdrs, "White"),
-                            header_val(hdrs, "Black"),
-                            header_val(hdrs, "Event"),
-                            header_val(hdrs, "Result"),
-                            header_val(hdrs, "Variant"),
-                        )
-                    };
-
-                if !is_supported_save_variant(&variant) {
-                    summary.unsupported_variants.push((
-                        slot.id,
-                        format!(
-                            "{} [Variant: {}]",
-                            format_save_game_label(&white, &black, &event, &result),
-                            variant.trim()
-                        ),
-                    ));
-                }
-
                 if slot.is_primary()
                     && let Some(orig_idx) = slot.source_index()
                     && orig_idx < orig_len
@@ -6408,6 +6488,45 @@ impl App {
                         || slot.has_header_override()
                         || (self.dirty && self.current_slot == Some(slot.id));
                     if is_modified {
+                        let (white, black, event, result, variant) =
+                            if let Some(game) = self.edited.get(&slot.id) {
+                                (
+                                    game.header("White").unwrap_or("?").to_string(),
+                                    game.header("Black").unwrap_or("?").to_string(),
+                                    game.header("Event").unwrap_or("?").to_string(),
+                                    game.header("Result").unwrap_or("*").to_string(),
+                                    game.header("Variant").unwrap_or("").to_string(),
+                                )
+                            } else if self.current_slot == Some(slot.id)
+                                && let Some(game) = self.current.as_ref()
+                            {
+                                (
+                                    game.header("White").unwrap_or("?").to_string(),
+                                    game.header("Black").unwrap_or("?").to_string(),
+                                    game.header("Event").unwrap_or("?").to_string(),
+                                    game.header("Result").unwrap_or("*").to_string(),
+                                    game.header("Variant").unwrap_or("").to_string(),
+                                )
+                            } else {
+                                let hdrs = slot.headers_with(Some(lib));
+                                (
+                                    header_val(hdrs, "White"),
+                                    header_val(hdrs, "Black"),
+                                    header_val(hdrs, "Event"),
+                                    header_val(hdrs, "Result"),
+                                    header_val(hdrs, "Variant"),
+                                )
+                            };
+                        if !is_supported_save_variant(&variant) {
+                            summary.unsupported_variants.push((
+                                slot.id,
+                                format!(
+                                    "{} [Variant: {}]",
+                                    format_save_game_label(&white, &black, &event, &result),
+                                    variant.trim()
+                                ),
+                            ));
+                        }
                         summary.modified_count += 1;
                         if summary.modified_samples.len() < 25 {
                             summary
@@ -6418,6 +6537,45 @@ impl App {
                         summary.unchanged_count += 1;
                     }
                 } else {
+                    let (white, black, event, result, variant) =
+                        if let Some(game) = self.edited.get(&slot.id) {
+                            (
+                                game.header("White").unwrap_or("?").to_string(),
+                                game.header("Black").unwrap_or("?").to_string(),
+                                game.header("Event").unwrap_or("?").to_string(),
+                                game.header("Result").unwrap_or("*").to_string(),
+                                game.header("Variant").unwrap_or("").to_string(),
+                            )
+                        } else if self.current_slot == Some(slot.id)
+                            && let Some(game) = self.current.as_ref()
+                        {
+                            (
+                                game.header("White").unwrap_or("?").to_string(),
+                                game.header("Black").unwrap_or("?").to_string(),
+                                game.header("Event").unwrap_or("?").to_string(),
+                                game.header("Result").unwrap_or("*").to_string(),
+                                game.header("Variant").unwrap_or("").to_string(),
+                            )
+                        } else {
+                            let hdrs = slot.headers_with(Some(lib));
+                            (
+                                header_val(hdrs, "White"),
+                                header_val(hdrs, "Black"),
+                                header_val(hdrs, "Event"),
+                                header_val(hdrs, "Result"),
+                                header_val(hdrs, "Variant"),
+                            )
+                        };
+                    if !is_supported_save_variant(&variant) {
+                        summary.unsupported_variants.push((
+                            slot.id,
+                            format!(
+                                "{} [Variant: {}]",
+                                format_save_game_label(&white, &black, &event, &result),
+                                variant.trim()
+                            ),
+                        ));
+                    }
                     summary.added_count += 1;
                     if summary.added_samples.len() < 25 {
                         summary
@@ -6442,7 +6600,15 @@ impl App {
                 }
             }
         } else {
+            let skip_large_primary = self.session.len() > 50_000;
             for slot in self.session.slots() {
+                if skip_large_primary
+                    && slot.is_primary()
+                    && !self.edited.contains_key(&slot.id)
+                    && !slot.has_header_override()
+                {
+                    continue;
+                }
                 let (white, black, event, result, variant) =
                     if let Some(game) = self.edited.get(&slot.id) {
                         (
@@ -7498,7 +7664,11 @@ impl App {
                     .to_string();
             return;
         }
-        let allowed_in_place = allow_in_place && Self::is_writable_in_place_path(&path);
+        let pure_append_source = allow_in_place
+            && !is_read_only_export_target(&path)
+            && self.pure_append_2cbh_slots(&path).is_some();
+        let allowed_in_place =
+            (allow_in_place && Self::is_writable_in_place_path(&path)) || pure_append_source;
         if !allowed_in_place && self.two_cbh_export_would_overwrite_source(&path) {
             self.status =
                 "Refusing to overwrite the open source database. Choose a new file.".to_string();
@@ -7506,11 +7676,35 @@ impl App {
         }
 
         let existing = crate::twocbh::existing_companion_files(&path);
-        let annotations = match self.session_has_annotations() {
-            Ok(annotations) => annotations,
-            Err(err) => {
-                self.status = format!("2CBH save failed: {err}");
-                return;
+        let annotations = if pure_append_source {
+            let mut found = false;
+            if let Some(appended_ids) = self.pure_append_2cbh_slots(&path) {
+                for id in appended_ids {
+                    let game = self
+                        .session
+                        .load(id, &self.edited)
+                        .map_err(|err| format!("{err:#}"));
+                    match game {
+                        Ok(g) if crate::twocbh::has_unsupported_annotations(&g) => {
+                            found = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.status = format!("2CBH save failed: {err}");
+                            return;
+                        }
+                    }
+                }
+            }
+            found
+        } else {
+            match self.session_has_annotations() {
+                Ok(annotations) => annotations,
+                Err(err) => {
+                    self.status = format!("2CBH save failed: {err}");
+                    return;
+                }
             }
         };
         let games = self.session.len();
@@ -7534,7 +7728,17 @@ impl App {
     }
 
     fn session_has_annotations(&self) -> Result<bool, String> {
+        let primary_is_2cbh = self
+            .current_database_format()
+            .is_some_and(|fmt| fmt == DatabaseFormat::TwoCbh);
+        let skip_untouched_primary = primary_is_2cbh || self.session.len() > 50_000;
         for slot in self.session.slots() {
+            if skip_untouched_primary
+                && slot.is_primary()
+                && !self.edited.contains_key(&slot.id)
+            {
+                continue;
+            }
             let game = self
                 .session
                 .load(slot.id, &self.edited)
@@ -7575,6 +7779,59 @@ impl App {
         close_after: bool,
     ) {
         self.persist_current_edit();
+        if let Some(appended_ids) = self.pure_append_2cbh_slots(path) {
+            let mut appended_games = Vec::with_capacity(appended_ids.len());
+            for id in appended_ids {
+                match self.session.load(id, &self.edited) {
+                    Ok(game) => appended_games.push(game),
+                    Err(err) => {
+                        self.status = format!("2CBH append failed: {err:#}");
+                        return;
+                    }
+                }
+            }
+            // Drop open mmaps on `path` before appending in-place so Windows file locks clear.
+            if self
+                .tree_library
+                .as_ref()
+                .is_some_and(|lib| same_file_path(lib.path(), path))
+            {
+                self.tree_library = None;
+            }
+            if self
+                .pos_search_target_lib
+                .as_ref()
+                .is_some_and(|lib| same_file_path(lib.path(), path))
+            {
+                self.pos_search_target_lib = None;
+            }
+            if self
+                .library
+                .as_ref()
+                .is_some_and(|lib| same_file_path(lib.path(), path))
+            {
+                self.library = None;
+                self.session = crate::session::GameList::empty();
+            }
+            match crate::twocbh::append_games_to_2cbh(path, &appended_games) {
+                Ok(report) => {
+                    self.status = format!(
+                        "Appended {} to {} ({}).",
+                        games_label(report.games),
+                        path.display(),
+                        human_bytes(report.bytes)
+                    );
+                    self.finish_saved_database(path, close_after);
+                }
+                Err(err) => {
+                    self.status = format!("2CBH append failed: {err:#}");
+                    if !close_after {
+                        self.reload_saved_library_preserving_selection(path);
+                    }
+                }
+            }
+            return;
+        }
         match self.try_write_two_cbh_export(path, allow_annotation_loss) {
             Ok(report) => {
                 self.status = format!(
@@ -7941,12 +8198,14 @@ impl App {
             return;
         }
         let date_str = print_date();
-        let action = crate::setup::draw_setup_dialog(
+        let board_style = self.board_style();
+        let action = crate::setup::draw_setup_dialog_with_style(
             ctx,
             &mut self.setup_open,
             &mut self.setup_state,
             &self.textures,
             &date_str,
+            board_style,
         );
         match action {
             crate::setup::SetupAction::StartGame(game) => {
@@ -9327,8 +9586,90 @@ impl App {
             engine_time_ms: self.engine_time_ms,
             prep_filter_facing_color: self.prep_filter_facing_color,
             category_colors: self.category_colors,
+            board_theme: self.board_theme,
+            board_light_rgb: self.board_light_rgb,
+            board_dark_rgb: self.board_dark_rgb,
+            board_show_coords: self.board_show_coords,
+            piece_set: self.piece_set,
+            custom_piece_set_dir: self.custom_piece_set_dir.clone(),
+            ui_scale_percent: self.ui_scale_percent.clamp(80, 160),
+            font_scale_percent: self.font_scale_percent.clamp(85, 150),
             review_preset: self.review_preset,
             review_engine_preset: self.review_engine_preset,
+        }
+    }
+
+    fn reload_piece_textures(&mut self, ctx: &egui::Context) {
+        let (choice, custom_dir) = if self.show_settings {
+            let trimmed = self.settings_custom_piece_set_dir.trim();
+            (
+                self.settings_piece_set,
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed)),
+            )
+        } else {
+            (
+                self.piece_set,
+                self.custom_piece_set_dir.as_deref().map(PathBuf::from),
+            )
+        };
+        let (textures, notice) = PieceTextures::load_with_choice(ctx, choice, custom_dir.as_deref());
+        self.textures = textures;
+        self.piece_set_status = notice;
+    }
+
+    fn board_style(&self) -> board::BoardStyle {
+        if self.show_settings {
+            board::BoardStyle::from_rgb(
+                self.settings_board_light_rgb,
+                self.settings_board_dark_rgb,
+                self.settings_board_show_coords,
+            )
+        } else {
+            board::BoardStyle::from_rgb(
+                self.board_light_rgb,
+                self.board_dark_rgb,
+                self.board_show_coords,
+            )
+        }
+    }
+
+    fn apply_ui_and_font_scale(&mut self, ctx: &egui::Context) {
+        let (ui_pct, font_pct) = if self.show_settings {
+            (self.settings_ui_scale_percent, self.settings_font_scale_percent)
+        } else {
+            (self.ui_scale_percent, self.font_scale_percent)
+        };
+        let ui_pct = ui_pct.clamp(80, 160);
+        let font_pct = font_pct.clamp(85, 150);
+        if self.last_applied_scale == (ui_pct, font_pct) {
+            return;
+        }
+        self.last_applied_scale = (ui_pct, font_pct);
+        ctx.set_zoom_factor(ui_pct as f32 / 100.0);
+        let base_styles = egui::Style::default().text_styles;
+        let font_factor = font_pct as f32 / 100.0;
+        ctx.all_styles_mut(|style| {
+            for (text_style, font_id) in &mut style.text_styles {
+                if let Some(base) = base_styles.get(text_style) {
+                    font_id.size = (base.size * font_factor).clamp(8.0, 42.0);
+                }
+            }
+        });
+    }
+
+    fn adjust_font_scale(&mut self, delta: i16, reset: bool) {
+        let next = if reset {
+            100
+        } else {
+            (self.font_scale_percent as i16 + delta).clamp(85, 150) as u16
+        };
+        if next != self.font_scale_percent {
+            self.font_scale_percent = next;
+            self.settings_font_scale_percent = next;
+            let ctx = self.ctx.clone();
+            self.apply_ui_and_font_scale(&ctx);
+            self.save_display_prefs();
+            self.status = format!("Text size set to {next}%.");
         }
     }
 
@@ -9550,6 +9891,14 @@ impl App {
         self.settings_trend_min_games = self.trend_min_games;
         self.settings_trend_source = self.trend_source;
         self.settings_category_colors = self.category_colors;
+        self.settings_board_theme = self.board_theme;
+        self.settings_board_light_rgb = self.board_light_rgb;
+        self.settings_board_dark_rgb = self.board_dark_rgb;
+        self.settings_board_show_coords = self.board_show_coords;
+        self.settings_piece_set = self.piece_set;
+        self.settings_custom_piece_set_dir = self.custom_piece_set_dir.clone().unwrap_or_default();
+        self.settings_ui_scale_percent = self.ui_scale_percent;
+        self.settings_font_scale_percent = self.font_scale_percent;
         self.settings_default_database_format = self.default_database_format;
         self.settings_my_games_path = self
             .my_games_config
@@ -9622,6 +9971,24 @@ impl App {
         self.trend_min_games = self.settings_trend_min_games.clamp(3, 200);
         self.trend_source = self.settings_trend_source;
         self.category_colors = self.settings_category_colors;
+        let pieces_changed = self.piece_set != self.settings_piece_set
+            || self.custom_piece_set_dir.as_deref().unwrap_or("")
+                != self.settings_custom_piece_set_dir.trim();
+        self.board_theme = self.settings_board_theme;
+        self.board_light_rgb = self.settings_board_light_rgb;
+        self.board_dark_rgb = self.settings_board_dark_rgb;
+        self.board_show_coords = self.settings_board_show_coords;
+        self.piece_set = self.settings_piece_set;
+        let trimmed_dir = self.settings_custom_piece_set_dir.trim();
+        self.custom_piece_set_dir = (!trimmed_dir.is_empty()).then(|| trimmed_dir.to_string());
+        self.ui_scale_percent = self.settings_ui_scale_percent.clamp(80, 160);
+        self.font_scale_percent = self.settings_font_scale_percent.clamp(85, 150);
+        if pieces_changed {
+            let ctx = self.ctx.clone();
+            self.reload_piece_textures(&ctx);
+        }
+        let ctx = self.ctx.clone();
+        self.apply_ui_and_font_scale(&ctx);
         self.prep_player_names = self
             .settings_my_player_names
             .lines()
@@ -9928,6 +10295,25 @@ impl App {
         self.settings_trend_min_games = self.trend_min_games;
         self.settings_trend_source = self.trend_source;
         self.settings_category_colors = self.category_colors;
+        self.board_theme = bundle.display.board_theme;
+        self.board_light_rgb = bundle.display.board_light_rgb;
+        self.board_dark_rgb = bundle.display.board_dark_rgb;
+        self.board_show_coords = bundle.display.board_show_coords;
+        self.piece_set = bundle.display.piece_set;
+        self.custom_piece_set_dir = bundle.display.custom_piece_set_dir.clone();
+        self.ui_scale_percent = bundle.display.ui_scale_percent.clamp(80, 160);
+        self.font_scale_percent = bundle.display.font_scale_percent.clamp(85, 150);
+        self.settings_board_theme = self.board_theme;
+        self.settings_board_light_rgb = self.board_light_rgb;
+        self.settings_board_dark_rgb = self.board_dark_rgb;
+        self.settings_board_show_coords = self.board_show_coords;
+        self.settings_piece_set = self.piece_set;
+        self.settings_custom_piece_set_dir = self.custom_piece_set_dir.clone().unwrap_or_default();
+        self.settings_ui_scale_percent = self.ui_scale_percent;
+        self.settings_font_scale_percent = self.font_scale_percent;
+        let ctx = self.ctx.clone();
+        self.reload_piece_textures(&ctx);
+        self.apply_ui_and_font_scale(&ctx);
         self.settings_default_database_format = self.default_database_format;
         self.settings_my_games_path = self
             .my_games_config
@@ -10961,6 +11347,9 @@ impl App {
     }
 
     fn ensure_engine(&mut self) -> bool {
+        if self.puzzle_engine_locked() {
+            return false;
+        }
         if self.engine_view == EngineView::Cloud {
             self.engine_status = "Cloud-only mode: local engine is off.".to_string();
             return false;
@@ -11190,6 +11579,9 @@ impl App {
     }
 
     fn request_engine_analysis(&mut self) {
+        if self.puzzle_engine_locked() {
+            return;
+        }
         if self.engine_view == EngineView::Cloud {
             return;
         }
@@ -11231,6 +11623,9 @@ impl App {
     }
 
     fn maybe_engine_analysis(&mut self) {
+        if self.puzzle_engine_locked() {
+            return;
+        }
         let review_busy = self.review.as_ref().is_some_and(|review| review.running)
             || self.review_book_rx.is_some();
         let wants_engine = self.right_tab_visible(RightTab::Engine)
@@ -16720,7 +17115,7 @@ impl App {
                         .and_then(LiveReferenceSource::explorer_source)
                         .is_some()
             }
-            RightTab::Moves | RightTab::Engine | RightTab::Repertoire => false,
+            RightTab::Moves | RightTab::Engine | RightTab::Repertoire | RightTab::Puzzles => false,
         };
         if self.multi_view {
             RightTab::ALL
@@ -16779,12 +17174,15 @@ impl App {
     /// delayed briefly so holding an arrow key does not fire a request for
     /// every intermediate position.
     fn maybe_request_cloud(&mut self) {
+        if self.puzzle_engine_locked() {
+            return;
+        }
         self.update_cached_analyses();
         let wants_tab = |tab: RightTab| match tab {
             RightTab::Tree => true,
             RightTab::Preparation => true,
             RightTab::Engine => self.engine_view != EngineView::Local,
-            RightTab::Moves | RightTab::Repertoire => false,
+            RightTab::Moves | RightTab::Repertoire | RightTab::Puzzles => false,
         };
         let wants_cloud = if self.multi_view {
             RightTab::ALL
@@ -16936,6 +17334,9 @@ impl App {
     }
 
     fn maybe_request_bar_cloud(&mut self) {
+        if self.puzzle_engine_locked() {
+            return;
+        }
         self.update_cached_analyses();
         if !self.engine_bar {
             return;
@@ -17106,6 +17507,9 @@ impl App {
     /// Positions without a direct evaluation return `None` so the eval bar shows
     /// a neutral grey state rather than holding a stale ancestor/book score.
     fn current_board_eval_with_hold(&self) -> (Option<BoardEval>, bool) {
+        if self.puzzle_engine_locked() {
+            return (None, false);
+        }
         if let Some((game, disp_node, is_hover_overlay)) = self.active_display_game_and_node() {
             if !is_hover_overlay && let Some(hp) = self.hover_preview.as_ref() {
                 return (self.eval_for_position(&hp.pos), false);
@@ -17398,6 +17802,10 @@ impl App {
         self.guiding_open = false;
         self.guiding_title.clear();
         self.guiding_document = crate::guiding::GuidingTextDocument::default();
+        self.guiding_variants.clear();
+        self.guiding_selected_lang = 0;
+        self.guiding_event_hint = None;
+        self.report_catalog_cache = None;
         self.guiding_db_path = None;
         let old_guiding: Vec<_> = self.guiding_images.drain().map(|(_, t)| t).collect();
         for tex in old_guiding {
@@ -17479,20 +17887,29 @@ impl App {
                     games.push(game);
                 }
             }
-            if !games.is_empty() {
-                games.sort_by(|a, b| {
-                    a.date
-                        .cmp(&b.date)
-                        .then_with(|| a.round.cmp(&b.round))
-                        .then_with(|| a.game_index.cmp(&b.game_index))
-                });
-                let table = crosstable::build_crosstable(&event, &site, year, &games);
-                let count = table.games;
-                self.active_crosstable = Some(table);
-                self.crosstable_open = true;
-                self.status = format!("Crosstable for {event}: {count} games.");
+            if games.is_empty() {
+                self.status = format!("No other games found for event {event}.");
                 return;
             }
+            games.sort_by(|a, b| {
+                a.date
+                    .cmp(&b.date)
+                    .then_with(|| a.round.cmp(&b.round))
+                    .then_with(|| a.game_index.cmp(&b.game_index))
+            });
+            let table = crosstable::build_crosstable(&event, &site, year, &games);
+            let count = table.games;
+            self.active_crosstable = Some(table);
+            self.crosstable_open = true;
+            self.status = format!("Crosstable for {event}: {count} games.");
+            return;
+        }
+        if self.session.len() > 50_000 {
+            self.status = format!(
+                "No event index available for '{event}' in this {}-game database.",
+                self.session.len()
+            );
+            return;
         }
         let mut games = Vec::new();
         let slot_ids: Vec<usize> = self.session.slots().iter().map(|slot| slot.id).collect();
@@ -17628,32 +18045,71 @@ impl App {
         self.status = format!("Crosstable for {}: {count} games.", entry.title);
     }
 
-    /// Open a guiding-text document by record id.
+    /// Switch active report language variant in `guiding_window`.
+    fn apply_guiding_variant(&mut self, idx: usize) {
+        let Some(variant) = self.guiding_variants.get(idx) else {
+            return;
+        };
+        self.guiding_selected_lang = idx;
+        let mut document = crate::guiding::GuidingTextDocument::default();
+        if !self.guiding_title.is_empty() {
+            document.titles.push(self.guiding_title.clone());
+        }
+        let parsed = crate::guiding::parse_guiding_html(&variant.html);
+        document.titles.extend(parsed.titles);
+        document.blocks.extend(parsed.blocks);
+        self.guiding_document = document;
+    }
+
+    /// Open a report / text document by record id.
     fn open_guiding_text_by_id(&mut self, id: u32) {
         let Some(library) = self.library.clone() else {
             self.status = "No database is open.".to_string();
             return;
         };
-        let title = library
+        let mut title = library
             .guiding_text_title(id)
-            .unwrap_or_else(|| format!("Text {id}"));
-        let Some(chunks) = library.guiding_text_html(id) else {
-            self.status = format!("Guiding text {id} could not be read.");
+            .filter(|t| !t.trim().is_empty() && t.trim() != "?")
+            .unwrap_or_else(|| format!("Report #{id}"));
+        let variants = library.guiding_text_variants(id).unwrap_or_else(|| {
+            library
+                .guiding_text_html(id)
+                .map(|chunks| {
+                    chunks
+                        .into_iter()
+                        .filter(|h| crate::twocbh::html_has_readable_text(h))
+                        .map(|html| crate::library::GuidingTextVariant {
+                            lang_id: 0,
+                            code: "EN",
+                            label: "Default",
+                            html,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if variants.is_empty() {
+            self.status = format!("Report #{id} has no readable content.");
             return;
-        };
-        let mut document = crate::guiding::GuidingTextDocument::default();
-        document.titles.push(title.clone());
-        for chunk in &chunks {
-            let parsed = crate::guiding::parse_guiding_html(chunk);
-            document.titles.extend(parsed.titles);
-            document.blocks.extend(parsed.blocks);
         }
-        if document.blocks.is_empty() {
-            self.status = format!("Guiding text {id} has no readable content.");
+        let parsed0 = crate::guiding::parse_guiding_html(&variants[0].html);
+        if title.starts_with("Report #") {
+            if let Some(h) = parsed0.blocks.iter().find_map(|b| match b {
+                crate::guiding::GuidingBlock::Heading(h) if !h.trim().is_empty() => Some(h.clone()),
+                _ => None,
+            }) {
+                title = h;
+            }
+        }
+        if parsed0.blocks.is_empty() && variants.len() == 1 {
+            self.status = format!("Report #{id} has no readable content.");
             return;
         }
-        self.guiding_title = title;
-        self.guiding_document = document;
+        self.guiding_title = title.clone();
+        self.guiding_variants = variants;
+        self.guiding_selected_lang = 0;
+        self.guiding_event_hint = None;
+        self.apply_guiding_variant(0);
         self.guiding_db_path = Some(library.path().to_path_buf());
         let old_guiding: Vec<_> = self.guiding_images.drain().map(|(_, t)| t).collect();
         for tex in old_guiding {
@@ -17661,10 +18117,10 @@ impl App {
         }
         self.guiding_status.clear();
         self.guiding_open = true;
-        self.status = format!("Guiding text: {}.", self.guiding_title);
+        self.status = format!("Opened report: {}.", self.guiding_title);
     }
 
-    /// Open the guiding text matching an event, if the backend carries one.
+    /// Open the report matching an event, if the database carries one.
     fn open_guiding_for_event(&mut self, event: &str, site: &str) {
         let found = self
             .library
@@ -17672,21 +18128,100 @@ impl App {
             .and_then(|library| library.find_guiding_text(event, site));
         if let Some(id) = found {
             self.open_guiding_text_by_id(id);
+            self.guiding_event_hint = Some((event.to_string(), site.to_string()));
         } else {
-            self.status = format!("No guiding text found for {event}.");
+            self.status = format!("No tournament report found for {event}.");
         }
     }
 
-    /// Open the guiding text for one tournament-index entry: its explicit
-    /// text slot when present, otherwise the record matching its event.
+    /// Open the report for one tournament-index entry: explicit text slot,
+    /// matching event/site, or `text_title` match in the report catalog.
     fn open_guiding_for_entry(&mut self, entry: &crate::twocbh::tournaments::MegaTournamentEntry) {
         if let Some(slot) = entry.text_slot {
             self.open_guiding_text_by_id(slot);
+            if let Some(ev) = entry.event.as_ref() {
+                self.guiding_event_hint =
+                    Some((ev.clone(), entry.site.clone().unwrap_or_default()));
+            }
             return;
         }
         let event = entry.event.clone().unwrap_or_else(|| entry.title.clone());
         let site = entry.site.clone().unwrap_or_default();
-        self.open_guiding_for_event(&event, &site);
+        if let Some(id) = self
+            .library
+            .as_ref()
+            .and_then(|lib| lib.find_guiding_text(&event, &site))
+        {
+            self.open_guiding_text_by_id(id);
+            self.guiding_event_hint = Some((event, site));
+            return;
+        }
+        if let Some(text_title) = entry.text_title.as_deref() {
+            let needle = text_title.trim().to_ascii_lowercase();
+            let matched = self
+                .cached_report_catalog()
+                .into_iter()
+                .find(|(_, title)| title.trim().eq_ignore_ascii_case(&needle))
+                .map(|(id, _)| id);
+            if let Some(id) = matched {
+                self.open_guiding_text_by_id(id);
+                self.guiding_event_hint = Some((event, site));
+                return;
+            }
+        }
+        self.status = format!("No tournament report found for {event}.");
+    }
+
+    /// Cached list of `(record_id, title)` for reports that contain readable content.
+    fn cached_report_catalog(&mut self) -> Vec<(u32, String)> {
+        let Some(library) = self.library.as_ref() else {
+            return Vec::new();
+        };
+        let db_path = library.path().to_path_buf();
+        let db_len = library.len();
+        if let Some((cached_path, cached_len, items)) = self.report_catalog_cache.as_ref()
+            && cached_path == &db_path
+            && *cached_len == db_len
+        {
+            return items.clone();
+        }
+        let has_cats = library
+            .tournament_categories()
+            .is_some_and(|c| !c.is_empty());
+        let ids = library.guiding_text_ids();
+        let mut items = Vec::with_capacity(ids.len());
+        for id in ids {
+            if id == 1 && has_cats {
+                continue;
+            }
+            let Some(variants) = library.guiding_text_variants(id) else {
+                continue;
+            };
+            let mut title = library
+                .guiding_text_title(id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "?")
+                .unwrap_or_default();
+            if title.is_empty()
+                && let Some(first) = variants.first()
+            {
+                let doc = crate::guiding::parse_guiding_html(&first.html);
+                if let Some(h) = doc.blocks.iter().find_map(|b| match b {
+                    crate::guiding::GuidingBlock::Heading(h) if !h.trim().is_empty() => {
+                        Some(h.trim().to_string())
+                    }
+                    _ => None,
+                }) {
+                    title = h;
+                }
+            }
+            if title.is_empty() {
+                title = format!("Report #{id}");
+            }
+            items.push((id, title));
+        }
+        self.report_catalog_cache = Some((db_path, db_len, items.clone()));
+        items
     }
 
     /// Resolve `CBLink(tag_game_set)` slots to a session game and open it.
@@ -17829,21 +18364,59 @@ impl App {
         let mut table_link: Option<(String, String, Option<u32>)> = None;
         let mut text_link: Option<(String, String)> = None;
         let mut game_link: Option<(String, String, String, Option<u32>)> = None;
+        let mut switch_lang: Option<usize> = None;
+        let mut open_crosstable_hint: Option<(String, String)> = None;
         let document = self.guiding_document.clone();
         let title = self.guiding_title.clone();
-        egui::Window::new(format!("📖 Tournament Report — {title}"))
+        let variants: Vec<(usize, &'static str, &'static str)> = self
+            .guiding_variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, v.code, v.label))
+            .collect();
+        let selected_lang = self.guiding_selected_lang;
+        let event_hint = self.guiding_event_hint.clone();
+        egui::Window::new(format!("📖 Report — {title}"))
             .open(&mut open)
             .collapsible(false)
-            .default_size([700.0, 560.0])
+            .default_size([740.0, 600.0])
             .show(ctx, |ui| {
+                if variants.len() > 1 || event_hint.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        if variants.len() > 1 {
+                            ui.label(RichText::new("Language:").small().weak());
+                            for &(idx, code, label) in &variants {
+                                if ui
+                                    .selectable_label(selected_lang == idx, code)
+                                    .on_hover_text(label)
+                                    .clicked()
+                                {
+                                    switch_lang = Some(idx);
+                                }
+                            }
+                        }
+                        if let Some((ref ev, ref si)) = event_hint {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("📊 Open crosstable").clicked() {
+                                    open_crosstable_hint = Some((ev.clone(), si.clone()));
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("guiding-text")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let prose_width = ui.available_width().min(720.0);
+                        ui.set_max_width(prose_width);
                         for (block_idx, block) in document.blocks.iter().enumerate() {
                             match block {
                                 crate::guiding::GuidingBlock::Heading(heading) => {
+                                    ui.add_space(4.0);
                                     ui.label(egui::RichText::new(heading).strong().heading());
+                                    ui.separator();
                                     ui.add_space(2.0);
                                 }
                                 crate::guiding::GuidingBlock::Paragraph(spans) => {
@@ -17854,7 +18427,9 @@ impl App {
                                                     ui.label(text);
                                                 }
                                                 crate::guiding::GuidingSpan::Link { label, target } => {
-                                                    if ui.link(label).clicked() {
+                                                    let link_text = RichText::new(label)
+                                                        .color(Color32::from_rgb(0x4C, 0x9A, 0xFF));
+                                                    if ui.link(link_text).clicked() {
                                                         match target {
                                                             crate::guiding::CbLinkTarget::GameSet(slots) => {
                                                                 game_slots = Some(slots.clone());
@@ -17874,64 +18449,73 @@ impl App {
                                             }
                                         }
                                     });
-                                    ui.add_space(4.0);
+                                    ui.add_space(5.0);
                                 }
                                 crate::guiding::GuidingBlock::Table(rows) => {
-                                    egui::ScrollArea::horizontal()
-                                        .id_salt(("guiding-table-scroll", block_idx))
-                                        .auto_shrink([false, true])
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(0x14, 0x17, 0x1D))
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .corner_radius(4.0)
+                                        .inner_margin(6.0)
                                         .show(ui, |ui| {
-                                            egui::Grid::new(("guiding-table", block_idx))
-                                                .striped(true)
-                                                .spacing([8.0, 3.0])
+                                            egui::ScrollArea::horizontal()
+                                                .id_salt(("guiding-table-scroll", block_idx))
+                                                .auto_shrink([false, true])
                                                 .show(ui, |ui| {
-                                                    for row in rows {
-                                                        for cell in row {
-                                                            ui.horizontal(|ui| {
-                                                                ui.spacing_mut().item_spacing.x = 3.0;
-                                                                if cell.spans.is_empty() {
-                                                                    ui.label("");
-                                                                }
-                                                                for span in &cell.spans {
-                                                                    match span {
-                                                                        crate::guiding::GuidingSpan::Text(t) => {
-                                                                            let mut rt = egui::RichText::new(t).small().monospace();
-                                                                            if cell.is_header {
-                                                                                rt = rt.strong().color(GOLD);
-                                                                            }
-                                                                            ui.label(rt);
+                                                    egui::Grid::new(("guiding-table", block_idx))
+                                                        .striped(true)
+                                                        .spacing([10.0, 4.0])
+                                                        .show(ui, |ui| {
+                                                            for row in rows {
+                                                                for cell in row {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                                        if cell.spans.is_empty() {
+                                                                            ui.label("");
                                                                         }
-                                                                        crate::guiding::GuidingSpan::Link { label, target } => {
-                                                                            if ui.link(egui::RichText::new(label).small().monospace()).clicked() {
-                                                                                match target {
-                                                                                    crate::guiding::CbLinkTarget::GameSet(slots) => {
-                                                                                        game_slots = Some(slots.clone());
+                                                                        for span in &cell.spans {
+                                                                            match span {
+                                                                                crate::guiding::GuidingSpan::Text(t) => {
+                                                                                    let mut rt = egui::RichText::new(t).small().monospace();
+                                                                                    if cell.is_header {
+                                                                                        rt = rt.strong().color(GOLD);
                                                                                     }
-                                                                                    crate::guiding::CbLinkTarget::Table { event, site, year } => {
-                                                                                        table_link = Some((event.clone(), site.clone(), *year));
-                                                                                    }
-                                                                                    crate::guiding::CbLinkTarget::Text { event, site, .. } => {
-                                                                                        text_link = Some((event.clone(), site.clone()));
-                                                                                    }
-                                                                                    crate::guiding::CbLinkTarget::Game { white_last, black_last, event, round } => {
-                                                                                        game_link = Some((white_last.clone(), black_last.clone(), event.clone(), *round));
+                                                                                    ui.label(rt);
+                                                                                }
+                                                                                crate::guiding::GuidingSpan::Link { label, target } => {
+                                                                                    let link_text = egui::RichText::new(label)
+                                                                                        .small()
+                                                                                        .monospace()
+                                                                                        .color(Color32::from_rgb(0x4C, 0x9A, 0xFF));
+                                                                                    if ui.link(link_text).clicked() {
+                                                                                        match target {
+                                                                                            crate::guiding::CbLinkTarget::GameSet(slots) => {
+                                                                                                game_slots = Some(slots.clone());
+                                                                                            }
+                                                                                            crate::guiding::CbLinkTarget::Table { event, site, year } => {
+                                                                                                table_link = Some((event.clone(), site.clone(), *year));
+                                                                                            }
+                                                                                            crate::guiding::CbLinkTarget::Text { event, site, .. } => {
+                                                                                                text_link = Some((event.clone(), site.clone()));
+                                                                                            }
+                                                                                            crate::guiding::CbLinkTarget::Game { white_last, black_last, event, round } => {
+                                                                                                game_link = Some((white_last.clone(), black_last.clone(), event.clone(), *round));
+                                                                                            }
+                                                                                        }
                                                                                     }
                                                                                 }
                                                                             }
                                                                         }
-                                                                    }
+                                                                    });
                                                                 }
-                                                            });
-                                                        }
-                                                        ui.end_row();
-                                                    }
+                                                                ui.end_row();
+                                                            }
+                                                        });
                                                 });
                                         });
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                 }
                                 crate::guiding::GuidingBlock::Image { src, alt_fen } => {
-                                    let name = crate::guiding::image_basename(src);
-                                    ui.label(egui::RichText::new(format!("[image: {name}]")).weak().small());
                                     let texture = self.guiding_image_texture(ctx, src);
                                     if let Some(texture) = texture {
                                         let size = texture.size_vec2();
@@ -17942,19 +18526,26 @@ impl App {
                                             size
                                         };
                                         ui.image((texture.id(), display));
+                                        ui.add_space(6.0);
                                     } else if let Some(fen) = alt_fen {
-                                        ui.label(egui::RichText::new(fen).small().monospace());
+                                        ui.label(egui::RichText::new(fen).small().monospace().weak());
+                                        ui.add_space(4.0);
                                     }
-                                    ui.add_space(4.0);
                                 }
                             }
                         }
                         if document.blocks.is_empty() {
-                            ui.label("This guiding text has no readable content.");
+                            ui.label("This report has no readable content.");
                         }
                     });
             });
         self.guiding_open = open;
+        if let Some(idx) = switch_lang {
+            self.apply_guiding_variant(idx);
+        }
+        if let Some((ev, si)) = open_crosstable_hint {
+            self.open_crosstable_for_link(&ev, &si, None);
+        }
         if let Some(slots) = game_slots {
             self.open_guiding_game_set(&slots);
         }
@@ -17981,39 +18572,63 @@ impl App {
             self.status = "No database is open.".to_string();
             return;
         };
-        for index in 0..library.len() {
-            let (white, black) = library.game_players(index);
-            if !white.to_lowercase().contains(&white_last.to_lowercase())
-                || !black.to_lowercase().contains(&black_last.to_lowercase())
-            {
-                continue;
-            }
-            if !event.trim().is_empty() {
-                let headers = library.game_headers(index);
-                let game_event = headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("Event"))
-                    .map(|(_, value)| value.to_string())
-                    .unwrap_or_default();
-                if !game_event.eq_ignore_ascii_case(event.trim()) {
+        let white_lc = white_last.to_lowercase();
+        let black_lc = black_last.to_lowercase();
+        let check_indices = |indices: &[usize]| -> Option<usize> {
+            for &index in indices {
+                let (white, black) = library.game_players(index);
+                if !white.to_lowercase().contains(&white_lc)
+                    || !black.to_lowercase().contains(&black_lc)
+                {
                     continue;
                 }
-            }
-            if let Some(round) = round {
-                let headers = library.game_headers(index);
-                let game_round = headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("Round"))
-                    .map(|(_, value)| value.to_string())
-                    .unwrap_or_default();
-                if !game_round.starts_with(&round.to_string()) {
-                    continue;
+                if !event.trim().is_empty() {
+                    let headers = library.game_headers(index);
+                    let game_event = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("Event"))
+                        .map(|(_, value)| value.to_string())
+                        .unwrap_or_default();
+                    if !game_event.eq_ignore_ascii_case(event.trim()) {
+                        continue;
+                    }
+                }
+                if let Some(round) = round {
+                    let headers = library.game_headers(index);
+                    let game_round = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("Round"))
+                        .map(|(_, value)| value.to_string())
+                        .unwrap_or_default();
+                    if !game_round.starts_with(&round.to_string()) {
+                        continue;
+                    }
+                }
+                if let Some(id) = self.session.source_slot(index) {
+                    return Some(id);
                 }
             }
-            if let Some(id) = self.session.source_slot(index) {
+            None
+        };
+        if !event.trim().is_empty()
+            && let Some(indices) = library.event_game_indices(event, "", None)
+        {
+            if let Some(id) = check_indices(&indices) {
                 self.select_slot(id);
                 return;
             }
+        }
+        if library.len() <= 100_000 {
+            let all: Vec<usize> = (0..library.len()).collect();
+            if let Some(id) = check_indices(&all) {
+                self.select_slot(id);
+                return;
+            }
+        } else if let Some(indices) = library.accelerated_games_matching_player(&white_lc)
+            && let Some(id) = check_indices(&indices)
+        {
+            self.select_slot(id);
+            return;
         }
         self.status = format!("No game of {white_last} - {black_last} is in the game list.");
     }
@@ -18060,8 +18675,8 @@ impl App {
                 if has_native_report {
                     ui.add_space(4.0);
                     if ui
-                        .small_button("📖 Open native ChessBase report")
-                        .on_hover_text("Open the native ChessBase tournament report / table stored in this database")
+                        .small_button("📖 Tournament report")
+                        .on_hover_text("Open the tournament report / table stored in this database")
                         .clicked()
                     {
                         guiding_request = Some((table.event.clone(), table.site.clone()));
@@ -18254,34 +18869,27 @@ impl App {
             .as_ref()
             .and_then(|library| library.tournament_categories())
             .unwrap_or_default();
-        let all_report_ids: Vec<u32> = self
-            .library
-            .as_ref()
-            .map(|library| library.guiding_text_ids())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|&id| id != 1 || categories.is_empty())
-            .collect();
+        let report_catalog = self.cached_report_catalog();
         let mut open = true;
         let mut crosstable_entry = None;
         let mut guiding_entry = None;
         let mut guiding_id_open = None;
         let mut filter_event = None;
         let lib_opt = self.library.clone();
-        egui::Window::new("🏆 Tournaments & Native Reports")
+        egui::Window::new("🏆 Tournaments & Reports")
             .open(&mut open)
             .collapsible(false)
-            .default_size([560.0, 600.0])
+            .default_size([600.0, 620.0])
             .show(ctx, |ui| {
-                if categories.is_empty() && all_report_ids.is_empty() {
-                    ui.label("This database has no tournament index or native reports.");
+                if categories.is_empty() && report_catalog.is_empty() {
+                    ui.label("This database has no tournament index or reports.");
                     return;
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Filter").small().weak());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.tournament_browser_filter)
-                            .hint_text("Search events, tournaments, or reports…")
+                            .hint_text("Search tournaments or reports…")
                             .desired_width(ui.available_width() - 36.0),
                     );
                     if !self.tournament_browser_filter.is_empty() && ui.small_button("×").clicked()
@@ -18325,17 +18933,20 @@ impl App {
                                                     RichText::new(format!("{year}")).weak().small(),
                                                 );
                                             }
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} games",
-                                                    entry.game_slots.len()
-                                                ))
-                                                .weak()
-                                                .small(),
-                                            );
+                                            if !entry.game_slots.is_empty() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} games",
+                                                        entry.game_slots.len()
+                                                    ))
+                                                    .weak()
+                                                    .small(),
+                                                );
+                                            }
                                         });
                                         ui.horizontal(|ui| {
-                                            if entry.text_slot.is_some()
+                                            let has_report = entry.text_slot.is_some()
+                                                || entry.text_title.is_some()
                                                 || lib_opt
                                                     .as_ref()
                                                     .and_then(|l| {
@@ -18347,17 +18958,14 @@ impl App {
                                                             entry.site.as_deref().unwrap_or("");
                                                         l.find_guiding_text(ev, si)
                                                     })
-                                                    .is_some()
-                                            {
-                                                if ui
+                                                    .is_some();
+                                            if has_report
+                                                && ui
                                                     .small_button("📖 Report")
-                                                    .on_hover_text(
-                                                        "Open the native ChessBase report/table",
-                                                    )
+                                                    .on_hover_text("Open tournament report")
                                                     .clicked()
-                                                {
-                                                    guiding_entry = Some(entry.clone());
-                                                }
+                                            {
+                                                guiding_entry = Some(entry.clone());
                                             }
                                             if ui.small_button("📊 Cross table").clicked() {
                                                 crosstable_entry = Some(entry.clone());
@@ -18380,85 +18988,55 @@ impl App {
                                 },
                             );
                         }
-                        if !all_report_ids.is_empty()
-                            && let Some(library) = lib_opt.as_ref()
-                        {
+                        if !report_catalog.is_empty() {
                             let filtered_reports: Vec<(u32, String)> = if needle.is_empty() {
-                                Vec::new()
+                                report_catalog.clone()
                             } else {
-                                all_report_ids
+                                report_catalog
                                     .iter()
-                                    .take(2_500)
-                                    .filter_map(|&id| {
-                                        let title = library
-                                            .guiding_text_title(id)
-                                            .unwrap_or_else(|| format!("Report #{id}"));
-                                        title
-                                            .to_ascii_lowercase()
-                                            .contains(&needle)
-                                            .then_some((id, title))
+                                    .filter(|(_, title)| {
+                                        title.to_ascii_lowercase().contains(&needle)
                                     })
+                                    .cloned()
                                     .collect()
                             };
-                            let count = if needle.is_empty() {
-                                all_report_ids.len()
-                            } else {
-                                filtered_reports.len()
-                            };
-                            ui.collapsing(format!("Reports & Tables ({count})"), |ui| {
-                                let row_h = 24.0;
-                                if needle.is_empty() {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("tournament-reports-lazy")
-                                        .max_height(320.0)
-                                        .auto_shrink([false, false])
-                                        .show_rows(ui, row_h, all_report_ids.len(), |ui, range| {
-                                            for &id in &all_report_ids[range] {
-                                                let title = library
-                                                    .guiding_text_title(id)
-                                                    .unwrap_or_else(|| format!("Report #{id}"));
-                                                if ui
-                                                    .selectable_label(
-                                                        false,
-                                                        RichText::new(format!("📖 {title}"))
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    guiding_id_open = Some(id);
-                                                }
-                                            }
-                                        });
-                                } else if filtered_reports.is_empty() {
-                                    ui.label(
-                                        RichText::new("No matching native reports.").weak().small(),
-                                    );
-                                } else {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("tournament-reports-filtered")
-                                        .max_height(320.0)
-                                        .auto_shrink([false, false])
-                                        .show_rows(
-                                            ui,
-                                            row_h,
-                                            filtered_reports.len(),
-                                            |ui, range| {
-                                                for (id, title) in &filtered_reports[range] {
-                                                    if ui
-                                                        .selectable_label(
-                                                            false,
-                                                            RichText::new(format!("📖 {title}"))
-                                                                .small(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        guiding_id_open = Some(*id);
-                                                    }
-                                                }
-                                            },
+                            ui.collapsing(
+                                format!("Reports & Articles ({})", filtered_reports.len()),
+                                |ui| {
+                                    let row_h = 24.0;
+                                    if filtered_reports.is_empty() {
+                                        ui.label(
+                                            RichText::new("No matching reports.").weak().small(),
                                         );
-                                }
-                            });
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("tournament-reports-list")
+                                            .max_height(360.0)
+                                            .auto_shrink([false, false])
+                                            .show_rows(
+                                                ui,
+                                                row_h,
+                                                filtered_reports.len(),
+                                                |ui, range| {
+                                                    for (id, title) in &filtered_reports[range] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                false,
+                                                                RichText::new(format!(
+                                                                    "📖 {title}"
+                                                                ))
+                                                                .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            guiding_id_open = Some(*id);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                    }
+                                },
+                            );
                         }
                     });
             });
@@ -18648,6 +19226,35 @@ impl App {
             self.targets.clear();
             return;
         }
+        if self.right_tab_visible(RightTab::Puzzles)
+            && let Some(puzzle) = self.active_puzzle.as_ref()
+        {
+            if puzzle.status != crate::puzzles::PuzzleStatus::Solving {
+                self.selected = None;
+                self.targets.clear();
+                return;
+            }
+            let pos = puzzle.current_pos.clone();
+            if let Some(from) = self.selected
+                && from != sq
+                && self.try_move(from, sq)
+            {
+                return;
+            }
+            if let Some(piece) = pos.board().piece_at(sq)
+                && piece.color == pos.turn()
+            {
+                self.selected = Some(sq);
+                self.targets = domain::legal_targets(&pos, sq)
+                    .into_iter()
+                    .map(|(to, _)| to)
+                    .collect();
+                return;
+            }
+            self.selected = None;
+            self.targets.clear();
+            return;
+        }
         let Some(pos) = self
             .current
             .as_ref()
@@ -18681,6 +19288,51 @@ impl App {
     /// Play a move if it is legal in the current position. Used by both click
     /// and drag-and-drop so the two input paths share exactly one move path.
     fn try_move(&mut self, from: Square, to: Square) -> bool {
+        if self.right_tab_visible(RightTab::Puzzles) && self.active_puzzle.is_some() {
+            let Some(pos) = self
+                .active_puzzle
+                .as_ref()
+                .filter(|s| s.status == crate::puzzles::PuzzleStatus::Solving)
+                .map(|s| s.current_pos.clone())
+            else {
+                return false;
+            };
+            let Some(mv) = domain::pick_move(&pos, from, to) else {
+                return false;
+            };
+            self.selected = None;
+            self.targets.clear();
+            self.drag_from = None;
+            let outcome = if let Some(session) = self.active_puzzle.as_mut() {
+                let outcome = session.try_solver_move(mv);
+                if matches!(
+                    outcome,
+                    crate::puzzles::PuzzleMoveOutcome::Solved
+                        | crate::puzzles::PuzzleMoveOutcome::Wrong
+                ) && !session.rating_applied
+                {
+                    let solved = outcome == crate::puzzles::PuzzleMoveOutcome::Solved;
+                    let delta = self.puzzle_stats.record_outcome(
+                        &session.puzzle.id,
+                        session.puzzle.rating,
+                        solved,
+                        session.assisted,
+                    );
+                    session.rating_applied = true;
+                    session.rating_delta = Some(delta);
+                    let _ = self.puzzle_stats.save();
+                }
+                self.puzzle_status = session.feedback.clone();
+                outcome
+            } else {
+                crate::puzzles::PuzzleMoveOutcome::Ignored
+            };
+            return matches!(
+                outcome,
+                crate::puzzles::PuzzleMoveOutcome::CorrectContinue
+                    | crate::puzzles::PuzzleMoveOutcome::Solved
+            );
+        }
         let Some(pos) = self
             .current
             .as_ref()
@@ -18730,16 +19382,28 @@ impl App {
             BoardEvent::DragStart(from) => {
                 self.drag_from = Some(from);
                 self.selected = Some(from);
-                let targets = self
-                    .current
-                    .as_ref()
-                    .map(|game| {
-                        domain::legal_targets(&game.nodes[self.node].pos, from)
+                let targets = if self.right_tab_visible(RightTab::Puzzles)
+                    && let Some(puzzle) = self.active_puzzle.as_ref()
+                {
+                    if puzzle.status == crate::puzzles::PuzzleStatus::Solving {
+                        domain::legal_targets(&puzzle.current_pos, from)
                             .into_iter()
                             .map(|(to, _)| to)
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.current
+                        .as_ref()
+                        .map(|game| {
+                            domain::legal_targets(&game.nodes[self.node].pos, from)
+                                .into_iter()
+                                .map(|(to, _)| to)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
                 self.targets = targets;
             }
             BoardEvent::Drop { from, to } => {
@@ -18898,6 +19562,29 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::F11)) {
             let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fullscreen));
+        }
+        let (zoom_in, zoom_out, zoom_reset) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            let plus = cmd
+                && (i.key_pressed(Key::Plus)
+                    || i.key_pressed(Key::Equals)
+                    || i.raw.events.iter().any(|e| {
+                        matches!(e, egui::Event::Text(t) if t == "+" || t == "=")
+                    }));
+            let minus = cmd
+                && (i.key_pressed(Key::Minus)
+                    || i.raw.events.iter().any(|e| {
+                        matches!(e, egui::Event::Text(t) if t == "-")
+                    }));
+            let zero = cmd && i.key_pressed(Key::Num0);
+            (plus, minus, zero)
+        });
+        if zoom_in {
+            self.adjust_font_scale(5, false);
+        } else if zoom_out {
+            self.adjust_font_scale(-5, false);
+        } else if zoom_reset {
+            self.adjust_font_scale(0, true);
         }
         let cancel = ctx.input(|i| i.key_pressed(Key::Escape));
         if cancel {
@@ -19467,6 +20154,29 @@ impl App {
                     {
                         self.save_display_prefs();
                     }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Text size: {}% · UI zoom: {}%",
+                            self.font_scale_percent, self.ui_scale_percent
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    if ui.button("Larger text (Ctrl++)").clicked() {
+                        self.adjust_font_scale(5, false);
+                    }
+                    if ui.button("Smaller text (Ctrl+-)").clicked() {
+                        self.adjust_font_scale(-5, false);
+                    }
+                    if ui.button("Reset text size (Ctrl+0)").clicked() {
+                        self.adjust_font_scale(0, true);
+                    }
+                    if ui.button("Customize board, pieces & scale…").clicked() {
+                        self.open_settings_window();
+                        self.settings_tab = SettingsTab::Appearance;
+                        ui.close();
+                    }
                 });
 
                 if ui
@@ -19623,7 +20333,7 @@ impl App {
                                 || !library.guiding_text_ids().is_empty()
                         }) && ui
                             .small_button("🏆")
-                            .on_hover_text("Browse tournaments and native ChessBase reports")
+                            .on_hover_text("Browse tournaments and reports")
                             .clicked()
                         {
                             self.tournament_browser_open = true;
@@ -21427,9 +22137,6 @@ impl App {
         let player = self.players.get(index).cloned().unwrap_or(player);
         let ctx = ui.ctx().clone();
         let portrait = self.photo_texture(&ctx, &player.name);
-        let custom_aliases = self.custom_photo_aliases_for(&player.name);
-        let has_custom_portrait =
-            crate::photos::has_custom_with_aliases(&player.name, &custom_aliases);
         let champion = champions::champion(&player.name, self.champion_lineage);
         let country_periods = match &self.wiki_state {
             WikiState::Ready(crate::wiki::Lookup::Summary(summary))
@@ -21461,8 +22168,6 @@ impl App {
             }
         }
         let mut open_photo = false;
-        let mut choose_portrait = false;
-        let mut remove_portrait = false;
 
         let prep_color = self
             .prep
@@ -21644,26 +22349,21 @@ impl App {
                                 Stroke::new(1.0, BORDER),
                                 StrokeKind::Inside,
                             );
-                            if photo_resp.clicked() {
+                            if photo_resp
+                                .on_hover_text("Click to enlarge or change photo")
+                                .clicked()
+                            {
                                 open_photo = true;
                             }
                         } else {
                             let painter = ui.painter_at(photo_rect);
                             paint_player_silhouette(&painter, photo_rect);
                             if photo_resp
-                                .on_hover_text(
-                                    "Click to choose a portrait image (PNG, JPEG, WebP, GIF)",
-                                )
+                                .on_hover_text("Click to enlarge or add a photo")
                                 .clicked()
                             {
-                                choose_portrait = true;
+                                open_photo = true;
                             }
-                        }
-                        if portrait.is_some() && ui.small_button("Change…").clicked() {
-                            choose_portrait = true;
-                        }
-                        if has_custom_portrait && ui.small_button("Remove").clicked() {
-                            remove_portrait = true;
                         }
                         ui.add_space(3.0);
                         ui.label(RichText::new("Prepare").small().strong().color(MUTED));
@@ -22238,33 +22938,6 @@ impl App {
         if open_photo {
             self.photo_viewer = Some(player.name.clone());
         }
-        if choose_portrait {
-            self.spawn_file_dialog(
-                FileDialogTarget::PlayerPortrait(player.name.clone()),
-                || {
-                    open_file_dlg_single_filter(
-                        "Choose player portrait",
-                        None,
-                        "Images",
-                        &[
-                            "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif",
-                            "GIF", "bmp", "BMP", "*.png", "PNG", "jpg", "JPG", "jpeg", "JPEG",
-                            "webp", "WEBP", "gif", "GIF", "bmp", "BMP",
-                        ],
-                    )
-                },
-            );
-        }
-        if remove_portrait {
-            match crate::photos::remove_custom_with_aliases(&player.name, &custom_aliases) {
-                Ok(true) => {
-                    self.invalidate_photo_cache_with_aliases(&player.name);
-                    self.status = "Custom portrait removed.".to_string();
-                }
-                Ok(false) => self.status = "No custom portrait was found.".to_string(),
-                Err(err) => self.status = format!("Could not remove the portrait: {err:#}"),
-            }
-        }
         if back {
             if prep_matches(self, &player.key) {
                 exit = true;
@@ -22803,7 +23476,7 @@ impl App {
                         self.multi_view = !self.multi_view;
                         if self.multi_view {
                             let current = self.right_tab.index();
-                            self.visible_tabs = [false; 5];
+                            self.visible_tabs = [false; 6];
                             self.visible_tabs[current] = true;
                         } else {
                             self.right_tab = RightTab::ALL
@@ -22882,7 +23555,391 @@ impl App {
             RightTab::Preparation => self.preparation_content(ui),
             RightTab::Engine => self.engine_content(ui),
             RightTab::Repertoire => self.repertoire_content(ui),
+            RightTab::Puzzles => self.puzzles_content(ui),
         }
+    }
+
+    fn puzzle_engine_locked(&self) -> bool {
+        self.active_puzzle
+            .as_ref()
+            .is_some_and(|p| p.status == crate::puzzles::PuzzleStatus::Solving)
+    }
+
+    fn start_puzzle_session(&mut self, data: crate::puzzles::PuzzleData) {
+        self.stop_all_engines();
+        self.clear_engine_results();
+        self.cloud = None;
+        self.cloud_rx = None;
+        self.bar_cloud_pending = None;
+        self.bar_cloud_rx = None;
+        self.selected = None;
+        self.targets.clear();
+        self.drag_from = None;
+        self.hover_preview = None;
+        self.orientation = data.solver_color;
+        let session = crate::puzzles::ActivePuzzleSession::new(data);
+        self.puzzle_status = session.feedback.clone();
+        self.active_puzzle = Some(session);
+        self.focus_right_tab(RightTab::Puzzles);
+    }
+
+    fn fetch_puzzles(&mut self, daily: bool, theme: crate::puzzles::PuzzleTheme) {
+        if !daily && let Some(next) = self.puzzle_queue.pop_front() {
+            self.start_puzzle_session(next);
+            if self.puzzle_queue.len() >= 2 {
+                return;
+            }
+        }
+        if self.puzzle_loading {
+            return;
+        }
+        self.puzzle_loading = true;
+        self.puzzle_status = if daily {
+            "Fetching Lichess daily puzzle…".to_string()
+        } else {
+            format!("Fetching Lichess {} puzzles…", theme.label())
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = if daily {
+                crate::puzzles::fetch_daily_puzzle().map(|p| vec![p])
+            } else if theme == crate::puzzles::PuzzleTheme::Mix {
+                crate::puzzles::fetch_next_puzzle().map(|p| vec![p])
+            } else {
+                crate::puzzles::fetch_puzzle_batch(theme, 8)
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.puzzle_rx = Some(rx);
+    }
+
+    fn poll_puzzles(&mut self) {
+        let Some(rx) = self.puzzle_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(mut items)) => {
+                self.puzzle_loading = false;
+                if items.is_empty() {
+                    self.puzzle_status = "No puzzles returned by Lichess.".to_string();
+                    return;
+                }
+                let start_now = self.active_puzzle.as_ref().is_none_or(|p| {
+                    p.status != crate::puzzles::PuzzleStatus::Solving
+                });
+                if start_now {
+                    let first = items.remove(0);
+                    self.puzzle_queue.extend(items);
+                    self.start_puzzle_session(first);
+                } else {
+                    self.puzzle_queue.extend(items);
+                }
+            }
+            Ok(Err(err)) => {
+                self.puzzle_loading = false;
+                self.puzzle_status = format!("Puzzle fetch failed: {err}");
+            }
+            Err(TryRecvError::Empty) => {
+                self.puzzle_rx = Some(rx);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.puzzle_loading = false;
+            }
+        }
+    }
+
+    fn analyze_active_puzzle_in_engine(&mut self) {
+        let Some(session) = self.active_puzzle.take() else {
+            return;
+        };
+        let pgn = format!(
+            "[Event \"Lichess Puzzle #{}\"]\n[White \"{}\"]\n[Black \"{}\"]\n[SetUp \"1\"]\n[FEN \"{}\"]\n[Result \"*\"]\n\n*",
+            session.puzzle.id,
+            session.puzzle.white_label.replace('"', "'"),
+            session.puzzle.black_label.replace('"', "'"),
+            session.puzzle.start_fen,
+        );
+        if let Ok(mut parsed) = domain::parse_pgn(pgn.as_bytes())
+            && let Some(mut game) = parsed.pop()
+        {
+            let mut node = 0usize;
+            for uci in &session.puzzle.solution_uci {
+                let pos = &game.nodes[node].pos;
+                if let Ok(parsed_uci) = crate::chess::UciMove::from_ascii(uci.as_bytes())
+                    && let Ok(mv) = parsed_uci.to_move(pos)
+                {
+                    node = game.add_move(node, mv);
+                } else {
+                    break;
+                }
+            }
+            self.current_slot = None;
+            self.clear_live_watch();
+            self.dirty = false;
+            self.current = Some(game);
+            self.orientation = session.puzzle.solver_color;
+            self.goto(0);
+            self.focus_right_tab(RightTab::Engine);
+        }
+    }
+
+    fn puzzles_content(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("puzzles-tab-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+
+                // Header stats strip (strictly local rating + streak)
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(6.0)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Local Rating: {}", self.puzzle_stats.local_rating))
+                                    .strong()
+                                    .color(GOLD),
+                            );
+                            if let Some(delta) =
+                                self.active_puzzle.as_ref().and_then(|s| s.rating_delta)
+                                && delta != 0
+                            {
+                                let (text, color) = if delta > 0 {
+                                    (format!("+{delta}"), Color32::from_rgb(0x7E, 0xD3, 0x8A))
+                                } else {
+                                    (format!("{delta}"), Color32::from_rgb(0xE0, 0x6C, 0x75))
+                                };
+                                ui.label(RichText::new(text).strong().color(color));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Streak {} (best {}) · {}/{} W/L",
+                                        self.puzzle_stats.streak,
+                                        self.puzzle_stats.best_streak,
+                                        self.puzzle_stats.solved,
+                                        self.puzzle_stats.failed
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            });
+                        });
+                    });
+
+                ui.add_space(6.0);
+                // Source & theme controls
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!self.puzzle_loading, egui::Button::new("Daily Puzzle"))
+                        .clicked()
+                    {
+                        self.fetch_puzzles(true, self.puzzle_theme);
+                    }
+                    if ui
+                        .add_enabled(!self.puzzle_loading, egui::Button::new("Next Puzzle"))
+                        .clicked()
+                    {
+                        self.fetch_puzzles(false, self.puzzle_theme);
+                    }
+                    let prev_theme = self.puzzle_theme;
+                    egui::ComboBox::from_id_salt("lichess-puzzle-theme")
+                        .selected_text(self.puzzle_theme.label())
+                        .width(136.0)
+                        .show_ui(ui, |ui| {
+                            for theme in crate::puzzles::PuzzleTheme::ALL {
+                                ui.selectable_value(&mut self.puzzle_theme, theme, theme.label());
+                            }
+                        });
+                    if self.puzzle_theme != prev_theme {
+                        self.puzzle_queue.clear();
+                        self.fetch_puzzles(false, self.puzzle_theme);
+                    }
+                    if self.puzzle_loading {
+                        ui.spinner();
+                    }
+                });
+
+                ui.add_space(6.0);
+                if let Some(session) = self.active_puzzle.as_ref() {
+                    let id = session.puzzle.id.clone();
+                    let rating = session.puzzle.rating;
+                    let plays = session.puzzle.plays;
+                    let themes_str = session.puzzle.themes.join(" · ");
+                    let solver_color = session.puzzle.solver_color;
+                    let status = session.status;
+                    let moves_san = session.move_history_san.clone();
+                    let feedback = session.feedback.clone();
+                    let assisted = session.assisted;
+                    let source_game_id = session.puzzle.source_game_id.clone();
+
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .corner_radius(6.0)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Puzzle #{id} · Rated {rating}"))
+                                        .strong(),
+                                );
+                                if plays > 0 {
+                                    ui.label(RichText::new(format!("({plays} plays)")).small().weak());
+                                }
+                            });
+                            if let Some(gid) = source_game_id {
+                                let url = format!("https://lichess.org/training/{id}");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} vs {}",
+                                            session.puzzle.white_label, session.puzzle.black_label
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                    ui.hyperlink_to(RichText::new(format!("Game {gid}")).small(), url);
+                                });
+                            }
+                            ui.add_space(4.0);
+                            let turn_color = match status {
+                                crate::puzzles::PuzzleStatus::Solving => {
+                                    if solver_color == Color::White {
+                                        Color32::from_rgb(0xEC, 0xEF, 0xF4)
+                                    } else {
+                                        Color32::from_rgb(0xE5, 0xC0, 0x7B)
+                                    }
+                                }
+                                crate::puzzles::PuzzleStatus::Solved => {
+                                    Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                                }
+                                crate::puzzles::PuzzleStatus::Failed => {
+                                    Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                }
+                            };
+                            ui.label(RichText::new(&feedback).strong().color(turn_color));
+                            if !moves_san.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(moves_san.join("  "))
+                                        .monospace()
+                                        .small(),
+                                );
+                            }
+                            if !themes_str.is_empty() && status != crate::puzzles::PuzzleStatus::Solving {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("Themes: {themes_str}"))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            if assisted && status == crate::puzzles::PuzzleStatus::Solving {
+                                ui.label(
+                                    RichText::new("Hint used — solving unrated.")
+                                        .small()
+                                        .color(Color32::from_rgb(0xE5, 0xC0, 0x7B)),
+                                );
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    let mut action_hint = false;
+                    let mut action_reveal = false;
+                    let mut action_retry = false;
+                    let mut action_analyze = false;
+                    let mut action_exit = false;
+                    ui.horizontal_wrapped(|ui| {
+                        if status == crate::puzzles::PuzzleStatus::Solving {
+                            if ui.button("Hint").clicked() {
+                                action_hint = true;
+                            }
+                            if ui.button("Reveal solution").clicked() {
+                                action_reveal = true;
+                            }
+                        } else {
+                            if ui.button("Retry unrated").clicked() {
+                                action_retry = true;
+                            }
+                            if ui
+                                .button("Analyze in Engine")
+                                .on_hover_text("Load this puzzle position into the analysis board & unlock engines")
+                                .clicked()
+                            {
+                                action_analyze = true;
+                            }
+                        }
+                        if ui.button("Exit puzzle").clicked() {
+                            action_exit = true;
+                        }
+                    });
+
+                    if action_hint && let Some(s) = self.active_puzzle.as_mut() {
+                        s.advance_hint();
+                        self.puzzle_status = s.feedback.clone();
+                    } else if action_reveal && let Some(s) = self.active_puzzle.as_mut() {
+                        if !s.rating_applied {
+                            let delta = self.puzzle_stats.record_outcome(
+                                &s.puzzle.id,
+                                s.puzzle.rating,
+                                false,
+                                s.assisted,
+                            );
+                            s.rating_applied = true;
+                            s.rating_delta = Some(delta);
+                            let _ = self.puzzle_stats.save();
+                        }
+                        s.reveal_solution();
+                        self.puzzle_status = s.feedback.clone();
+                    } else if action_retry && let Some(s) = self.active_puzzle.as_mut() {
+                        s.retry_unrated();
+                        self.puzzle_status = s.feedback.clone();
+                    } else if action_analyze {
+                        self.analyze_active_puzzle_in_engine();
+                    } else if action_exit {
+                        self.active_puzzle = None;
+                        self.selected = None;
+                        self.targets.clear();
+                        self.drag_from = None;
+                    }
+                } else {
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .corner_radius(6.0)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Tactics training (Lichess Puzzles)").strong());
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Click Daily Puzzle or Next Puzzle above to pull a puzzle directly onto the board.")
+                                    .small()
+                                    .weak(),
+                            );
+                            if !self.puzzle_status.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(&self.puzzle_status).small());
+                            }
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "🔒 Fetched read-only from Lichess · rating tracked locally · engines & eval bar locked while solving",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
     }
 
     fn load_repertoire_game(&mut self, rep_idx: usize) {
@@ -23032,7 +24089,48 @@ impl App {
                         RepertoireMode::Train,
                         "Train (SRS)",
                     );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let help_resp = ui
+                            .selectable_label(self.repertoire_help_open, "?")
+                            .on_hover_text("Show how repertoires work and how to import PGN / studies");
+                        if help_resp.clicked() {
+                            self.repertoire_help_open = !self.repertoire_help_open;
+                        }
+                    });
                 });
+                if self.repertoires.is_empty() || self.repertoire_help_open {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .corner_radius(6.0)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("How Repertoires Work").small().strong().color(GOLD));
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "1. Create & Import: Pick White (W) or Black (B) and click Create — or click Import PGN… (multi-chapter PGNs and Lichess Studies merge automatically into one move tree; transpositions match by Zobrist hash).",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "2. Build: Play moves on the board, click Save board to repertoire, use Jump to biggest gap against your Reference/Tree DB, or export via Export PGN… / Copy PGN.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "3. Train (SRS): Switch to Train (SRS) to drill due or all lines with SM-2+ spaced repetition (grade recall 1–4).",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                        });
+                }
                 ui.separator();
 
                 let selected_label = self
@@ -23146,6 +24244,47 @@ impl App {
                                     FileDialogTarget::ImportRepertoirePgn,
                                     move || open_dialog(initial.as_deref()),
                                 );
+                            }
+                            if ui
+                                .add_enabled(has_rep, egui::Button::new("Export PGN…").small())
+                                .clicked()
+                                && let Some(idx) = self.selected_repertoire
+                                && let Some(rep) = self.repertoires.get(idx).cloned()
+                            {
+                                let default_dir = self
+                                    .last_database_dir
+                                    .clone()
+                                    .unwrap_or_else(documents_path);
+                                let default_path = default_dir.join(format!("{}.pgn", rep.name));
+                                if let Some(target) =
+                                    save_format_dialog(DatabaseFormat::Pgn, &default_path)
+                                {
+                                    let pgn_text = crate::pgn::game_to_pgn(&rep.parse_game());
+                                    match std::fs::write(&target, pgn_text) {
+                                        Ok(()) => {
+                                            self.repertoire_status = format!(
+                                                "Exported '{}' to {}.",
+                                                rep.name,
+                                                target.display()
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.repertoire_status =
+                                                format!("Could not export PGN: {err:#}");
+                                        }
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(has_rep, egui::Button::new("Copy PGN").small())
+                                .clicked()
+                                && let Some(idx) = self.selected_repertoire
+                                && let Some(rep) = self.repertoires.get(idx)
+                            {
+                                let pgn_text = crate::pgn::game_to_pgn(&rep.parse_game());
+                                ui.ctx().copy_text(pgn_text);
+                                self.repertoire_status =
+                                    format!("Copied '{}' as PGN to clipboard.", rep.name);
                             }
                             if ui
                                 .add_enabled(has_rep, egui::Button::new("Jump to biggest gap").small())
@@ -23307,6 +24446,40 @@ impl App {
     }
 
     fn engine_content_inner(&mut self, ui: &mut Ui) {
+        if self.puzzle_engine_locked() {
+            egui::Frame::new()
+                .fill(SURFACE)
+                .corner_radius(8.0)
+                .stroke(Stroke::new(1.0, BORDER))
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("🔒 Engine & cloud analysis locked while solving")
+                            .strong()
+                            .color(Color32::from_rgb(0xE5, 0xC0, 0x7B)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Local engines, cloud evaluations, and the eval bar remain disabled until you solve, reveal, or exit the active puzzle.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Back to puzzle").clicked() {
+                            self.focus_right_tab(RightTab::Puzzles);
+                        }
+                        if ui.button("Exit puzzle").clicked() {
+                            self.active_puzzle = None;
+                            self.selected = None;
+                            self.targets.clear();
+                        }
+                    });
+                });
+            return;
+        }
         // Game Review lives at the top of the Engine workspace so it is always
         // directly visible; it uses its own dedicated engine and does not
         // depend on the local auto-analysis slots below.
@@ -25867,7 +27040,16 @@ impl App {
         let mut diagram_toggle = None;
         let mut crosstable_clicked = false;
         let mut report_clicked = false;
-        let (native_report_id, event_game_count) = self.current_event_report_info(&game);
+        let is_external_preview = self.live_watching_ephemeral
+            || (is_hover_overlay
+                && self.hovered_game_browse.as_ref().is_some_and(|b| {
+                    b.id.starts_with("live-hover:") || b.id.starts_with("league")
+                }));
+        let (native_report_id, event_game_count) = if is_external_preview {
+            (None, 0)
+        } else {
+            self.current_event_report_info(&game)
+        };
         let show_crosstable_btn = event_game_count >= 3;
 
         let online_src = Self::detect_game_online_source(&game);
@@ -25976,7 +27158,7 @@ impl App {
                         if native_report_id.is_some()
                             && ui
                                 .small_button("📖")
-                                .on_hover_text("Open native ChessBase tournament report / table")
+                                .on_hover_text("Open tournament report / table")
                                 .clicked()
                         {
                             report_clicked = true;
@@ -30158,8 +31340,11 @@ impl App {
     }
 
     fn open_online_hub(&mut self, tab: OnlineHubTab) {
+        let was_open = self.hub_open;
         self.hub_open = true;
-        self.hub_focus_requested = true;
+        if !was_open {
+            self.hub_focus_requested = true;
+        }
         self.hub_tab = tab;
         match tab {
             OnlineHubTab::LiveBroadcasts => {
@@ -31155,6 +32340,7 @@ impl App {
         let render_live_games_list = |this: &Self,
                                       ui: &mut Ui,
                                       list_h: f32,
+                                      round_tc_summary: Option<&str>,
                                       open_entry: &mut Option<(
             crate::live::LiveGameEntry,
             bool,
@@ -31170,6 +32356,15 @@ impl App {
                 this.live_sub_source,
                 LiveSubSource::LichessServerTv | LiveSubSource::LichessLiveUser
             );
+            let show_board_col = this.live_sub_source == LiveSubSource::LichessBroadcasts;
+            let max_board = this
+                .live_entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| e.board_number.unwrap_or((i + 1) as u32))
+                .max()
+                .unwrap_or(0);
+            let board_col_w = if max_board >= 100 { 32.0 } else { 24.0 };
             egui::ScrollArea::vertical()
                     .id_salt("live-hub-games-scroll")
                     .max_height(list_h.max(160.0))
@@ -31255,7 +32450,7 @@ impl App {
                             return;
                         }
                         let row_w = ui.available_width().max(240.0);
-                        for entry in &this.live_entries {
+                        for (row_idx, entry) in this.live_entries.iter().enumerate() {
                             let cached = preview_cache.get(&entry.id);
                             let display = cached.unwrap_or(entry);
                             let resolve_name = |p: &crate::live::LivePlayerInfo| -> (String, Option<country::Country>) {
@@ -31316,6 +32511,30 @@ impl App {
                                             .max_rect(inner)
                                             .layout(Layout::left_to_right(Align::Center)),
                                     );
+
+                                    if show_board_col {
+                                        let board_no =
+                                            display.board_number.unwrap_or((row_idx + 1) as u32);
+                                        let (brect, _) = row_ui.allocate_exact_size(
+                                            vec2(board_col_w, inner.height()),
+                                            Sense::hover(),
+                                        );
+                                        let bp = row_ui.painter_at(brect);
+                                        bp.text(
+                                            pos2(brect.right() - 6.0, brect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            format!("{board_no}"),
+                                            FontId::monospace(11.0),
+                                            MUTED,
+                                        );
+                                        bp.line_segment(
+                                            [
+                                                pos2(brect.right() - 1.0, brect.top() + 3.0),
+                                                pos2(brect.right() - 1.0, brect.bottom() - 3.0),
+                                            ],
+                                            Stroke::new(1.0, BORDER),
+                                        );
+                                    }
 
                                     if let Some(url) = &display.white.avatar_url
                                         && let Some(tex) = this.live_avatar_cache.get(url)
@@ -31389,30 +32608,32 @@ impl App {
                                     row_ui.with_layout(
                                         Layout::right_to_left(Align::Center),
                                         |rui| {
+                                            let row_tc = display.time_control.trim();
+                                            let omit_tc = round_tc_summary.is_some_and(|sum| {
+                                                !row_tc.is_empty() && sum.eq_ignore_ascii_case(row_tc)
+                                            });
+                                            let effective_tc = if omit_tc { "" } else { row_tc };
                                             let meta_txt = if this.live_sub_source
                                                 == LiveSubSource::LichessServerTv
                                             {
                                                 let chan = live_channel_label(&display.event);
-                                                if display.time_control.is_empty() {
+                                                if effective_tc.is_empty() {
                                                     chan
                                                 } else {
-                                                    format!("{chan} · {}", display.time_control)
+                                                    format!("{chan} · {effective_tc}")
                                                 }
                                             } else if hide_redundant_live && display.ongoing {
-                                                display.time_control.clone()
+                                                effective_tc.to_string()
                                             } else if display.ongoing {
-                                                if display.time_control.is_empty() {
+                                                if effective_tc.is_empty() {
                                                     "●".to_string()
                                                 } else {
-                                                    format!("● {}", display.time_control)
+                                                    format!("● {effective_tc}")
                                                 }
-                                            } else if display.time_control.is_empty() {
+                                            } else if effective_tc.is_empty() {
                                                 display.status_text.clone()
                                             } else {
-                                                format!(
-                                                    "{} · {}",
-                                                    display.status_text, display.time_control
-                                                )
+                                                format!("{} · {effective_tc}", display.status_text)
                                             };
                                             if !meta_txt.is_empty() {
                                                 rui.add(
@@ -31716,11 +32937,49 @@ impl App {
                             ui.separator();
                             rounds_used_h = 44.0;
                         }
+                        let tour_tc_fallback = self.live_selected_tour.as_deref().and_then(|tid| {
+                            self.live_broadcasts
+                                .iter()
+                                .find(|b| b.tour_id == tid)
+                                .and_then(|b| b.fide_tc.as_deref().or(b.time_control.as_deref()))
+                                .map(str::to_string)
+                        });
+                        let round_tc_summary = crate::live::summarize_round_time_control(
+                            &self.live_entries,
+                            tour_tc_fallback.as_deref(),
+                        );
+                        if round_tc_summary.is_some() || !self.live_entries.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                if !self.live_entries.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} board{}",
+                                            self.live_entries.len(),
+                                            if self.live_entries.len() == 1 { "" } else { "s" }
+                                        ))
+                                        .small()
+                                        .monospace()
+                                        .weak(),
+                                    );
+                                }
+                                if let Some(tc) = &round_tc_summary {
+                                    ui.label(
+                                        RichText::new(format!("⏱ {tc}"))
+                                            .small()
+                                            .monospace()
+                                            .color(GOLD),
+                                    );
+                                }
+                            });
+                            ui.add_space(2.0);
+                            rounds_used_h += 22.0;
+                        }
                         let games_h = (body_h - rounds_used_h - 8.0).max(160.0);
                         render_live_games_list(
                             self,
                             ui,
                             games_h,
+                            round_tc_summary.as_deref(),
                             &mut open_entry,
                             &mut add_live_prep,
                             &mut hovered_raw,
@@ -31745,6 +33004,7 @@ impl App {
                 self,
                 ui,
                 list_h,
+                None,
                 &mut open_entry,
                 &mut add_live_prep,
                 &mut hovered_raw,
@@ -31992,6 +33252,7 @@ impl App {
             ctx.request_repaint();
         }
         if focus_main {
+            #[cfg(not(target_os = "linux"))]
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::ROOT,
                 egui::ViewportCommand::Minimized(false),
@@ -32000,6 +33261,7 @@ impl App {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         } else if self.hub_focus_requested && self.hub_open {
             self.hub_focus_requested = false;
+            #[cfg(not(target_os = "linux"))]
             ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
             ctx.send_viewport_cmd_to(
@@ -32210,12 +33472,28 @@ impl App {
         self.twic_download_cancel = Some(cancel);
         self.twic_download_progress = Some((0, urls.len(), "Starting…".to_string()));
         self.twic_status = format!("Downloading {} TWIC file(s)…", urls.len());
+
+        let destination = self.twic_destination.clone();
+        let target_shelf = self.active_db_index;
+        let snapshot = if destination == TwicDestination::ActiveDb {
+            self.persist_current_edit();
+            Some(self.session.dedup_snapshot(&self.edited))
+        } else {
+            None
+        };
+        let new_db_path = if destination == TwicDestination::NewDatabase {
+            self.twic_new_db_path.take()
+        } else {
+            None
+        };
+
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
             let progress_ctx = ctx.clone();
-            let res = twic::download_twic_pgn_urls(
+            let total_urls = urls.len();
+            let downloaded = twic::download_twic_pgn_urls(
                 &urls,
                 |done, total, label| {
                     let _ =
@@ -32223,13 +33501,92 @@ impl App {
                     progress_ctx.request_repaint();
                 },
                 &cancel_worker,
-            )
-            .map(|games| (games, max_issue))
-            .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(TwicDownloadMsg::Done(res));
+            );
+            let msg = match downloaded {
+                Err(err) => TwicDownloadMsg::Failed(format!("TWIC download failed: {err:#}")),
+                Ok(games) => {
+                    let total = games.len();
+                    match destination {
+                        TwicDestination::ActiveDb => {
+                            let _ = tx.send(TwicDownloadMsg::Progress(
+                                total_urls,
+                                total_urls,
+                                format!("Deduplicating {total} games…"),
+                            ));
+                            ctx.request_repaint();
+                            let snap = snapshot.expect("snapshot built for ActiveDb");
+                            match crate::session::filter_duplicate_games_against_snapshot(
+                                games,
+                                &snap,
+                                &cancel_worker,
+                            ) {
+                                Ok((unique_games, skipped)) => TwicDownloadMsg::DoneActiveDb {
+                                    target_shelf,
+                                    unique_games,
+                                    skipped,
+                                    total,
+                                    max_issue,
+                                },
+                                Err(err) => TwicDownloadMsg::Failed(format!("{err:#}")),
+                            }
+                        }
+                        TwicDestination::NewDatabase => {
+                            if let Some(path) = new_db_path {
+                                let _ = tx.send(TwicDownloadMsg::Progress(
+                                    total_urls,
+                                    total_urls,
+                                    format!("Writing {}…", path.display()),
+                                ));
+                                ctx.request_repaint();
+                                let merged = players::deduplicate_and_merge_games(vec![(
+                                    players::SourceTag::Owoju,
+                                    games,
+                                )]);
+                                let unique: Vec<Game> =
+                                    merged.into_iter().map(|(_, g)| g).collect();
+                                match my_games::write_games_to_path(&path, unique) {
+                                    Ok(written) => TwicDownloadMsg::DoneNewDatabase {
+                                        path,
+                                        written,
+                                        max_issue,
+                                    },
+                                    Err(err) => TwicDownloadMsg::Failed(format!(
+                                        "Could not write {}: {err:#}",
+                                        path.display()
+                                    )),
+                                }
+                            } else {
+                                TwicDownloadMsg::Failed(
+                                    "No destination path chosen for new database.".to_string(),
+                                )
+                            }
+                        }
+                        TwicDestination::MyGames | TwicDestination::ActivePrep => {
+                            let _ = tx.send(TwicDownloadMsg::Progress(
+                                total_urls,
+                                total_urls,
+                                "Importing games…".to_string(),
+                            ));
+                            ctx.request_repaint();
+                            TwicDownloadMsg::DoneGames { games, max_issue }
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(msg);
             ctx.request_repaint();
         });
         self.twic_download_rx = Some(rx);
+    }
+
+    fn finish_twic_issue_bookmark(&mut self, max_issue: Option<u32>) {
+        self.twic_download_cancel = None;
+        self.twic_download_progress = None;
+        if let Some(issue) = max_issue {
+            self.last_twic_issue =
+                Some(self.last_twic_issue.map_or(issue, |prev| prev.max(issue)));
+            self.save_display_prefs();
+        }
     }
 
     fn poll_twic(&mut self) {
@@ -32267,24 +33624,58 @@ impl App {
                 Ok(TwicDownloadMsg::Progress(done, total, label)) => {
                     self.twic_download_progress = Some((done, total, label));
                 }
-                Ok(TwicDownloadMsg::Done(Ok((games, max_issue)))) => {
-                    self.twic_download_cancel = None;
-                    self.twic_download_progress = None;
-                    if let Some(issue) = max_issue {
-                        self.last_twic_issue =
-                            Some(self.last_twic_issue.map_or(issue, |prev| prev.max(issue)));
-                        self.save_display_prefs();
-                    }
+                Ok(TwicDownloadMsg::DoneActiveDb {
+                    target_shelf,
+                    unique_games,
+                    skipped,
+                    total,
+                    max_issue,
+                }) => {
+                    self.finish_twic_issue_bookmark(max_issue);
+                    let (added, final_skipped) = if target_shelf == self.active_db_index {
+                        self.persist_current_edit();
+                        let new_ids = self.session.insert_games_batch(unique_games, None);
+                        let added = new_ids.len();
+                        if added > 0 {
+                            self.session_dirty = true;
+                            self.session_revision = self.session_revision.wrapping_add(1);
+                            self.games_filter_cache = None;
+                            self.selected_slots = new_ids.iter().copied().collect();
+                            self.selection_anchor = new_ids.last().copied();
+                            if self.current_slot.is_none()
+                                && let Some(&first) = new_ids.first()
+                            {
+                                self.select_slot(first);
+                            }
+                        }
+                        (added, skipped)
+                    } else {
+                        self.copy_games_to_shelf(unique_games, self.active_db_index, None)
+                    };
+                    self.twic_status = format!(
+                        "Downloaded {}: {added} added to active database ({final_skipped} duplicates skipped).",
+                        games_label(total)
+                    );
+                    keep = false;
+                    break;
+                }
+                Ok(TwicDownloadMsg::DoneNewDatabase {
+                    path,
+                    written,
+                    max_issue,
+                }) => {
+                    self.finish_twic_issue_bookmark(max_issue);
+                    self.twic_status =
+                        format!("Saved {} to {}.", games_label(written), path.display());
+                    self.open_into_new_shelf = true;
+                    self.load_file(&path);
+                    keep = false;
+                    break;
+                }
+                Ok(TwicDownloadMsg::DoneGames { games, max_issue }) => {
+                    self.finish_twic_issue_bookmark(max_issue);
                     let count = games.len();
                     match self.twic_destination {
-                        TwicDestination::ActiveDb => {
-                            let target = self.active_db_index;
-                            let (added, skipped) = self.copy_games_to_shelf(games, target, None);
-                            self.twic_status = format!(
-                                "Downloaded {}: {added} added to active database ({skipped} duplicates skipped).",
-                                games_label(count)
-                            );
-                        }
                         TwicDestination::MyGames => {
                             let sec = self.twic_my_games_section.clone();
                             self.merge_games_into_my_games_section(games, sec);
@@ -32292,31 +33683,6 @@ impl App {
                                 "Downloaded {} and merged into My Games.",
                                 games_label(count)
                             );
-                        }
-                        TwicDestination::NewDatabase => {
-                            if let Some(path) = self.twic_new_db_path.take() {
-                                let merged = players::deduplicate_and_merge_games(vec![(
-                                    players::SourceTag::Owoju,
-                                    games,
-                                )]);
-                                let unique: Vec<Game> =
-                                    merged.into_iter().map(|(_, g)| g).collect();
-                                match my_games::write_games_to_path(&path, unique) {
-                                    Ok(written) => {
-                                        self.twic_status = format!(
-                                            "Saved {} to {}.",
-                                            games_label(written),
-                                            path.display()
-                                        );
-                                        self.open_into_new_shelf = true;
-                                        self.load_file(&path);
-                                    }
-                                    Err(err) => {
-                                        self.twic_status =
-                                            format!("Could not write {}: {err:#}", path.display());
-                                    }
-                                }
-                            }
                         }
                         TwicDestination::ActivePrep => {
                             match self.append_games_to_active_prep(games, "TWIC", None) {
@@ -32336,15 +33702,23 @@ impl App {
                                 }
                             }
                         }
+                        TwicDestination::ActiveDb | TwicDestination::NewDatabase => {
+                            let target = self.active_db_index;
+                            let (added, skipped) = self.copy_games_to_shelf(games, target, None);
+                            self.twic_status = format!(
+                                "Downloaded {}: {added} added ({skipped} duplicates skipped).",
+                                games_label(count)
+                            );
+                        }
                     }
                     keep = false;
                     break;
                 }
-                Ok(TwicDownloadMsg::Done(Err(err))) => {
+                Ok(TwicDownloadMsg::Failed(err)) => {
                     self.twic_download_cancel = None;
                     self.twic_download_progress = None;
                     self.twic_new_db_path = None;
-                    self.twic_status = format!("TWIC download failed: {err}");
+                    self.twic_status = err;
                     keep = false;
                     break;
                 }
@@ -32508,10 +33882,11 @@ impl App {
                             }
                         });
                         ui.add_space(4.0);
+                        let issues_len = self.twic_issues.len();
                         egui::ScrollArea::vertical()
                             .id_salt("twic-issues-scroll")
                             .max_height(210.0)
-                            .show(ui, |ui| {
+                            .show_rows(ui, 20.0, issues_len.max(1), |ui, range| {
                                 if self.twic_issues.is_empty() {
                                     ui.label(
                                         RichText::new(
@@ -32523,7 +33898,7 @@ impl App {
                                     return;
                                 }
                                 let mut list_changed = false;
-                                for issue in &self.twic_issues {
+                                for issue in &self.twic_issues[range] {
                                     let mut checked =
                                         self.twic_selected_issues.contains(&issue.number);
                                     let label = match &issue.date {
@@ -32600,11 +33975,20 @@ impl App {
                             }
                         });
                         ui.add_space(4.0);
+                        let filtered_len = filtered.len();
                         egui::ScrollArea::vertical()
                             .id_salt("twic-archive-scroll")
                             .max_height(210.0)
-                            .show(ui, |ui| {
-                                for item in filtered {
+                            .show_rows(ui, 20.0, filtered_len.max(1), |ui, range| {
+                                if filtered.is_empty() {
+                                    ui.label(
+                                        RichText::new("No matching tournament archives.")
+                                            .small()
+                                            .weak(),
+                                    );
+                                    return;
+                                }
+                                for item in &filtered[range] {
                                     let mut checked =
                                         self.twic_selected_archive_urls.contains(&item.pgn_url);
                                     let label = if item.year > 0 {
@@ -39417,6 +40801,7 @@ impl App {
                 self.pos_search_open = false;
             }
             if focus_main_from_hit {
+                #[cfg(not(target_os = "linux"))]
                 ctx.send_viewport_cmd_to(
                     egui::ViewportId::ROOT,
                     egui::ViewportCommand::Minimized(false),
@@ -39782,6 +41167,7 @@ impl App {
         let mut choose_opening_tree = false;
         let mut choose_opening_book = false;
         let mut choose_my_games = false;
+        let mut choose_piece_folder = false;
         let mut create_my_games = false;
         let mut sync_my_games_now = false;
         let mut clear_online_cache = false;
@@ -39973,6 +41359,215 @@ impl App {
                                             self.settings_category_colors =
                                                 settings::GameCategoryColors::default();
                                         }
+                                    }
+                                    SettingsTab::Appearance => {
+                                        ui.heading("Text & UI Scaling");
+                                        ui.label(
+                                            RichText::new(
+                                                "Adjust base text size independently or scale the entire interface (Ctrl++ / Ctrl+- / Ctrl+0).",
+                                            )
+                                            .small()
+                                            .weak(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (pct, label) in [
+                                                (90u16, "Compact (90%)"),
+                                                (100, "Default (100%)"),
+                                                (115, "Comfortable (115%)"),
+                                                (130, "Large (130%)"),
+                                                (145, "Extra Large (145%)"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.settings_font_scale_percent == pct,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.settings_font_scale_percent = pct;
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Text size:");
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.settings_font_scale_percent,
+                                                    85..=150,
+                                                )
+                                                .step_by(5.0)
+                                                .suffix("%"),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Overall UI zoom:");
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.settings_ui_scale_percent,
+                                                    80..=160,
+                                                )
+                                                .step_by(5.0)
+                                                .suffix("%"),
+                                            );
+                                            if ui.small_button("Reset to 100%").clicked() {
+                                                self.settings_font_scale_percent = 100;
+                                                self.settings_ui_scale_percent = 100;
+                                            }
+                                        });
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        ui.heading("Board");
+                                        ui.horizontal_wrapped(|ui| {
+                                            for theme in settings::BoardTheme::ALL {
+                                                let selected = self.settings_board_theme == theme;
+                                                let (l_rgb, d_rgb) = if theme == settings::BoardTheme::Custom {
+                                                    (self.settings_board_light_rgb, self.settings_board_dark_rgb)
+                                                } else {
+                                                    theme.default_colors()
+                                                };
+                                                let l_c = Color32::from_rgb(l_rgb[0], l_rgb[1], l_rgb[2]);
+                                                let d_c = Color32::from_rgb(d_rgb[0], d_rgb[1], d_rgb[2]);
+                                                ui.horizontal(|ui| {
+                                                    let (swatch_rect, swatch_resp) = ui
+                                                        .allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                                    let p = ui.painter_at(swatch_rect);
+                                                    let half = vec2(9.0, 9.0);
+                                                    p.rect_filled(Rect::from_min_size(swatch_rect.min, half), 0.0, l_c);
+                                                    p.rect_filled(Rect::from_min_size(pos2(swatch_rect.min.x + 9.0, swatch_rect.min.y), half), 0.0, d_c);
+                                                    p.rect_filled(Rect::from_min_size(pos2(swatch_rect.min.x, swatch_rect.min.y + 9.0), half), 0.0, d_c);
+                                                    p.rect_filled(Rect::from_min_size(pos2(swatch_rect.min.x + 9.0, swatch_rect.min.y + 9.0), half), 0.0, l_c);
+                                                    p.rect_stroke(swatch_rect, 1.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                                                    let lbl = ui.selectable_label(selected, theme.label());
+                                                    if (swatch_resp.clicked() || lbl.clicked()) && theme != self.settings_board_theme {
+                                                        self.settings_board_theme = theme;
+                                                        if theme != settings::BoardTheme::Custom {
+                                                            let (light, dark) = theme.default_colors();
+                                                            self.settings_board_light_rgb = light;
+                                                            self.settings_board_dark_rgb = dark;
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Light squares:");
+                                            if ui
+                                                .color_edit_button_srgb(&mut self.settings_board_light_rgb)
+                                                .changed()
+                                            {
+                                                self.settings_board_theme = settings::BoardTheme::Custom;
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.label("Dark squares:");
+                                            if ui
+                                                .color_edit_button_srgb(&mut self.settings_board_dark_rgb)
+                                                .changed()
+                                            {
+                                                self.settings_board_theme = settings::BoardTheme::Custom;
+                                            }
+                                            ui.add_space(8.0);
+                                            if ui.small_button("Reset colors").clicked() {
+                                                self.settings_board_theme = settings::BoardTheme::ClassicWood;
+                                                let (light, dark) = self.settings_board_theme.default_colors();
+                                                self.settings_board_light_rgb = light;
+                                                self.settings_board_dark_rgb = dark;
+                                            }
+                                        });
+                                        ui.checkbox(
+                                            &mut self.settings_board_show_coords,
+                                            "Show board coordinates (a–h, 1–8)",
+                                        );
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        ui.heading("Pieces");
+                                        let mut reload_pieces_preview = false;
+                                        ui.horizontal_wrapped(|ui| {
+                                            for choice in settings::PieceSetChoice::ALL {
+                                                if ui
+                                                    .radio_value(
+                                                        &mut self.settings_piece_set,
+                                                        choice,
+                                                        choice.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    reload_pieces_preview = true;
+                                                }
+                                            }
+                                        });
+                                        if self.settings_piece_set == settings::PieceSetChoice::CustomFolder {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Folder:");
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.settings_custom_piece_set_dir,
+                                                        )
+                                                        .desired_width((ui.available_width() - 120.0).max(140.0))
+                                                        .hint_text("Folder with wK.png..bP.png"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    reload_pieces_preview = true;
+                                                }
+                                                if ui.button("Choose folder…").clicked() {
+                                                    choose_piece_folder = true;
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new("Expected files: wK.png, wQ.png, wR.png, wB.png, wN.png, wP.png, bK.png, bQ.png, bR.png, bB.png, bN.png, bP.png (PNG/WebP/JPG)")
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                            if let Some(note) = &self.piece_set_status {
+                                                ui.label(
+                                                    RichText::new(note)
+                                                        .small()
+                                                        .color(Color32::from_rgb(0xE5, 0xC0, 0x7B)),
+                                                );
+                                            }
+                                        }
+                                        if reload_pieces_preview {
+                                            self.reload_piece_textures(ui.ctx());
+                                        }
+                                        // Mini live piece & square preview strip
+                                        let preview_style = self.board_style();
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            let sq_size = 36.0;
+                                            let preview_pieces = [
+                                                crate::chess::Piece { color: crate::chess::Color::White, role: crate::chess::Role::King },
+                                                crate::chess::Piece { color: crate::chess::Color::White, role: crate::chess::Role::Queen },
+                                                crate::chess::Piece { color: crate::chess::Color::Black, role: crate::chess::Role::Knight },
+                                                crate::chess::Piece { color: crate::chess::Color::Black, role: crate::chess::Role::Rook },
+                                            ];
+                                            let (strip_rect, _) = ui.allocate_exact_size(
+                                                vec2(sq_size * preview_pieces.len() as f32, sq_size),
+                                                Sense::hover(),
+                                            );
+                                            let p = ui.painter_at(strip_rect);
+                                            for (i, piece) in preview_pieces.iter().enumerate() {
+                                                let r = Rect::from_min_size(
+                                                    pos2(strip_rect.left() + i as f32 * sq_size, strip_rect.top()),
+                                                    vec2(sq_size, sq_size),
+                                                );
+                                                let bg = if i % 2 == 0 { preview_style.light } else { preview_style.dark };
+                                                p.rect_filled(r, 0.0, bg);
+                                                if let Some(tex) = self.textures.get(*piece) {
+                                                    p.image(
+                                                        tex.id(),
+                                                        r.shrink(2.0),
+                                                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                            p.rect_stroke(strip_rect, 2.0, Stroke::new(1.0, BORDER), StrokeKind::Outside);
+                                        });
                                     }
                                     SettingsTab::Databases => {
                                         ui.heading("Default database format");
@@ -41096,11 +42691,20 @@ impl App {
             self.settings_correspondence_path = path.display().to_string();
             self.settings_correspondence_enabled = true;
         }
+        if choose_piece_folder {
+            let initial = (!self.settings_custom_piece_set_dir.trim().is_empty())
+                .then(|| PathBuf::from(self.settings_custom_piece_set_dir.trim()));
+            self.spawn_file_dialog(FileDialogTarget::PieceSetFolder, move || {
+                open_folder_dialog("Choose custom piece folder", initial.as_deref())
+            });
+        }
         if save && self.apply_settings() {
             self.show_settings = false;
         }
         if close || !open {
             self.show_settings = false;
+            self.reload_piece_textures(ctx);
+            self.apply_ui_and_font_scale(ctx);
         }
     }
 
@@ -41112,17 +42716,25 @@ impl App {
             return;
         };
         let mut open = true;
+        let mut choose_portrait = false;
+        let mut remove_portrait = false;
+        let custom_aliases = self.custom_photo_aliases_for(&name);
+        let has_custom_portrait = crate::photos::has_custom_with_aliases(&name, &custom_aliases);
         egui::Window::new("Player photo")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(264.0)
             .show(ctx, |ui| {
-                if let Some(texture) = self.photo_texture(ctx, &name) {
+                let texture = self.photo_texture(ctx, &name);
+                if let Some(texture) = texture.as_ref() {
                     ui.add(
-                        egui::Image::from_texture(&texture).fit_to_exact_size(vec2(240.0, 300.0)),
+                        egui::Image::from_texture(texture).fit_to_exact_size(vec2(240.0, 300.0)),
                     );
                 } else {
+                    let (rect, _) = ui.allocate_exact_size(vec2(240.0, 240.0), Sense::hover());
+                    paint_player_silhouette(&ui.painter_at(rect), rect);
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new("No photo is available for this player.")
                             .weak()
@@ -41135,7 +42747,56 @@ impl App {
                     ui.label(RichText::new("👑 World champion").color(GOLD))
                         .on_hover_text(champion.tooltip());
                 }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = if texture.is_some() || has_custom_portrait {
+                        "Change photo…"
+                    } else {
+                        "Add photo…"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text("Choose a custom image (PNG, JPEG, WebP, GIF)")
+                        .clicked()
+                    {
+                        choose_portrait = true;
+                    }
+                    if has_custom_portrait
+                        && ui
+                            .button("Remove")
+                            .on_hover_text("Remove the custom photo override for this player")
+                            .clicked()
+                    {
+                        remove_portrait = true;
+                    }
+                });
             });
+        if choose_portrait {
+            self.spawn_file_dialog(
+                FileDialogTarget::PlayerPortrait(name.clone()),
+                || {
+                    open_file_dlg_single_filter(
+                        "Choose player portrait",
+                        None,
+                        "Images",
+                        &[
+                            "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif",
+                            "GIF", "bmp", "BMP",
+                        ],
+                    )
+                },
+            );
+        }
+        if remove_portrait {
+            match crate::photos::remove_custom_with_aliases(&name, &custom_aliases) {
+                Ok(true) => {
+                    self.invalidate_photo_cache_with_aliases(&name);
+                    self.status = "Custom portrait removed.".to_string();
+                }
+                Ok(false) => self.status = "No custom portrait was found.".to_string(),
+                Err(err) => self.status = format!("Could not remove the portrait: {err:#}"),
+            }
+        }
         if !open {
             self.photo_viewer = None;
         }
@@ -41380,6 +43041,7 @@ impl eframe::App for App {
             &mut self.retired_textures_curr,
         );
         let ctx = ui.ctx().clone();
+        self.apply_ui_and_font_scale(&ctx);
         self.poll_open();
         self.poll_file_dialog();
         self.poll_setup_image();
@@ -41403,6 +43065,7 @@ impl eframe::App for App {
         self.poll_online();
         self.poll_online_game();
         self.poll_twic();
+        self.poll_puzzles();
         self.poll_league_import();
         self.poll_account_finder();
         self.poll_position_search();
@@ -41576,7 +43239,7 @@ impl eframe::App for App {
             let off_live_banner_h = if show_off_live_banner { 34.0 } else { 0.0 };
             let vertical_padding =
                 top_strip_h + bottom_strip_h + touch_bar_h + off_live_banner_h + 20.0;
-            let bar_extra = if self.engine_bar {
+            let bar_extra = if self.engine_bar && !self.puzzle_engine_locked() {
                 eval_bar::WIDTH + eval_bar::GAP
             } else {
                 0.0
@@ -41586,8 +43249,63 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 let hover = self.hover_preview.as_ref();
                 let (board_eval, eval_held) = self.current_board_eval_with_hold();
+                let puzzle_board_active =
+                    self.right_tab_visible(RightTab::Puzzles) && self.active_puzzle.is_some();
                 let (board_meta, move_counter_text, display_orientation, pending_online_reqs) =
-                    if let Some((game, disp_node, is_hover_overlay)) =
+                    if puzzle_board_active && let Some(session) = self.active_puzzle.as_ref() {
+                        let ori = session.puzzle.solver_color;
+                        let make_badge = |name: &str, color: Color| PlayerBadge {
+                            name: name.to_string(),
+                            title: None,
+                            country: None,
+                            fide_id: None,
+                            rating: None,
+                            team: None,
+                            clock: None,
+                            clock_ticking: false,
+                            initial_clock_centis: None,
+                            color,
+                        };
+                        let (top_color, bottom_color) = (ori.other(), ori);
+                        let (top_name, bottom_name) = if top_color == Color::White {
+                            (&session.puzzle.white_label, &session.puzzle.black_label)
+                        } else {
+                            (&session.puzzle.black_label, &session.puzzle.white_label)
+                        };
+                        let mut shapes = Vec::new();
+                        if let Some((from, opt_to)) = session.hint_squares() {
+                            if let Some(to) = opt_to {
+                                shapes.push(crate::domain::Shape::Arrow {
+                                    color: crate::domain::ShapeColor::Green,
+                                    from,
+                                    to,
+                                });
+                            } else {
+                                shapes.push(crate::domain::Shape::Square {
+                                    color: crate::domain::ShapeColor::Green,
+                                    square: from,
+                                });
+                            }
+                        }
+                        let state_lbl = match session.status {
+                            crate::puzzles::PuzzleStatus::Solving => "Solving",
+                            crate::puzzles::PuzzleStatus::Solved => "Solved",
+                            crate::puzzles::PuzzleStatus::Failed => "Failed",
+                        };
+                        let meta = BoardMeta {
+                            pos: session.current_pos.clone(),
+                            last_move: session.last_move,
+                            shapes,
+                            top: make_badge(top_name, top_color),
+                            bottom: make_badge(bottom_name, bottom_color),
+                            show_clocks: false,
+                        };
+                        let counter = format!(
+                            "Puzzle #{} · Rated {} · {state_lbl}",
+                            session.puzzle.id, session.puzzle.rating
+                        );
+                        (Some(meta), Some(counter), ori, Vec::new())
+                    } else if let Some((game, disp_node, is_hover_overlay)) =
                         self.active_display_game_and_node()
                     {
                         let effective_orientation = self.effective_display_orientation(
@@ -41854,7 +43572,8 @@ impl eframe::App for App {
                                         animation: &self.board_anim,
                                     }
         };
-                    let event = if self.engine_bar {
+                    let board_style = self.board_style();
+                    let event = if self.engine_bar && !self.puzzle_engine_locked() {
                         let mut event = None;
                         let mut bar_response = None;
                         ui.allocate_ui_with_layout(
@@ -41864,11 +43583,12 @@ impl eframe::App for App {
                                 ui.spacing_mut().item_spacing.x = eval_bar::GAP;
                                 bar_response =
                                     Some(eval_bar::draw_with_hold(ui, board_eval, eval_held, side));
-                                event = board::draw(
+                                event = board::draw_with_style(
                                     ui,
                                     &self.textures,
                                     create_bord_state(),
                                     side,
+                                    board_style,
                                 );
                             },
                         );
@@ -41883,11 +43603,12 @@ impl eframe::App for App {
                         }
                         event
                     } else {
-                        board::draw(
+                        board::draw_with_style(
                             ui,
                             &self.textures,
                             create_bord_state(),
                             side,
+                            board_style,
                         )
                     };
                     ui.add_space(2.0);
@@ -43584,9 +45305,7 @@ fn game_tags_card(
                                 if has_native_report
                                     && ui
                                         .small_button("📖 Report")
-                                        .on_hover_text(
-                                            "Open native ChessBase tournament report / table",
-                                        )
+                                        .on_hover_text("Open tournament report / table")
                                         .clicked()
                                 {
                                     *report_clicked = true;
@@ -50404,6 +52123,10 @@ mod tests {
             guiding_open: false,
             guiding_title: String::new(),
             guiding_document: crate::guiding::GuidingTextDocument::default(),
+            guiding_variants: Vec::new(),
+            guiding_selected_lang: 0,
+            guiding_event_hint: None,
+            report_catalog_cache: None,
             guiding_db_path: None,
             guiding_images: HashMap::new(),
             retired_textures_prev: Vec::new(),
@@ -50469,14 +52192,22 @@ mod tests {
             left_tab: LeftTab::Games,
             right_tab: RightTab::Moves,
             multi_view: false,
-            visible_tabs: [true, false, false, false, false],
+            visible_tabs: [true, false, false, false, false, false],
             repertoires: Vec::new(),
             selected_repertoire: None,
             repertoire_mode: RepertoireMode::Build,
             repertoire_new_name: String::new(),
             repertoire_new_color: Color::White,
+            repertoire_help_open: false,
             repertoire_status: String::new(),
             train_session: None,
+            puzzle_stats: crate::puzzles::PuzzleStats::default(),
+            active_puzzle: None,
+            puzzle_queue: VecDeque::new(),
+            puzzle_theme: crate::puzzles::PuzzleTheme::default(),
+            puzzle_rx: None,
+            puzzle_loading: false,
+            puzzle_status: String::new(),
             players: PlayerDirectory::default(),
             players_rx: None,
             players_job: None,
@@ -50623,6 +52354,16 @@ mod tests {
             photo_size: PhotoSize::Small,
             champion_lineage: ChampionLineage::Fide,
             category_colors: settings::GameCategoryColors::default(),
+            board_theme: settings::BoardTheme::ClassicWood,
+            board_light_rgb: settings::BoardTheme::ClassicWood.default_colors().0,
+            board_dark_rgb: settings::BoardTheme::ClassicWood.default_colors().1,
+            board_show_coords: true,
+            piece_set: settings::PieceSetChoice::Cburnett,
+            custom_piece_set_dir: None,
+            piece_set_status: None,
+            ui_scale_percent: 100,
+            font_scale_percent: 100,
+            last_applied_scale: (0, 0),
             photo_viewer: None,
             show_nav_buttons: false,
             touch_mode: TouchMode::Auto,
@@ -50984,6 +52725,14 @@ mod tests {
             settings_photo_size: PhotoSize::Small,
             settings_champion_lineage: ChampionLineage::Fide,
             settings_category_colors: settings::GameCategoryColors::default(),
+            settings_board_theme: settings::BoardTheme::ClassicWood,
+            settings_board_light_rgb: settings::BoardTheme::ClassicWood.default_colors().0,
+            settings_board_dark_rgb: settings::BoardTheme::ClassicWood.default_colors().1,
+            settings_board_show_coords: true,
+            settings_piece_set: settings::PieceSetChoice::Cburnett,
+            settings_custom_piece_set_dir: String::new(),
+            settings_ui_scale_percent: 100,
+            settings_font_scale_percent: 100,
             settings_show_clocks: true,
             settings_show_annotations: false,
             settings_show_pgn_tags: true,
@@ -51432,7 +53181,7 @@ mod tests {
             sources_label: String::new(),
         });
         app.multi_view = true;
-        app.visible_tabs = [false, false, false, true, false];
+        app.visible_tabs = [false, false, false, true, false, false];
         app.right_tab = RightTab::Preparation;
 
         app.exit_prep();

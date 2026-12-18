@@ -32,6 +32,15 @@ use crate::pgn::reader::{Reader, Visitor};
 
 /// ChessBase / Mega 16-bit game classification medals bitmask
 /// (stored LE at `0x82..0x84` in `.2cbh`, BE at `0x25..0x27` in `.cbh`).
+/// One language variant of a guiding-text / tournament report record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuidingTextVariant {
+    pub lang_id: u32,
+    pub code: &'static str,
+    pub label: &'static str,
+    pub html: String,
+}
+
 pub mod medals {
     pub const BEST_GAME: u16 = 1 << 0;
     pub const DECIDED_TOURNAMENT: u16 = 1 << 1;
@@ -848,6 +857,22 @@ pub trait GameLibrary: Send + Sync {
     /// Raw HTML blocks of one guiding-text record, if readable.
     fn guiding_text_html(&self, _id: u32) -> Option<Vec<String>> {
         None
+    }
+
+    /// Language-tagged readable HTML variants for one guiding-text record.
+    fn guiding_text_variants(&self, id: u32) -> Option<Vec<GuidingTextVariant>> {
+        let blocks = self.guiding_text_html(id)?;
+        let variants: Vec<GuidingTextVariant> = blocks
+            .into_iter()
+            .filter(|h| crate::twocbh::html_has_readable_text(h))
+            .map(|html| GuidingTextVariant {
+                lang_id: 0,
+                code: "EN",
+                label: "Default",
+                html,
+            })
+            .collect();
+        (!variants.is_empty()).then_some(variants)
     }
 
     /// Guiding-text record matching an event, if any.

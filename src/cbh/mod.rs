@@ -780,9 +780,15 @@ impl GameLibrary for CbhLibrary {
             .iter()
             .find(|b| {
                 let l = b.to_ascii_lowercase();
-                !b.trim().is_empty() && !l.contains("lang=\"de\"") && !l.contains("lang=\"fr\"")
+                crate::twocbh::html_has_readable_text(b)
+                    && !l.contains("lang=\"de\"")
+                    && !l.contains("lang=\"fr\"")
             })
-            .or_else(|| blocks.iter().find(|b| !b.trim().is_empty()))?;
+            .or_else(|| {
+                blocks
+                    .iter()
+                    .find(|b| crate::twocbh::html_has_readable_text(b))
+            })?;
         Some(vec![selected.clone()])
     }
 

@@ -14,7 +14,7 @@ use crate::chess::{
     Piece, Rank, Role, Setup, Square,
 };
 use crate::domain::{Game, Node};
-use crate::ui::board::{DARK, LIGHT, SELECTED, is_dark, square_at, square_at_pos};
+use crate::ui::board::{BoardStyle, is_dark, square_at, square_at_pos};
 use crate::ui::pieces::PieceTextures;
 
 const GOLD: Color32 = Color32::from_rgb(0xD8, 0xA2, 0x30);
@@ -424,13 +424,25 @@ pub enum SetupAction {
     Cancel,
 }
 
-/// Draws the board setup dialog.
+/// Draws the board setup dialog with default board styling.
 pub fn draw_setup_dialog(
     ctx: &egui::Context,
     open: &mut bool,
     state: &mut PositionSetupState,
     textures: &PieceTextures,
     date_str: &str,
+) -> SetupAction {
+    draw_setup_dialog_with_style(ctx, open, state, textures, date_str, BoardStyle::default())
+}
+
+/// Draws the board setup dialog using the supplied [`BoardStyle`].
+pub fn draw_setup_dialog_with_style(
+    ctx: &egui::Context,
+    open: &mut bool,
+    state: &mut PositionSetupState,
+    textures: &PieceTextures,
+    date_str: &str,
+    board_style: BoardStyle,
 ) -> SetupAction {
     if !*open {
         return SetupAction::None;
@@ -450,7 +462,7 @@ pub fn draw_setup_dialog(
                 // Left pane: Board
                 ui.vertical(|ui| {
                     let side = 320.0;
-                    draw_setup_board(ui, state, textures, side);
+                    draw_setup_board(ui, state, textures, side, board_style);
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -720,6 +732,7 @@ fn draw_setup_board(
     state: &mut PositionSetupState,
     textures: &PieceTextures,
     side: f32,
+    style: BoardStyle,
 ) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
@@ -823,10 +836,10 @@ fn draw_setup_board(
                 Vec2::splat(cell),
             );
             let dark = is_dark(sq);
-            painter.rect_filled(cell_rect, 0.0, if dark { DARK } else { LIGHT });
+            painter.rect_filled(cell_rect, 0.0, if dark { style.dark } else { style.light });
 
             if state.selected_square == Some(sq) {
-                painter.rect_filled(cell_rect, 0.0, SELECTED);
+                painter.rect_filled(cell_rect, 0.0, style.selected);
             }
 
             if let Some(piece) = state.setup.board.piece_at(sq) {

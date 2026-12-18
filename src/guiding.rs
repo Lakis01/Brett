@@ -90,11 +90,42 @@ impl GuidingTextDocument {
     }
 }
 
-/// Remove `<head>...</head>`, `<style>...</style>`, and `<script>...</script>`
-/// blocks before block parsing so HTML metadata never leaks into prose.
+/// Extract the main report article when a document wraps a large Bootstrap
+/// navigation sidebar (`id="content1"`) alongside `id="ContentArea"` or `id="content2"`.
+fn extract_main_content(html: &str) -> &str {
+    let lower = html.to_ascii_lowercase();
+    for id_needle in ["id=\"contentarea\"", "id='contentarea'", "id=\"content2\"", "id='content2'"] {
+        if let Some(pos) = lower.find(id_needle)
+            && let Some(tag_open) = lower[..pos].rfind("<div")
+            && let Some(gt_rel) = lower[pos..].find('>')
+        {
+            let content_start = pos + gt_rel + 1;
+            if let Some(close) = find_matching_tag_close(&lower, "<div", "</div>", content_start)
+                && close > content_start
+            {
+                let _ = tag_open;
+                return &html[content_start..close];
+            }
+        }
+    }
+    html
+}
+
+/// Remove `<head>`, `<style>`, `<script>`, `<nav>`, HTML comments, and any
+/// standalone `id="content1"` sidebar div before block parsing.
 fn strip_ignored_sections(html: &str) -> String {
-    let mut cleaned = html.to_string();
-    for tag in ["head", "style", "script"] {
+    let mut cleaned = extract_main_content(html).to_string();
+    loop {
+        let Some(start) = cleaned.find("<!--") else {
+            break;
+        };
+        let end = cleaned[start + 4..]
+            .find("-->")
+            .map(|rel| start + 4 + rel + 3)
+            .unwrap_or(cleaned.len());
+        cleaned.replace_range(start..end, "");
+    }
+    for tag in ["head", "style", "script", "nav"] {
         loop {
             let lower = cleaned.to_ascii_lowercase();
             let open_pat = format!("<{tag}");
@@ -107,7 +138,6 @@ fn strip_ignored_sections(html: &str) -> String {
                 after_tag,
                 Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
             ) {
-                // Guard against false prefixes like `<header>`; nothing else matches here.
                 break;
             }
             let end = lower[start..]
@@ -179,12 +209,14 @@ pub fn parse_guiding_html(raw_html: &str) -> GuidingTextDocument {
         let rest = &lower[from..];
         let table_at = rest.find("<table");
         let p_at = rest.find("<p");
+        let li_at = find_li_at(rest);
         let img_at = rest.find("<img");
         let head_at = find_heading_at(rest);
         let mut best: Option<(&str, usize)> = None;
         for (kind, at) in [
             ("table", table_at),
             ("p", p_at),
+            ("li", li_at),
             ("img", img_at),
             ("head", head_at),
         ]
@@ -239,13 +271,32 @@ pub fn parse_guiding_html(raw_html: &str) -> GuidingTextDocument {
                     .unwrap_or(html.len());
                 let inner = &html[content..close];
                 for (src, alt) in extract_images(inner) {
-                    doc.blocks.push(GuidingBlock::Image { src, alt_fen: alt });
+                    if is_valid_image_src(&src) || alt.is_some() {
+                        doc.blocks.push(GuidingBlock::Image { src, alt_fen: alt });
+                    }
                 }
                 let spans = parse_spans(inner);
                 if spans.iter().any(|span| !span_text(span).trim().is_empty()) {
                     doc.blocks.push(merge_text_block(spans));
                 }
                 from = close + "</p>".len().min(html.len().saturating_sub(close));
+            }
+            "li" => {
+                let Some(tag_end) = html[abs..].find('>') else {
+                    break;
+                };
+                let content = abs + tag_end + 1;
+                let close = lower[content..]
+                    .find("</li>")
+                    .map(|i| content + i)
+                    .unwrap_or(html.len());
+                let inner = &html[content..close];
+                let mut spans = parse_spans(inner);
+                if spans.iter().any(|span| !span_text(span).trim().is_empty()) {
+                    spans.insert(0, GuidingSpan::Text("• ".to_string()));
+                    doc.blocks.push(merge_text_block(spans));
+                }
+                from = close + "</li>".len().min(html.len().saturating_sub(close));
             }
             "head" => {
                 let Some(tag_end) = html[abs..].find('>') else {
@@ -272,7 +323,7 @@ pub fn parse_guiding_html(raw_html: &str) -> GuidingTextDocument {
                 let tag = &html[abs..abs + tag_end + 1];
                 let src = attr_value(tag, "src").unwrap_or_default();
                 let alt = attr_value(tag, "alt").filter(|alt| !alt.trim().is_empty());
-                if !src.is_empty() {
+                if is_valid_image_src(&src) || alt.is_some() {
                     doc.blocks.push(GuidingBlock::Image { src, alt_fen: alt });
                 }
                 from = abs + tag_end + 1;
@@ -416,7 +467,7 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
         let args_at = base + open + 1;
         // The label comes from the enclosing `<a ...>Label</a>` when present.
         let enclosing_anchor = enclosing_anchor_for(fragment, from, base);
-        let (tag, mut pos) = match parse_quoted(fragment, args_at) {
+        let (tag, mut pos) = match parse_cblink_arg(fragment, args_at) {
             Some(pair) => pair,
             None => {
                 from = args_at;
@@ -457,15 +508,9 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             }
             "tag_table" => {
                 pos = skip_ws_comma(fragment, pos);
-                let (event, n1) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (event, n1) = parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n1);
-                let (site, n2) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (site, n2) = parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n2);
                 let (year_text, _) = parse_number_text(fragment, pos);
                 (!event.is_empty()).then_some(CbLinkTarget::Table {
@@ -476,20 +521,11 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             }
             "tag_text" => {
                 pos = skip_ws_comma(fragment, pos);
-                let (title, n1) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (title, n1) = parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n1);
-                let (event, n2) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (event, n2) = parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n2);
-                let (site, n3) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (site, n3) = parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n3);
                 let (year_text, _) = parse_number_text(fragment, pos);
                 (!title.is_empty()).then_some(CbLinkTarget::Text {
@@ -501,20 +537,13 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             }
             "tag_game" => {
                 pos = skip_ws_comma(fragment, pos);
-                let (white_last, n1) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (white_last, n1) =
+                    parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n1);
-                let (black_last, n2) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (black_last, n2) =
+                    parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n2);
-                let (event, n3) = match parse_quoted(fragment, pos) {
-                    Some(pair) => pair,
-                    None => (String::new(), pos),
-                };
+                let (event, n3) = parse_cblink_arg(fragment, pos).unwrap_or((String::new(), pos));
                 pos = skip_ws_comma(fragment, n3);
                 let (round_text, _) = parse_number_text(fragment, pos);
                 (!white_last.is_empty()).then_some(CbLinkTarget::Game {
@@ -618,6 +647,53 @@ fn enclosing_anchor_for(
     }
 }
 
+fn find_li_at(lower_rest: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = lower_rest[from..].find("<li") {
+        let abs = from + rel;
+        let after = lower_rest.as_bytes().get(abs + 3).copied();
+        if matches!(
+            after,
+            Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
+        ) {
+            return Some(abs);
+        }
+        from = abs + 3;
+    }
+    None
+}
+
+fn is_valid_image_src(src: &str) -> bool {
+    let trimmed = src.trim();
+    if trimmed.is_empty() || trimmed.ends_with('\\') || trimmed.ends_with('/') {
+        return false;
+    }
+    let base = image_basename(trimmed).to_ascii_lowercase();
+    if base.is_empty() || base.ends_with(".html") || base.ends_with(".ico") {
+        return false;
+    }
+    true
+}
+
+fn parse_cblink_arg(text: &str, mut pos: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let ch = *bytes.get(pos)?;
+    if ch == b'\'' || ch == b'"' {
+        return parse_quoted(text, pos);
+    }
+    if ch == b')' {
+        return None;
+    }
+    let start = pos;
+    while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b')' {
+        pos += 1;
+    }
+    Some((text[start..pos].trim().to_string(), pos))
+}
+
 fn parse_quoted(text: &str, mut pos: usize) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
@@ -691,7 +767,9 @@ fn extract_images(fragment: &str) -> Vec<(String, Option<String>)> {
         let tag = &fragment[base..base + end + 1];
         if let Some(src) = attr_value(tag, "src").filter(|src| !src.is_empty()) {
             let alt = attr_value(tag, "alt").filter(|alt| !alt.trim().is_empty());
-            out.push((src, alt));
+            if is_valid_image_src(&src) || alt.is_some() {
+                out.push((src, alt));
+            }
         }
         from = base + end + 1;
     }
@@ -951,5 +1029,64 @@ mod tests {
             })
         });
         assert!(saw_cell_link, "table cell CBLink must parse");
+    }
+
+    #[test]
+    fn strips_mega_sidebar_handles_unquoted_cblink_and_suppresses_broken_images() {
+        let html = r#"
+<div class="row">
+  <div class="col-4" id="content1">
+    <ul class="nav"><li>Sidebar Tournament 1</li><li>Sidebar Tournament 2</li></ul>
+  </div>
+  <div class="col-8" id="content2">
+    <div class="col-12 content" id="ContentArea">
+      <h1><h1>Wijk aan Zee 2025</h1></h1>
+      <p><img src="Mega Database 2026.html\"></p>
+      <p>Winner report with <a href="javascript:CBLink(tag_game,Carlsen,Abdusattorov,Tata Steel,7)">Carlsen - Abdusattorov</a>.</p>
+      <ul>
+        <li>Round 7 decided first place.</li>
+        <li>Crosstable: <a href="javascript:CBLink(tag_table,Tata Steel,Wijk aan Zee,2025)">Full Table</a></li>
+      </ul>
+    </div>
+  </div>
+</div>
+"#;
+        let doc = parse_guiding_html(html);
+        let debug = format!("{:?}", doc.blocks);
+        assert!(!debug.contains("Sidebar Tournament"), "sidebar leaked: {debug}");
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|b| matches!(b, GuidingBlock::Image { .. })),
+            "broken .html\\ image should be suppressed"
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b, GuidingBlock::Heading(h) if h == "Wijk aan Zee 2025")),
+            "expected main heading, got {debug}"
+        );
+        assert!(
+            doc.blocks.iter().any(|b| match b {
+                GuidingBlock::Paragraph(spans) => spans.iter().any(|s| matches!(
+                    s,
+                    GuidingSpan::Link {
+                        target: CbLinkTarget::Game { white_last, round, .. },
+                        ..
+                    } if white_last == "Carlsen" && *round == Some(7)
+                )),
+                _ => false,
+            }),
+            "unquoted CBLink(tag_game,...) should parse: {debug}"
+        );
+        assert!(
+            doc.blocks.iter().any(|b| match b {
+                GuidingBlock::Paragraph(spans) => spans
+                    .first()
+                    .is_some_and(|s| matches!(s, GuidingSpan::Text(t) if t.starts_with("• "))),
+                _ => false,
+            }),
+            "expected bullet list block: {debug}"
+        );
     }
 }

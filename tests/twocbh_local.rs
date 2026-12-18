@@ -375,3 +375,81 @@ fn mega_library_opens_and_queries_in_virtual_mode() {
     assert_eq!(slot.black(), "Vinoles, Narcisco");
     assert_eq!(slot.date(), "1475.??.??");
 }
+
+#[test]
+fn mega_2026_tournaments_and_reports_decode_cleanly() {
+    let Some(cbh) = env_path("BRETT_2CBH_MEGA_2026") else {
+        return;
+    };
+    use brett::guiding::{GuidingBlock, GuidingSpan, parse_guiding_html};
+    use brett::library::GameLibrary;
+
+    let library = TwoCbhLibrary::open(&cbh).unwrap();
+    let categories = library
+        .tournament_categories()
+        .expect("Mega 2026 should expose a tournament catalog");
+    let total_entries: usize = categories.iter().map(|c| c.entries.len()).sum();
+    assert!(
+        total_entries > 100,
+        "expected > 100 tournament entries, got {total_entries}"
+    );
+
+    let text_ids = library.guiding_text_ids();
+    assert!(
+        text_ids.len() > 1_000,
+        "expected > 1,000 guiding text IDs, got {}",
+        text_ids.len()
+    );
+
+    let mut non_empty_reports = 0usize;
+    let mut english_reports = 0usize;
+    for &id in &text_ids {
+        let Some(variants) = library.guiding_text_variants(id) else {
+            continue;
+        };
+        if variants.is_empty() {
+            continue;
+        }
+        non_empty_reports += 1;
+        if variants.iter().any(|v| v.code == "EN") {
+            english_reports += 1;
+        }
+        if non_empty_reports <= 25 {
+            let doc = parse_guiding_html(&variants[0].html);
+            assert!(
+                !doc.blocks.is_empty(),
+                "expected non-empty parsed blocks for text id {id}"
+            );
+            for block in &doc.blocks {
+                let text = match block {
+                    GuidingBlock::Heading(h) => h.as_str(),
+                    GuidingBlock::Paragraph(spans) => {
+                        for span in spans {
+                            if let GuidingSpan::Text(t) = span {
+                                assert!(
+                                    !t.contains("class=\"forclick\""),
+                                    "unexpected sidebar markup leak in text id {id}: {t}"
+                                );
+                            }
+                        }
+                        ""
+                    }
+                    GuidingBlock::Table(_) | GuidingBlock::Image { .. } => "",
+                };
+                assert!(
+                    !text.contains("class=\"forclick\""),
+                    "unexpected sidebar markup leak in text id {id}: {text}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "Mega 2026: {total_entries} tournament entries across {} categories, {non_empty_reports} readable reports ({english_reports} EN) out of {} IDs",
+        categories.len(),
+        text_ids.len()
+    );
+    assert!(
+        english_reports > 1_000,
+        "expected > 1,000 English reports, got {english_reports}"
+    );
+}

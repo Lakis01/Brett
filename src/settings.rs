@@ -1379,6 +1379,130 @@ fn hex_to_rgb(hex: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BoardTheme {
+    #[default]
+    ClassicWood,
+    Walnut,
+    TournamentGreen,
+    SlateBlue,
+    Charcoal,
+    Custom,
+}
+
+impl BoardTheme {
+    pub const ALL: [Self; 6] = [
+        Self::ClassicWood,
+        Self::Walnut,
+        Self::TournamentGreen,
+        Self::SlateBlue,
+        Self::Charcoal,
+        Self::Custom,
+    ];
+
+    pub const PRESETS: [Self; 5] = [
+        Self::ClassicWood,
+        Self::Walnut,
+        Self::TournamentGreen,
+        Self::SlateBlue,
+        Self::Charcoal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicWood => "Classic Wood",
+            Self::Walnut => "Walnut",
+            Self::TournamentGreen => "Tournament Green",
+            Self::SlateBlue => "Slate Blue",
+            Self::Charcoal => "Charcoal",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::ClassicWood => "classic_wood",
+            Self::Walnut => "walnut",
+            Self::TournamentGreen => "tournament_green",
+            Self::SlateBlue => "slate_blue",
+            Self::Charcoal => "charcoal",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "walnut" => Self::Walnut,
+            "tournament_green" | "green" => Self::TournamentGreen,
+            "slate_blue" | "slate" | "blue" => Self::SlateBlue,
+            "charcoal" | "dark" => Self::Charcoal,
+            "custom" => Self::Custom,
+            _ => Self::ClassicWood,
+        }
+    }
+
+    /// Returns `(light_rgb, dark_rgb)` for built-in themes (and Classic Wood fallback for Custom).
+    pub const fn default_colors(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::ClassicWood | Self::Custom => ([0xDF, 0xCF, 0xB8], [0x9E, 0x7B, 0x56]),
+            Self::Walnut => ([0xE6, 0xD3, 0xB3], [0x8C, 0x62, 0x39]),
+            Self::TournamentGreen => ([0xEE, 0xEE, 0xD2], [0x76, 0x96, 0x56]),
+            Self::SlateBlue => ([0xDE, 0xE3, 0xE6], [0x8C, 0xA2, 0xAD]),
+            Self::Charcoal => ([0xC8, 0xCD, 0xD4], [0x5B, 0x64, 0x72]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PieceSetChoice {
+    #[default]
+    Cburnett,
+    CburnettWarm,
+    CburnettHighContrast,
+    CburnettBlueSteel,
+    CustomFolder,
+}
+
+impl PieceSetChoice {
+    pub const ALL: [Self; 5] = [
+        Self::Cburnett,
+        Self::CburnettWarm,
+        Self::CburnettHighContrast,
+        Self::CburnettBlueSteel,
+        Self::CustomFolder,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cburnett => "Classic (cburnett)",
+            Self::CburnettWarm => "Warm Ivory",
+            Self::CburnettHighContrast => "High Contrast",
+            Self::CburnettBlueSteel => "Blue Steel",
+            Self::CustomFolder => "Custom folder…",
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::Cburnett => "cburnett",
+            Self::CburnettWarm => "cburnett_warm",
+            Self::CburnettHighContrast => "cburnett_high_contrast",
+            Self::CburnettBlueSteel => "cburnett_blue_steel",
+            Self::CustomFolder => "custom_folder",
+        }
+    }
+
+    pub fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cburnett_warm" | "warm" => Self::CburnettWarm,
+            "cburnett_high_contrast" | "high_contrast" => Self::CburnettHighContrast,
+            "cburnett_blue_steel" | "blue_steel" => Self::CburnettBlueSteel,
+            "custom_folder" | "custom" => Self::CustomFolder,
+            _ => Self::Cburnett,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayPrefs {
     pub rating_priority: RatingPriority,
@@ -1489,6 +1613,22 @@ pub struct DisplayPrefs {
     pub prep_filter_facing_color: bool,
     /// Customizable game category font colors.
     pub category_colors: GameCategoryColors,
+    /// Board square color theme preset or Custom.
+    pub board_theme: BoardTheme,
+    /// Custom or active light square RGB color.
+    pub board_light_rgb: [u8; 3],
+    /// Custom or active dark square RGB color.
+    pub board_dark_rgb: [u8; 3],
+    /// Show file (`a-h`) and rank (`1-8`) coordinates on the board.
+    pub board_show_coords: bool,
+    /// Active piece style or custom folder override.
+    pub piece_set: PieceSetChoice,
+    /// Folder containing `wK.png..bP.png` when `piece_set == CustomFolder`.
+    pub custom_piece_set_dir: Option<String>,
+    /// Global UI zoom percentage (`80..=160`, default `100`).
+    pub ui_scale_percent: u16,
+    /// Base font size percentage (`85..=150`, default `100`).
+    pub font_scale_percent: u16,
 }
 
 impl Default for DisplayPrefs {
@@ -1527,6 +1667,14 @@ impl Default for DisplayPrefs {
             engine_bar: true,
             prep_filter_facing_color: true,
             category_colors: GameCategoryColors::default(),
+            board_theme: BoardTheme::default(),
+            board_light_rgb: BoardTheme::ClassicWood.default_colors().0,
+            board_dark_rgb: BoardTheme::ClassicWood.default_colors().1,
+            board_show_coords: true,
+            piece_set: PieceSetChoice::default(),
+            custom_piece_set_dir: None,
+            ui_scale_percent: 100,
+            font_scale_percent: 100,
             review_skip_book: true,
             review_notify_os: true,
             review_book_min_games: 3,
@@ -1858,6 +2006,47 @@ impl DisplayPrefs {
                 category_colors.unknown = c;
             }
         }
+        let board_theme = value
+            .get("board_theme")
+            .and_then(Value::as_str)
+            .map(BoardTheme::from_config)
+            .unwrap_or_default();
+        let (default_light, default_dark) = board_theme.default_colors();
+        let board_light_rgb = value
+            .get("board_light_rgb")
+            .and_then(Value::as_str)
+            .and_then(hex_to_rgb)
+            .unwrap_or(default_light);
+        let board_dark_rgb = value
+            .get("board_dark_rgb")
+            .and_then(Value::as_str)
+            .and_then(hex_to_rgb)
+            .unwrap_or(default_dark);
+        let board_show_coords = value
+            .get("board_show_coords")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let piece_set = value
+            .get("piece_set")
+            .and_then(Value::as_str)
+            .map(PieceSetChoice::from_config)
+            .unwrap_or_default();
+        let custom_piece_set_dir = value
+            .get("custom_piece_set_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ui_scale_percent = value
+            .get("ui_scale_percent")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(80, 160) as u16;
+        let font_scale_percent = value
+            .get("font_scale_percent")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(85, 150) as u16;
         Self {
             rating_priority,
             show_all_ratings,
@@ -1906,6 +2095,14 @@ impl DisplayPrefs {
             review_show_estimated_elo,
             prep_filter_facing_color,
             category_colors,
+            board_theme,
+            board_light_rgb,
+            board_dark_rgb,
+            board_show_coords,
+            piece_set,
+            custom_piece_set_dir,
+            ui_scale_percent,
+            font_scale_percent,
         }
     }
 
@@ -2080,6 +2277,34 @@ impl DisplayPrefs {
                 "correspondence": rgb_to_hex(self.category_colors.correspondence),
                 "unknown": rgb_to_hex(self.category_colors.unknown),
             }),
+        );
+        map.insert(
+            "board_theme".to_string(),
+            json!(self.board_theme.config_value()),
+        );
+        map.insert(
+            "board_light_rgb".to_string(),
+            json!(rgb_to_hex(self.board_light_rgb)),
+        );
+        map.insert(
+            "board_dark_rgb".to_string(),
+            json!(rgb_to_hex(self.board_dark_rgb)),
+        );
+        map.insert(
+            "board_show_coords".to_string(),
+            json!(self.board_show_coords),
+        );
+        map.insert(
+            "piece_set".to_string(),
+            json!(self.piece_set.config_value()),
+        );
+        if let Some(dir) = self.custom_piece_set_dir.as_deref() {
+            map.insert("custom_piece_set_dir".to_string(), json!(dir));
+        }
+        map.insert("ui_scale_percent".to_string(), json!(self.ui_scale_percent));
+        map.insert(
+            "font_scale_percent".to_string(),
+            json!(self.font_scale_percent),
         );
         serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default()
     }
@@ -2824,6 +3049,14 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             engine_time_ms: 2_500,
             prep_filter_facing_color: true,
             category_colors: GameCategoryColors::default(),
+            board_theme: BoardTheme::TournamentGreen,
+            board_light_rgb: BoardTheme::TournamentGreen.default_colors().0,
+            board_dark_rgb: BoardTheme::TournamentGreen.default_colors().1,
+            board_show_coords: false,
+            piece_set: PieceSetChoice::CburnettBlueSteel,
+            custom_piece_set_dir: Some("/tmp/pieces".to_string()),
+            ui_scale_percent: 115,
+            font_scale_percent: 120,
             review_preset: ReviewPreset::Thorough,
             review_engine_preset: Some(EnginePreset::Performance),
             review_show_estimated_elo: true,

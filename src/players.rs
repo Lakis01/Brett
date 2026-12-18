@@ -207,6 +207,8 @@ pub type PlayerIndex = PlayerDirectory;
 #[derive(Clone, Debug, Default)]
 pub struct PlayerDirectory {
     players: Vec<PlayerSummary>,
+    /// O(1) lookup from canonical `player.key` to `players` index.
+    key_index: HashMap<String, usize>,
     /// Small bounded memo for `filter` / `filter_ranked`: `(query_key, result)`.
     memo: std::cell::RefCell<Vec<(String, Vec<usize>)>>,
     /// Lazily populated `(normalized, collapsed)` search strings per player so
@@ -316,11 +318,14 @@ impl PlayerDirectory {
                 .cmp(&a.games())
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        Self {
+        let mut dir = Self {
             players,
+            key_index: HashMap::new(),
             memo: std::cell::RefCell::new(Vec::new()),
             search_index: std::cell::RefCell::new(Vec::new()),
-        }
+        };
+        dir.rebuild_key_index();
+        dir
     }
 
     fn from_scan(library: &dyn GameLibrary) -> Self {
@@ -484,11 +489,14 @@ impl PlayerDirectory {
                 .cmp(&a.games())
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        Self {
+        let mut dir = Self {
             players,
+            key_index: HashMap::new(),
             memo: std::cell::RefCell::new(Vec::new()),
             search_index: std::cell::RefCell::new(Vec::new()),
-        }
+        };
+        dir.rebuild_key_index();
+        dir
     }
 
     pub fn players(&self) -> &[PlayerSummary] {
@@ -515,8 +523,16 @@ impl PlayerDirectory {
         &mut self.players
     }
 
+    fn rebuild_key_index(&mut self) {
+        self.key_index.clear();
+        self.key_index.reserve(self.players.len());
+        for (idx, player) in self.players.iter().enumerate() {
+            self.key_index.entry(player.key.clone()).or_insert(idx);
+        }
+    }
+
     pub fn find_key(&self, key: &str) -> Option<usize> {
-        self.players.iter().position(|player| player.key == key)
+        self.key_index.get(key).copied()
     }
 
     /// Collapse all configured aliases (such as online account handles and the
@@ -666,6 +682,7 @@ impl PlayerDirectory {
                 .cmp(&a.games())
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        self.rebuild_key_index();
         self.memo.borrow_mut().clear();
         self.search_index.borrow_mut().clear();
     }
@@ -678,7 +695,7 @@ impl PlayerDirectory {
         }
         let summary = PlayerSummary {
             name: name.trim().to_string(),
-            key,
+            key: key.clone(),
             title: None,
             fide_id: None,
             country: None,
@@ -704,9 +721,11 @@ impl PlayerDirectory {
             last_year: 0,
             game_indices: Vec::new(),
         };
+        let idx = self.players.len();
         self.players.push(summary);
+        self.key_index.entry(key).or_insert(idx);
         self.memo.borrow_mut().clear();
-        self.players.len() - 1
+        idx
     }
 
     fn ensure_search_index(&self) {
@@ -1178,11 +1197,14 @@ impl PlayerDirectory {
         if pos != bytes.len() {
             bail!("trailing bytes in player sidecar");
         }
-        Ok(Self {
+        let mut dir = Self {
             players,
+            key_index: HashMap::new(),
             memo: std::cell::RefCell::new(Vec::new()),
             search_index: std::cell::RefCell::new(Vec::new()),
-        })
+        };
+        dir.rebuild_key_index();
+        Ok(dir)
     }
 }
 
