@@ -36,7 +36,14 @@ jobs:
             libx11-dev \
             libasound2-dev \
             libfontconfig1-dev \
-            libssl-dev
+            libssl-dev \
+            flatpak \
+            flatpak-builder \
+            elfutils
+
+      - name: Package .flatpak
+        run: |
+          bash ./scripts/pkg-flatpak.sh
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -144,6 +151,7 @@ jobs:
             *.tar.gz
             *.deb
             *.AppImage
+            *.flatpak
             PKGBUILD
 
   build-windows:
