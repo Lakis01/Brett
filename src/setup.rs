@@ -32,6 +32,20 @@ pub enum SetupTool {
     Eraser,
 }
 
+/// Progress of reading a position from an image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ImageStatus {
+    /// No image was used.
+    #[default]
+    Idle,
+    /// Recognition is running in the background.
+    Reading,
+    /// The board shows a position read from an image.
+    Loaded { confident: bool },
+    /// The image could not be read.
+    Failed(String),
+}
+
 /// State for the board setup dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PositionSetupState {
@@ -44,6 +58,7 @@ pub struct PositionSetupState {
     pub fen_input: String,
     pub fen_error: Option<String>,
     pub validation_error: Option<String>,
+    pub image_status: ImageStatus,
 }
 
 impl Default for PositionSetupState {
@@ -63,6 +78,7 @@ impl Default for PositionSetupState {
             fen_input,
             fen_error: None,
             validation_error: None,
+            image_status: ImageStatus::Idle,
         }
     }
 }
@@ -85,6 +101,7 @@ impl PositionSetupState {
             fen_input,
             fen_error: None,
             validation_error: None,
+            image_status: ImageStatus::Idle,
         };
         state.revalidate();
         state
@@ -137,6 +154,48 @@ impl PositionSetupState {
                 Err(msg)
             }
         }
+    }
+
+    /// Loads a position read from an image. Side to move is kept; castling, en
+    /// passant, and move counters are reset because an image does not show them.
+    pub fn load_image_position(
+        &mut self,
+        position: &crate::image_import::ImagePosition,
+    ) -> Result<(), String> {
+        let turn = self.setup.turn.fold_wb('w', 'b');
+        let fen = format!("{} {turn} - - 0 1", position.placement);
+        let parsed =
+            Fen::from_ascii(fen.as_bytes()).map_err(|err| format!("Invalid position: {err}"))?;
+        self.setup = parsed.into_setup();
+        self.mode = CastlingMode::Standard;
+        self.orientation = Color::White;
+        self.selected_square = None;
+        self.drag_from_square = None;
+        self.image_status = ImageStatus::Loaded {
+            confident: position.confident,
+        };
+        self.sync_fen();
+        Ok(())
+    }
+
+    /// Turns the position by 180 degrees, for images with Black at the bottom.
+    /// The board turns too, so it keeps looking like the image.
+    pub fn rotate_position(&mut self) {
+        let mut rotated = Board::empty();
+        for sq in Square::ALL {
+            if let Some(piece) = self.setup.board.piece_at(sq) {
+                let target =
+                    Square::from_coords(sq.file().flip_horizontal(), sq.rank().flip_vertical());
+                rotated.set_piece_at(target, piece);
+            }
+        }
+        self.setup.board = rotated;
+        self.setup.castling_rights = Bitboard::EMPTY;
+        self.setup.ep_square = None;
+        self.orientation = self.orientation.other();
+        self.selected_square = None;
+        self.drag_from_square = None;
+        self.sync_fen();
     }
 
     /// Resets the board to orthodox starting position.
@@ -360,6 +419,8 @@ pub fn validate_setup(setup: &Setup, mode: CastlingMode) -> Result<Chess, String
 pub enum SetupAction {
     None,
     StartGame(Game),
+    /// Ask for an image file and read the position from it.
+    ImportImage,
     Cancel,
 }
 
@@ -406,6 +467,9 @@ pub fn draw_setup_dialog(
                             state.orientation = state.orientation.other();
                         }
                     });
+                    if crate::image_import::AVAILABLE && draw_image_import(ui, state) {
+                        action = SetupAction::ImportImage;
+                    }
                 });
 
                 ui.add_space(12.0);
@@ -604,10 +668,51 @@ pub fn draw_setup_dialog(
 
     *open = match action {
         SetupAction::StartGame(_) | SetupAction::Cancel => false,
-        SetupAction::None => dialog_open,
+        SetupAction::ImportImage | SetupAction::None => dialog_open,
     };
 
     action
+}
+
+/// Draws the image-import row. Returns true when the user asks for an image.
+fn draw_image_import(ui: &mut Ui, state: &mut PositionSetupState) -> bool {
+    let reading = state.image_status == ImageStatus::Reading;
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        clicked = ui
+            .add_enabled(!reading, egui::Button::new("From image…"))
+            .on_hover_text("Read the position from a diagram or screenshot. You can also drop an image onto the window.")
+            .clicked();
+        if matches!(state.image_status, ImageStatus::Loaded { .. })
+            && ui
+                .button("Black is at the bottom")
+                .on_hover_text("Turn the position when the image shows the board from Black's side")
+                .clicked()
+        {
+            state.rotate_position();
+        }
+        if reading {
+            ui.spinner();
+            ui.label("Reading the image…");
+        }
+    });
+    match &state.image_status {
+        ImageStatus::Loaded { confident: true } => {
+            ui.label(RichText::new("Check the pieces, side to move, and castling rights.").small());
+        }
+        ImageStatus::Loaded { confident: false } => {
+            ui.label(
+                RichText::new("⚠ No clear board found in the image. Check the position.")
+                    .color(GOLD)
+                    .small(),
+            );
+        }
+        ImageStatus::Failed(err) => {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ImageStatus::Idle | ImageStatus::Reading => {}
+    }
+    clicked
 }
 
 fn draw_setup_board(
@@ -993,6 +1098,32 @@ mod tests {
             .to_string(),
             "r3k2r/pPqp1ppp/8/4pP2/8/8/P1P2PPP/R3K2R w KQkq e6 0 1"
         );
+    }
+
+    #[test]
+    fn image_position_loads_and_rotates() {
+        let mut state = PositionSetupState::default();
+        state.setup.turn = Color::Black;
+        let position = crate::image_import::ImagePosition {
+            placement: "4k3/8/8/8/8/8/P7/R3K3".to_string(),
+            confident: true,
+        };
+        state.load_image_position(&position).unwrap();
+        // Side to move is kept; castling is not guessed.
+        assert_eq!(state.fen_input, "4k3/8/8/8/8/8/P7/R3K3 b - - 0 1");
+        assert_eq!(state.image_status, ImageStatus::Loaded { confident: true });
+
+        state.rotate_position();
+        assert_eq!(state.fen_input, "3K3R/7P/8/8/8/8/8/3k4 b - - 0 1");
+        assert_eq!(state.orientation, Color::Black);
+
+        let before = state.setup.clone();
+        let broken = crate::image_import::ImagePosition {
+            placement: "not a board".to_string(),
+            confident: true,
+        };
+        assert!(state.load_image_position(&broken).is_err());
+        assert_eq!(state.setup, before);
     }
 
     #[test]

@@ -408,6 +408,13 @@ terms. See [ICCF_NOTICE.md](ICCF_NOTICE.md).
 - Start, Previous, Next, and End buttons sit beside the board and are hidden by
   default; **Settings → Show navigation buttons** reveals them. The keyboard
   shortcuts work either way.
+- **Set up position…** can read a board from a picture: **From image…** (or an
+  image dropped onto the window while the dialog is open) recognizes a 2D
+  diagram or screenshot offline and fills the editor. **Black is at the bottom**
+  turns the position when the picture shows Black's side. An image does not show
+  the side to move, castling rights, or en passant, so check those before
+  starting the game. Photos of a physical board are not supported. Release
+  builds include this; from source, add `--features image-import`.
 - The FEN field lives in the bottom bar beside the move counter; clicking it
   copies the FEN. The move counter counts full moves, not plies.
 - The Moves header keeps one metadata line: compact `R`/`B` chips, the event
@@ -578,6 +585,7 @@ never writes to the source database.
 | `src/wiki.rs`, `src/country.rs`, `src/flags.rs`, `src/titles.rs`, `src/fide.rs` | Wikipedia/Wikidata enrichment, historical 1800–present federations & 4:3 flags, title timelines, live FIDE ratings |
 | `src/photos.rs` | Optional BPF1 player-photo pack reader, alias/custom WebP portrait resolver |
 | `src/champions.rs` | World-champion table and classical/FIDE lineage matching for the crown |
+| `src/setup.rs` & `src/image_import.rs` | Position setup dialog, and optional position recognition from images (`image-import` feature) |
 | `src/session.rs` | Editable ordered session, database views, reorder/merge, PGN export |
 | `src/settings.rs` | Persistent engine, cloud, reference-database, display, and preparation settings |
 | `src/review.rs` | Sequential game review, clock-pacing summaries, move grading, eval chart data |
