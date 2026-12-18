@@ -38,7 +38,12 @@ jobs:
             libfontconfig1-dev \
             libssl-dev \
             flatpak \
-            flatpak-builder
+            flatpak-builder \
+            elfutils
+
+      - name: Package .flatpak
+        run: |
+          bash ./scripts/pkg-flatpak.sh
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,10 +62,6 @@ jobs:
             VERSION=${VERSION#v}
           fi
           echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
-
-      - name: Package .flatpak
-        run: |
-          bash ./scripts/pkg-flatpak.sh
 
       - name: Package tarball
         run: |
