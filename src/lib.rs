@@ -22,6 +22,7 @@ pub mod evaluation;
 pub mod fide;
 pub mod flags;
 pub mod guiding;
+pub mod image_import;
 pub mod league_import;
 pub mod library;
 pub mod live;

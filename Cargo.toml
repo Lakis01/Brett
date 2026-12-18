@@ -32,6 +32,12 @@ flate2 = "1.0"
 tar = "0.4"
 sha2 = "0.10"
 rfd = "0.18.0"
+chesstal = { version = "0.1.1", default-features = false, optional = true }
+
+[features]
+# "From image…" in the position setup dialog: reads a position from a diagram or
+# screenshot. Adds the chesstal crate with its embedded 4.5 MB model.
+image-import = ["dep:chesstal"]
 
 [profile.dev]
 opt-level = 1

@@ -270,6 +270,7 @@ enum FileDialogTarget {
     PlayerPortrait(String),
     ImportSettings,
     ImportAnalysisCache,
+    SetupImage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2590,6 +2591,7 @@ pub struct App {
     recent_files: Vec<PathBuf>,
     setup_open: bool,
     setup_state: crate::setup::PositionSetupState,
+    setup_image_rx: Option<mpsc::Receiver<Result<crate::image_import::ImagePosition, String>>>,
     classify_openings_open: bool,
     classify_overwrite: bool,
     classify_status: String,
@@ -3441,6 +3443,7 @@ impl App {
             recent_files: display_prefs.recent_files.clone(),
             setup_open: false,
             setup_state: crate::setup::PositionSetupState::default(),
+            setup_image_rx: None,
             classify_openings_open: false,
             classify_overwrite: false,
             classify_status: String::new(),
@@ -4723,6 +4726,7 @@ impl App {
                         }
                     }
                 }
+                FileDialogTarget::SetupImage => self.start_setup_image(path),
                 FileDialogTarget::ImportAnalysisCache => {
                     if let Some(cache) = &self.analysis_cache {
                         match cache.import_from(&path, self.heuristic_supersede) {
@@ -5483,6 +5487,11 @@ impl App {
     }
 
     fn handle_dropped_file(&mut self, path: &std::path::Path) {
+        if self.setup_open && crate::image_import::AVAILABLE && crate::image_import::is_image(path)
+        {
+            self.start_setup_image(path.to_path_buf());
+            return;
+        }
         let path_buf;
         let path = if path.is_dir() {
             match find_database_in_dir(path) {
@@ -7888,7 +7897,43 @@ impl App {
         } else {
             self.setup_state = crate::setup::PositionSetupState::default();
         }
+        self.setup_image_rx = None;
         self.setup_open = true;
+    }
+
+    /// Reads the position in an image on a worker thread.
+    fn start_setup_image(&mut self, path: PathBuf) {
+        if !self.setup_open {
+            return;
+        }
+        self.setup_state.image_status = crate::setup::ImageStatus::Reading;
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                crate::image_import::recognize_file(&path).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.setup_image_rx = Some(rx);
+    }
+
+    fn poll_setup_image(&mut self) {
+        let Some(rx) = self.setup_image_rx.take() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                self.setup_image_rx = Some(rx);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("recognition stopped unexpectedly".to_string()),
+        };
+        if let Err(err) = result.and_then(|pos| self.setup_state.load_image_position(&pos)) {
+            self.setup_state.image_status =
+                crate::setup::ImageStatus::Failed(format!("Could not read the image: {err}"));
+        }
     }
 
     fn setup_dialog(&mut self, ctx: &egui::Context) {
@@ -7909,6 +7954,16 @@ impl App {
                 self.session_dirty = true;
                 self.select_slot(id);
                 self.status = "Started new game from setup position.".to_string();
+            }
+            crate::setup::SetupAction::ImportImage => {
+                self.spawn_file_dialog(FileDialogTarget::SetupImage, || {
+                    open_file_dlg_single_filter(
+                        "Read position from image",
+                        None,
+                        "Images",
+                        crate::image_import::EXTENSIONS,
+                    )
+                });
             }
             crate::setup::SetupAction::Cancel | crate::setup::SetupAction::None => {}
         }
@@ -41327,6 +41382,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_open();
         self.poll_file_dialog();
+        self.poll_setup_image();
         self.poll_merge_load();
         self.poll_my_games_sync();
         self.poll_my_games_import();
@@ -50914,6 +50970,7 @@ mod tests {
             recent_files: Vec::new(),
             setup_open: false,
             setup_state: crate::setup::PositionSetupState::default(),
+            setup_image_rx: None,
             classify_openings_open: false,
             classify_overwrite: false,
             classify_status: String::new(),

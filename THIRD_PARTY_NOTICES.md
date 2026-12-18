@@ -166,6 +166,16 @@ redistributed binaries should include the licence texts required by those
 crates. `cbvault-format` is MIT; see the classic-CBH section above for its
 provenance.
 
+### Position recognition from images (`chesstal`, optional)
+
+Builds with the `image-import` feature (release builds) link these crates:
+
+- **chesstal** 0.1 (MIT), Copyright (c) 2026 Túlio Vianna: board detection and
+  piece recognition, including the embedded neural-network weights.
+  <https://crates.io/crates/chesstal>
+- **tract** 0.23 (MIT OR Apache-2.0): the pure-Rust ONNX engine that runs the
+  model. <https://github.com/sonos/tract>
+
 ### Chess rules and types (`cozy-chess`)
 
 - **cozy-chess** 0.3.4 (MIT) — chess rules, legal move generation, FEN/Shredder
