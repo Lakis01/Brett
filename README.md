@@ -45,7 +45,7 @@ Brett is actively developed and **needs real-world testing, debugging, and chess
 - **UI & UX Polish:**
   Improvements to the user interface and workflow clarity are always welcome. Ultimately, how clean and intuitive the UI feels will largely decide whether Brett catches on.
 - **Windows & macOS Testing:**
-  Experimental prebuilt Windows (`.zip`) and macOS (`.dmg`) builds are published on [GitHub Releases](https://github.com/Lakis01/Brett/releases). To reiterate Nils's call for help, we are actively looking for Windows and macOS testers — please try the builds and report platform-specific dialog, rendering, directory, or crash issues in [Windows Support (#8)](https://github.com/Lakis01/Brett/issues/8) and [macOS Support (#10)](https://github.com/Lakis01/Brett/issues/10)!
+  Experimental prebuilt Windows (`.zip`) and macOS (`.dmg`) builds are published on [GitHub Releases](https://github.com/Lakis01/Brett/releases). We are actively looking for Windows and macOS testers — please try the builds and report platform-specific dialog, rendering, directory, or crash issues in [Windows Support (#8)](https://github.com/Lakis01/Brett/issues/8) and [macOS Support (#10)](https://github.com/Lakis01/Brett/issues/10)!
 
 ## Screenshots
 
