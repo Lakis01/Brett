@@ -166,9 +166,9 @@ redistributed binaries should include the licence texts required by those
 crates. `cbvault-format` is MIT; see the classic-CBH section above for its
 provenance.
 
-### Position recognition from images (`chesstal`, optional)
+### Position recognition from images (`chesstal`, default feature)
 
-Builds with the `image-import` feature (release builds) link these crates:
+Default builds (with the `image-import` feature) link these crates:
 
 - **chesstal** 0.1 (MIT), Copyright (c) 2026 Túlio Vianna: board detection and
   piece recognition, including the embedded neural-network weights.

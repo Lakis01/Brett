@@ -1,7 +1,8 @@
 //! Reads a chess position from a picture of a board (diagram or screenshot).
 //!
 //! Recognition is done by the MIT-licensed `chesstal` crate and is compiled in
-//! only with the optional `image-import` Cargo feature. Everything that depends
+//! with the default `image-import` Cargo feature (disable with
+//! `--no-default-features`). Everything that depends
 //! on the feature lives in this module, so callers only check [`AVAILABLE`].
 
 use std::path::Path;

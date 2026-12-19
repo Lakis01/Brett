@@ -5587,9 +5587,15 @@ impl App {
     }
 
     fn handle_dropped_file(&mut self, path: &std::path::Path) {
-        if self.setup_open && crate::image_import::AVAILABLE && crate::image_import::is_image(path)
-        {
-            self.start_setup_image(path.to_path_buf());
+        if crate::image_import::is_image(path) {
+            if crate::image_import::AVAILABLE {
+                if !self.setup_open {
+                    self.open_setup_dialog();
+                }
+                self.start_setup_image(path.to_path_buf());
+            } else {
+                self.status = "Image position import is disabled in this build (compiled without the `image-import` feature).".to_string();
+            }
             return;
         }
         let path_buf;
@@ -57970,5 +57976,25 @@ mod tests {
             gvariant_escape("Carlsen's win\\loss\nWhite 92%"),
             "Carlsen\\'s win\\\\loss White 92%"
         );
+    }
+
+    #[test]
+    fn handle_dropped_image_opens_setup_or_reports_feature() {
+        let mut app = test_app();
+        app.setup_open = false;
+        app.handle_dropped_file(Path::new("/tmp/nonexistent-board.png"));
+        #[cfg(feature = "image-import")]
+        {
+            assert!(app.setup_open);
+            assert_eq!(
+                app.setup_state.image_status,
+                crate::setup::ImageStatus::Reading
+            );
+        }
+        #[cfg(not(feature = "image-import"))]
+        {
+            assert!(!app.setup_open);
+            assert!(app.status.contains("image-import"));
+        }
     }
 }

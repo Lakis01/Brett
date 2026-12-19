@@ -16,6 +16,11 @@ workspace stays responsive). Brett also integrates Lichess (opening explorer &
 cloud evaluation), `chessdb.cn` (deep cloud analysis), ChessABC, and
 Wikipedia/Wikidata metadata.
 
+### Recommended Setup (Optional, ~1 min)
+
+- **ICCF Correspondence Reference Base:** Strongly recommended for opening preparation and engine verification (~88k high-level ICCF games, 2350+ Elo). Brett offers a one-click download on first launch, or grab it manually from [Lakis01/brett-correspondence_reference_base](https://github.com/Lakis01/brett-correspondence_reference_base) (includes both Git CLI and non-technical ZIP instructions and default folders; see also [ICCF database notice](#iccf-database-notice)).
+- **Personal Lichess API Token (~1 min):** Strongly recommended to unlock the full Lichess Opening Explorer (**Lichess** & **Both** tabs in **Tree**), faster account imports, and higher-limit cloud eval lookups (no scopes/permissions needed). Follow the **[1-Minute Lichess API Token Recipe](#lichess-api-token-setup)** below.
+
 ## What Needs Working On (Roadmap & How You Can Help)
 
 Brett is actively developed and **needs real-world testing, debugging, and chess-domain contributions**. You do **not** need to write code to make a major impact!
@@ -35,10 +40,12 @@ Brett is actively developed and **needs real-world testing, debugging, and chess
   Game Review needs substantial work. Making accurate calls on *brilliant / strong / normal* moves with a purely classical (non-neural-net) heuristic is genuinely hard; right now it relies primarily on evaluation gradient (spotting the only winning or drawing move), which means trivial moves such as simple recaptures after queen trades can still be flagged as brilliant/strong.
 - **Mathematics & Statistics — Bayesian / Dirichlet Opponent Predictor:**
   If you have a background in mathematics or statistics, contributions to the **Bayesian / Dirichlet** move-likelihood model in **Preparation mode** (`src/players.rs`, `src/evaluation.rs`) would be hugely valuable. Many prior, decay, and mixture parameters are currently guided mostly by intuition — getting this calibration right could make Brett's opponent preparation extraordinarily useful.
+- **Repertoire Workflow (Build & Spaced-Repetition Study):**
+  The Repertoire workflow — uploading/importing your opening repertoire and studying it including SM-2+ spaced repetition — also needs real-world testing, edge-case checks, and workflow feedback.
 - **UI & UX Polish:**
   Improvements to the user interface and workflow clarity are always welcome. Ultimately, how clean and intuitive the UI feels will largely decide whether Brett catches on.
 - **Windows & macOS Testing:**
-  Experimental prebuilt Windows (`.zip`) and macOS (`.dmg`) builds are published on [GitHub Releases](https://github.com/Lakis01/Brett/releases). Testing on Windows and macOS — and reporting platform-specific build, dialog, rendering, or path bugs — is strongly encouraged and would help tremendously!
+  Experimental prebuilt Windows (`.zip`) and macOS (`.dmg`) builds are published on [GitHub Releases](https://github.com/Lakis01/Brett/releases). To reiterate Nils's call for help, we are actively looking for Windows and macOS testers — please try the builds and report platform-specific dialog, rendering, directory, or crash issues in [Windows Support (#8)](https://github.com/Lakis01/Brett/issues/8) and [macOS Support (#10)](https://github.com/Lakis01/Brett/issues/10)!
 
 ## Screenshots
 
@@ -47,6 +54,12 @@ Brett is actively developed and **needs real-world testing, debugging, and chess
 ![Opponent preparation workspace](assets/screenshots/opponent-preparation.webp)
 
 The **Players** tab provides a direct preparation shortcut (White/Black squares right below the portrait) to launch scouting from any profile. Additional online accounts (**Lichess**, **Chess.com**, **ChessABC**) can be combined alongside local OTB databases and compiled into a single deduplicated player base cached on disk until its decay date by default—so restarting your device does not require recompiling the player base. In the right **Prep** tab, the **Off your public record** notice indicates that you have never reached this position over the board in public games (so an opponent cannot trace your public games to here), while the **Smart predictor** incorporates all available sources, recency trends, rating/speed priors, and Bayesian likelihoods to predict which move your opponent is most likely to play at the board.
+
+### Position Search, Strategic Plans & Metadata / Model Game Filters
+
+![Position Search, Strategic Plans, and Model Game Filters](assets/screenshots/position-search-workspace.webp)
+
+Brett's bitboard **Position Search** (`Plans & Structures`, `Endgames`, and the custom `Board Pattern` editor) can be combined with rich **metadata filters** (players, Elo, year, ECO, result, etc.) as well as ChessBase-style **Mega Flags / Model Game (`Mod`) filters** — shown here matching Maróczy Bind (no kingside fianchetto) Model games across all 12+ million games of Mega Database. Backed by `.brettstruct` indexing and Rayon parallelism, searches stay **very fast even across multi-million-game databases**, complete with animated strategic plans, custom preset sharing (`Export all…` / `Import…`), structure-side or opponent-side viewing, and Elo/date sorting.
 
 ### Player view, color-coded games & multi-provider Tree
 
@@ -103,7 +116,9 @@ validated here. Package names and desktop integration vary by distribution.
 Windows (`.zip`) and macOS (`.dmg`) release artifacts, but file dialogs (see 
 [rfd](https://crates.io/crates/rfd)), XDG directory assumptions, and the windowing/rendering stack still need real-world validation and platform-specific polish on both OSes. **Windows and macOS testers are 
 strongly encouraged** to try the [release builds](https://github.com/Lakis01/Brett/releases) 
-and file [bug reports](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml).
+and share findings in [Windows Support (#8)](https://github.com/Lakis01/Brett/issues/8), [macOS Support (#10)](https://github.com/Lakis01/Brett/issues/10), or a new [bug report](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml).
+
+> **Note on Wayland drag-and-drop:** The current windowing backend (`winit 0.30`) does not yet support OS file drag-and-drop from file managers (such as Dolphin or Nautilus) onto native Wayland windows. Use **File → Open database…** and **Board → Set up position… → From image…**, or launch under XWayland (`WAYLAND_DISPLAY="" cargo run --release`) if you need drag-and-drop on Wayland.
 
 ## ICCF database notice
 
@@ -114,7 +129,16 @@ dedicated reference in the Engine tab beside Lichess Cloud Eval and chessdb.cn.
 Because serious correspondence players back their choices with multi-day deep
 engine analysis, moves heavily favoured there serve as a high-trust practical
 indicator. The snapshot is refreshed sporadically — you may star that
-repository to be reminded of updates. Permission was granted under ICCF's terms
+repository to be reminded of updates.
+
+On first launch, Brett offers a one-click download (~25 MB archive including the precompiled `.brettpos` index) that unpacks directly to `~/.local/share/brett/databases/iccf/`. For manual installation (both **Git CLI** and **non-technical ZIP download** instructions), see the [brett-correspondence_reference_base README](https://github.com/Lakis01/brett-correspondence_reference_base). Brett auto-detects `Correspondence_2350.si4` at any of these default locations:
+
+- `~/.local/share/brett/databases/iccf/Correspondence_2350.si4` (or `$XDG_DATA_HOME/brett/databases/iccf/`)
+- `databases/iccf/Correspondence_2350.si4` inside the Brett source checkout or next to the `brett` / `brett.exe` binary
+- `~/Downloads/Brett Resources/Correspondence Database/Correspondence_2350.si4`
+- Any path set in `BRETT_CORRESPONDENCE` (overrides the defaults)
+
+Permission was granted under ICCF's terms
 for personal use only:
 
 > **The ICCF database is provided for personal use only and may not be sold or
@@ -124,6 +148,19 @@ This notice applies to the ICCF database, the copy in `databases/iccf/`, and
 any derived copy. It does not alter the MIT licence of Brett's source code.
 Obtain newer snapshots from ICCF or the companion repository above under ICCF's
 terms. See [ICCF_NOTICE.md](ICCF_NOTICE.md).
+
+## Lichess API token setup
+
+Creating a personal Lichess API token takes about a minute and unlocks the full **Lichess** & **Both** opening explorers in the **Tree** tab, faster account imports, and higher-limit cloud evaluation lookups. **No special permissions/scopes are required.**
+
+1. Sign in to <https://lichess.org>.
+2. Open <https://lichess.org/account/oauth/token/create> (also linked inside Brett under **Settings → Review & API → Lichess API**).
+3. Enter a short description (e.g. `Brett`).
+4. Leave **all permission scopes unchecked / off**.
+5. Click **Create** / **Submit** and copy the `lip_...` token immediately — Lichess shows it only once.
+6. Connect it to Brett using either option:
+   - **Settings UI (easiest):** Open **Settings** in the top menu bar → **Review & API** → under **Lichess API**, paste the `lip_...` token and click **Save** (stored locally in `$XDG_CONFIG_HOME/brett/references.json`, i.e. `~/.config/brett/references.json`).
+   - **Environment variable (keeps the token out of config files):** Export `BRETT_LICHESS_TOKEN="lip_..."` before launching Brett. This overrides any saved token.
 
 ## What works
 
@@ -289,7 +326,7 @@ terms. See [ICCF_NOTICE.md](ICCF_NOTICE.md).
   a preparation no longer replaces the normal Tree view; its tab is only shown
   while the session is active.
 - A configured local correspondence SCID database is used automatically in the
-  **Engine** tab. Its inclusion and path are set in **Settings →
+  **Engine** tab. Its inclusion and path are set in **Settings → Review & API →
   Correspondence database**. The bundled snapshot is
   `databases/iccf/Correspondence_2350.si4` in a source checkout; a copy at
   `~/Downloads/Brett Resources/Correspondence Database/Correspondence_2350.si4`
@@ -307,13 +344,8 @@ terms. See [ICCF_NOTICE.md](ICCF_NOTICE.md).
 - chessdb.cn and the Lichess cloud evaluation are public. Lichess
   opening-explorer requests in practice need a personal OAuth bearer token (no
   scopes are required); if Lichess rejects the request, Brett points you to
-  **Settings → Lichess API**. To create a token, sign in at
-  <https://lichess.org>, open
-  <https://lichess.org/account/oauth/token/create>, give it a name such as
-  `Brett`, leave every scope unchecked, and press **Create**. Copy the
-  `lip_...` value immediately; Lichess shows it only once. Paste it into
-  **Settings → Lichess API**, or set `BRETT_LICHESS_TOKEN` to keep it out of
-  `references.json`. The environment variable takes precedence.
+  **Settings → Review & API → Lichess API**. See
+  [Lichess API token setup](#lichess-api-token-setup) for the 1-minute steps.
 
 ### Engine analysis
 
@@ -408,13 +440,14 @@ terms. See [ICCF_NOTICE.md](ICCF_NOTICE.md).
 - Start, Previous, Next, and End buttons sit beside the board and are hidden by
   default; **Settings → Show navigation buttons** reveals them. The keyboard
   shortcuts work either way.
-- **Set up position…** can read a board from a picture: **From image…** (or an
-  image dropped onto the window while the dialog is open) recognizes a 2D
-  diagram or screenshot offline and fills the editor. **Black is at the bottom**
-  turns the position when the picture shows Black's side. An image does not show
-  the side to move, castling rights, or en passant, so check those before
-  starting the game. Photos of a physical board are not supported. Release
-  builds include this; from source, add `--features image-import`.
+- **Board → Set up position…** can read a board from a picture: **From image…**
+  (or an image dropped onto the Brett window, which opens the setup dialog
+  automatically) recognizes a 2D diagram or screenshot offline and fills the
+  editor. **Black is at the bottom** turns the position when the picture shows
+  Black's side. An image does not show the side to move, castling rights, or en
+  passant, so check those before starting the game. Photos of a physical board
+  are not supported. Included by default (pass `--no-default-features` to omit
+  the embedded model when building from source).
 - The FEN field lives in the bottom bar beside the move counter; clicking it
   copies the FEN. The move counter counts full moves, not plies.
 - The Moves header keeps one metadata line: compact `R`/`B` chips, the event
@@ -504,17 +537,19 @@ terms. See [ICCF_NOTICE.md](ICCF_NOTICE.md).
   `Wilhelm`), and multi-flag historical federations from 1800 to the present
   (`AUE`, `AUH`, `BOH`, `DEI`, `PRU`, `RUE`, `TCH`, `URS`, `YUG`, `GDR`, `FRG`,
   `SCG`, etc.) alongside Wikidata `P2962` title timelines.
-- **Correspondence database** — include or exclude the local correspondence
-  database in the Engine tab, choose its file, or restore the conventional
-  location. The database appears as a dedicated human-game reference section in
-  Engine, separate from engine evaluations.
+- **Correspondence database** (**Settings → Review & API → Correspondence
+  database**) — include or exclude the local correspondence database in the
+  Engine tab, choose its file, or restore the conventional location. The
+  database appears as a dedicated human-game reference section in Engine,
+  separate from engine evaluations.
 - **Databases & sources** — choose the persistent preparation reference base,
   opening-tree database, and optional native opening book. A blank tree source
   uses the current database; a disabled/blank preparation reference uses the
   current database as its visible fallback.
-- **Lichess API** — create-token link, token field, and the
-  `BRETT_LICHESS_TOKEN` override. The token is stored in `references.json`
-  only if you save it here.
+- **Lichess API** (**Settings → Review & API → Lichess API**) — create-token
+  link, token field, and the `BRETT_LICHESS_TOKEN` override. The token is
+  stored in `references.json` only if you save it here. See
+  [Lichess API token setup](#lichess-api-token-setup).
 
 ### Benchmarks
 
@@ -585,7 +620,7 @@ never writes to the source database.
 | `src/wiki.rs`, `src/country.rs`, `src/flags.rs`, `src/titles.rs`, `src/fide.rs` | Wikipedia/Wikidata enrichment, historical 1800–present federations & 4:3 flags, title timelines, live FIDE ratings |
 | `src/photos.rs` | Optional BPF1 player-photo pack reader, alias/custom WebP portrait resolver |
 | `src/champions.rs` | World-champion table and classical/FIDE lineage matching for the crown |
-| `src/setup.rs` & `src/image_import.rs` | Position setup dialog, and optional position recognition from images (`image-import` feature) |
+| `src/setup.rs` & `src/image_import.rs` | Position setup dialog and offline position recognition from images (default `image-import` feature) |
 | `src/session.rs` | Editable ordered session, database views, reorder/merge, PGN export |
 | `src/settings.rs` | Persistent engine, cloud, reference-database, display, and preparation settings |
 | `src/review.rs` | Sequential game review, clock-pacing summaries, move grading, eval chart data |

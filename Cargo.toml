@@ -35,8 +35,10 @@ rfd = "0.18.0"
 chesstal = { version = "0.1.1", default-features = false, optional = true }
 
 [features]
+default = ["image-import"]
 # "From image…" in the position setup dialog: reads a position from a diagram or
-# screenshot. Adds the chesstal crate with its embedded 4.5 MB model.
+# screenshot. Adds the chesstal crate with its embedded 4.5 MB model (disable
+# with `--no-default-features`).
 image-import = ["dep:chesstal"]
 
 [profile.dev]
