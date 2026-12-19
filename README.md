@@ -55,12 +55,6 @@ Brett is actively developed and **needs real-world testing, debugging, and chess
 
 The **Players** tab provides a direct preparation shortcut (White/Black squares right below the portrait) to launch scouting from any profile. Additional online accounts (**Lichess**, **Chess.com**, **ChessABC**) can be combined alongside local OTB databases and compiled into a single deduplicated player base cached on disk until its decay date by default—so restarting your device does not require recompiling the player base. In the right **Prep** tab, the **Off your public record** notice indicates that you have never reached this position over the board in public games (so an opponent cannot trace your public games to here), while the **Smart predictor** incorporates all available sources, recency trends, rating/speed priors, and Bayesian likelihoods to predict which move your opponent is most likely to play at the board.
 
-### Position Search, Strategic Plans & Metadata / Model Game Filters
-
-![Position Search, Strategic Plans, and Model Game Filters](assets/screenshots/position-search-workspace.webp)
-
-Brett's bitboard **Position Search** (`Plans & Structures`, `Endgames`, and the custom `Board Pattern` editor) can be combined with rich **metadata filters** (players, Elo, year, ECO, result, etc.) as well as ChessBase-style **Mega Flags / Model Game (`Mod`) filters** — shown here matching Maróczy Bind (no kingside fianchetto) Model games across all 12+ million games of Mega Database. Backed by `.brettstruct` indexing and Rayon parallelism, searches stay **very fast even across multi-million-game databases**, complete with animated strategic plans, custom preset sharing (`Export all…` / `Import…`), structure-side or opponent-side viewing, and Elo/date sorting.
-
 ### Player view, color-coded games & multi-provider Tree
 
 ![Player view and multi-provider Tree workspace](assets/screenshots/tree-workspace.webp)
@@ -78,6 +72,10 @@ The **Engine** tab combines **Game review** (reusing cached cloud evaluations up
 ![Moves, PGN tags, and Annotations workspace](assets/screenshots/moves-annotations-workspace.webp)
 
 A complete game-analysis view featuring editable **PGN tags** (event, site, date, round, board, ECO, opening, ratings, crosstable jump), the interactive **Moves** score sheet with collapsible variations and inline board diagrams, and a compact **Annotations** card (hidden by default to maximize notation space; toggle with **Annotate** or `A`) providing color-coded move-quality symbols, evaluation NAGs, structural motifs, and automatic comment saving.
+
+### Position Search, Strategic Plans & Metadata / Model Game Filters
+![Position Search, Strategic Plans, and Model Game Filters](assets/screenshots/position-search-workspace.webp)
+Brett's bitboard **Position Search** (`Plans & Structures`, `Endgames`, and the custom `Board Pattern` editor) can be combined with rich **metadata filters** (players, Elo, year, ECO, result, etc.) as well as ChessBase-style **Mega Flags / Model Game (`Mod`) filters** — shown here matching Maróczy Bind (no kingside fianchetto) Model games across all 12+ million games of Mega Database. Backed by `.brettstruct` indexing and Rayon parallelism, searches stay **very fast even across multi-million-game databases**, complete with animated strategic plans, custom preset sharing (`Export all…` / `Import…`), structure-side or opponent-side viewing, and Elo/date sorting.
 
 ## Licensing
 
