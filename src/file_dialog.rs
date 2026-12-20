@@ -1,6 +1,28 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
 use rfd::FileDialog;
+
+/// Runs a blocking native file dialog task on a background thread and returns
+/// the receiver for its result. `wake` is called after the result has been sent
+/// so the UI can schedule a repaint and pick the result up on its next frame.
+///
+/// Native dialogs (`open`, `save`, `folder`, ...) must never be shown directly
+/// on the UI thread because they block the calling thread until dismissed.
+pub fn spawn_dialog<T, F, W>(work: F, wake: W) -> Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    W: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = work();
+        let _ = tx.send(result);
+        wake();
+    });
+    rx
+}
 
 pub fn open_file_dialog_ex(
     title: &str,
@@ -76,4 +98,33 @@ pub fn save_file_dialog(
         fd = fd.add_filter(*fname, frule);
     }
     fd.save_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn spawn_dialog_runs_work_off_thread_and_wakes_ui() {
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_in_thread = Arc::clone(&woke);
+        let rx = spawn_dialog(
+            || Some(PathBuf::from("/tmp/brett-save.pgn")),
+            move || woke_in_thread.store(true, Ordering::SeqCst),
+        );
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result, Some(PathBuf::from("/tmp/brett-save.pgn")));
+        // The wake callback runs right after sending the result; allow the
+        // worker thread to finish its last instruction.
+        for _ in 0..100 {
+            if woke.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("wake callback was not invoked");
+    }
 }
