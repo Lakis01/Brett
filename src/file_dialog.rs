@@ -1,6 +1,22 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
 use rfd::FileDialog;
+
+pub fn spawn_dialog<T, F, W>(work: F, wake: W) -> Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    W: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = work();
+        let _ = tx.send(result);
+        wake();
+    });
+    rx
+}
 
 pub fn open_file_dialog_ex(
     title: &str,
@@ -12,7 +28,7 @@ pub fn open_file_dialog_ex(
     let mut fd = FileDialog::new();
     fd = fd.set_title(title);
     if let Some(initial_dir) = initial_dir {
-        fd = fd.set_directory(&initial_dir);
+        fd = fd.set_directory(initial_dir);
     }
     for (name, rule) in filters {
         fd = fd.add_filter(*name, rule);
@@ -63,11 +79,10 @@ pub fn save_file_dialog(
     let mut fd = FileDialog::new();
     fd = fd.set_title(title);
     if let Some(path) = path {
-        if let Some(filename) = path.file_name() {
-            if let Some(filename) = filename.to_str() {
+        if let Some(filename) = path.file_name()
+            && let Some(filename) = filename.to_str() {
                 fd = fd.set_file_name(filename);
             }
-        }
         if let Some(parent) = path.parent() {
             fd = fd.set_directory(parent);
         }

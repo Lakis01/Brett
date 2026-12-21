@@ -249,6 +249,9 @@ enum OpenMessage {
     Done(Result<(Arc<dyn GameLibrary>, crate::session::GameList), String>),
 }
 
+/// What a background file dialog was opened for. The chosen path travels back
+/// together with this value through the channel, so every frame can apply the
+/// result immediately in `poll_file_dialog` without blocking on the dialog.
 enum FileDialogTarget {
     OpenDatabase,
     MergeDatabase,
@@ -278,6 +281,36 @@ enum FileDialogTarget {
     ImportSettings,
     ImportAnalysisCache,
     SetupImage,
+    /// Native "Save database as" picker; the chosen extension decides the format.
+    SaveDatabaseAs {
+        format: DatabaseFormat,
+        close_after: bool,
+    },
+    /// Format-specific save picker for a database without a writable target.
+    SaveDatabaseNew {
+        format: DatabaseFormat,
+        close_after: bool,
+        allow_in_place: bool,
+    },
+    /// Browse button inside the custom Save Database dialog.
+    SaveDatabaseBrowse,
+    /// Browse button inside the Typst print export dialog.
+    PrintExportBrowse,
+    /// Export one repertoire as a PGN file.
+    ExportRepertoirePgn {
+        name: String,
+        pgn: String,
+    },
+    /// Export all custom positional filter presets as JSON.
+    ExportCustomPresets,
+    /// Export one custom positional filter preset as JSON.
+    ExportSinglePreset(Box<CustomStructurePreset>),
+    /// Export the analysis cache to a SQLite backup file.
+    ExportAnalysisCache,
+    /// Export an analysis cache backup before clearing the cache.
+    ExportAnalysisCacheBackup,
+    /// Export all settings as a JSON bundle.
+    ExportSettings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4579,13 +4612,14 @@ impl App {
             self.status = "A file dialog is already open.".to_string();
             return;
         }
-        let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let path = picker();
-            let _ = tx.send(FileDialogResult { target, path });
-            ctx.request_repaint();
-        });
+        let rx = spawn_dialog(
+            move || FileDialogResult {
+                target,
+                path: picker(),
+            },
+            move || ctx.request_repaint(),
+        );
         self.file_dialog_rx = Some(rx);
     }
 
@@ -4756,7 +4790,8 @@ impl App {
                                 .map(|s| s.to_string_lossy().to_string())
                                 .unwrap_or_else(|| "Repertoire".to_string());
                             let id = repertoire::unique_id_for_name(&name, &self.repertoires);
-                            let mut rep = Repertoire::new(id, name.clone(), self.repertoire_new_color);
+                            let mut rep =
+                                Repertoire::new(id, name.clone(), self.repertoire_new_color);
                             rep.set_game(&game);
                             let _ = repertoire::save_repertoire(&rep);
                             self.repertoires.push(rep);
@@ -4846,9 +4881,119 @@ impl App {
                         }
                     }
                 }
+                FileDialogTarget::SaveDatabaseAs {
+                    format,
+                    close_after,
+                } => {
+                    self.finish_save_database_as(format, close_after, path);
+                }
+                FileDialogTarget::SaveDatabaseNew {
+                    format,
+                    close_after,
+                    allow_in_place,
+                } => {
+                    self.start_format_save_with_overwrite(
+                        format,
+                        Some(path),
+                        close_after,
+                        allow_in_place,
+                    );
+                }
+                FileDialogTarget::SaveDatabaseBrowse => {
+                    self.save_database_path = path.display().to_string();
+                }
+                FileDialogTarget::PrintExportBrowse => {
+                    self.remember_print_dir(&path);
+                    self.print_export_path = path.display().to_string();
+                }
+                FileDialogTarget::ExportRepertoirePgn { name, pgn } => {
+                    match std::fs::write(&path, pgn) {
+                        Ok(()) => {
+                            self.repertoire_status =
+                                format!("Exported '{}' to {}.", name, path.display());
+                        }
+                        Err(err) => {
+                            self.repertoire_status = format!("Could not export PGN: {err:#}");
+                        }
+                    }
+                }
+                FileDialogTarget::ExportCustomPresets => {
+                    match search::export_presets_json(&self.pos_search_custom_presets)
+                        .and_then(|json| Ok(std::fs::write(&path, json)?))
+                    {
+                        Ok(()) => {
+                            self.pos_search_status = format!(
+                                "Exported {} filter(s) to {}.",
+                                self.pos_search_custom_presets.len(),
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.pos_search_status = format!("Could not export filters: {err:#}");
+                        }
+                    }
+                }
+                FileDialogTarget::ExportSinglePreset(preset) => {
+                    match search::export_single_preset_json(&preset)
+                        .and_then(|json| Ok(std::fs::write(&path, json)?))
+                    {
+                        Ok(()) => {
+                            self.pos_search_status =
+                                format!("Exported filter '{}' to {}.", preset.name, path.display());
+                        }
+                        Err(err) => {
+                            self.pos_search_status = format!("Could not export filter: {err:#}");
+                        }
+                    }
+                }
+                FileDialogTarget::ExportAnalysisCache => {
+                    if let Some(cache) = self.analysis_cache.clone() {
+                        match cache.export_to(&path) {
+                            Ok(()) => {
+                                self.status = format!("Cache exported to {}.", path.display());
+                            }
+                            Err(err) => {
+                                self.status = format!("Failed to export cache: {err:#}");
+                            }
+                        }
+                    }
+                }
+                FileDialogTarget::ExportAnalysisCacheBackup => {
+                    if let Some(cache) = self.analysis_cache.clone() {
+                        match cache.export_to(&path) {
+                            Ok(()) => {
+                                self.status =
+                                    format!("Cache backup exported to {}.", path.display());
+                            }
+                            Err(err) => {
+                                self.status = format!("Cache backup failed: {err:#}");
+                            }
+                        }
+                    }
+                }
+                FileDialogTarget::ExportSettings => {
+                    match crate::settings::SettingsBundle::current().export_to_file(&path) {
+                        Ok(()) => {
+                            self.settings_status =
+                                format!("Settings exported to {}.", path.display());
+                        }
+                        Err(e) => {
+                            self.settings_status = format!("Export failed: {e}");
+                        }
+                    }
+                }
             },
-            Ok(FileDialogResult { path: None, .. }) => {
+            Ok(FileDialogResult { target, path: None }) => {
                 self.open_into_new_shelf = false;
+                match target {
+                    FileDialogTarget::SaveDatabaseNew { .. } => {
+                        self.status = "Save cancelled.".to_string();
+                    }
+                    FileDialogTarget::SaveDatabaseAs { .. } => {
+                        self.status = "Nothing saved.".to_string();
+                    }
+                    _ => {}
+                }
             }
             Err(TryRecvError::Empty) => {
                 self.file_dialog_rx = Some(rx);
@@ -6400,12 +6545,24 @@ impl App {
         close_after: bool,
         allow_in_place: bool,
     ) {
+        let Some(path) = target else {
+            let default_path = self.default_database_save_path(format);
+            self.spawn_file_dialog(
+                FileDialogTarget::SaveDatabaseNew {
+                    format,
+                    close_after,
+                    allow_in_place,
+                },
+                move || save_format_dialog(format, &default_path),
+            );
+            return;
+        };
         match format {
-            DatabaseFormat::Pgn => self.start_pgn_save_mode(target, close_after, allow_in_place),
-            DatabaseFormat::Scid => self.start_scid_save_mode(target, close_after, allow_in_place),
-            DatabaseFormat::Cbh => self.start_cbh_save_mode(target, close_after, allow_in_place),
+            DatabaseFormat::Pgn => self.start_pgn_save_mode(path, close_after, allow_in_place),
+            DatabaseFormat::Scid => self.start_scid_save_mode(path, close_after, allow_in_place),
+            DatabaseFormat::Cbh => self.start_cbh_save_mode(path, close_after, allow_in_place),
             DatabaseFormat::TwoCbh => {
-                self.start_two_cbh_save_mode(target, close_after, allow_in_place)
+                self.start_two_cbh_save_mode(path, close_after, allow_in_place)
             }
         }
     }
@@ -6781,12 +6938,7 @@ impl App {
             .current_database_format()
             .filter(|format| format.is_writable())
         {
-            let default = self.default_database_save_path(format);
-            let Some(path) = save_format_dialog(format, &default) else {
-                self.status = "Save cancelled.".to_string();
-                return;
-            };
-            self.start_format_save(format, Some(path), close_after);
+            self.start_format_save(format, None, close_after);
             return;
         }
         self.open_save_database_dialog(false, close_after, self.default_database_format);
@@ -6803,48 +6955,57 @@ impl App {
             .filter(|format| format.is_writable())
             .unwrap_or(self.default_database_format);
         let default = self.default_database_save_path(format);
-        match save_database_as_native_dialog(format, &default) {
-            Option::Some(mut path) => {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    let lower = ext.to_ascii_lowercase();
-                    if matches!(
-                        lower.as_str(),
-                        "brettann"
-                            | "2cbg"
-                            | "2cba"
-                            | "2lid"
-                            | "2lcd"
-                            | "2lgd"
-                            | "sn4"
-                            | "sg4"
-                            | "cbg"
-                            | "cba"
-                            | "cbp"
-                            | "cbt"
-                            | "cbc"
-                            | "cbs"
-                            | "cbe"
-                    ) {
-                        self.status = format!(
-                            "Cannot save directly over companion file '.{ext}'. Choose a .pgn, .si4, .cbh, or .2cbh path."
-                        );
-                        return;
-                    }
-                }
-                let chosen_format = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|_| DatabaseFormat::from_path(&path))
-                    .unwrap_or(format);
-                if path.extension().is_none() {
-                    path.set_extension(chosen_format.extension());
-                }
-                self.start_format_save(chosen_format, Some(path), close_after);
-            }
-            Option::None => {
-                self.status = "Nothing saved.".to_string();
+        self.spawn_file_dialog(
+            FileDialogTarget::SaveDatabaseAs {
+                format,
+                close_after,
+            },
+            move || save_database_as_native_dialog(format, &default),
+        );
+    }
+
+    /// Applies the path returned by the native "Save database as" dialog.
+    fn finish_save_database_as(
+        &mut self,
+        format: DatabaseFormat,
+        close_after: bool,
+        mut path: PathBuf,
+    ) {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "brettann"
+                    | "2cbg"
+                    | "2cba"
+                    | "2lid"
+                    | "2lcd"
+                    | "2lgd"
+                    | "sn4"
+                    | "sg4"
+                    | "cbg"
+                    | "cba"
+                    | "cbp"
+                    | "cbt"
+                    | "cbc"
+                    | "cbs"
+                    | "cbe"
+            ) {
+                self.status = format!(
+                    "Cannot save directly over companion file '.{ext}'. Choose a .pgn, .si4, .cbh, or .2cbh path."
+                );
+                return;
             }
         }
+        let chosen_format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|_| DatabaseFormat::from_path(&path))
+            .unwrap_or(format);
+        if path.extension().is_none() {
+            path.set_extension(chosen_format.extension());
+        }
+        self.start_format_save(chosen_format, Some(path), close_after);
     }
 
     fn open_save_database_dialog(
@@ -6987,9 +7148,10 @@ impl App {
             } else {
                 default
             };
-            if let Some(path) = save_format_dialog(self.save_database_format, &default) {
-                self.save_database_path = path.display().to_string();
-            }
+            let format = self.save_database_format;
+            self.spawn_file_dialog(FileDialogTarget::SaveDatabaseBrowse, move || {
+                save_format_dialog(format, &default)
+            });
         }
         if save {
             let mut path = PathBuf::from(self.save_database_path.trim());
@@ -7016,27 +7178,11 @@ impl App {
         }
     }
 
-    fn start_pgn_save_mode(
-        &mut self,
-        target: Option<PathBuf>,
-        close_after: bool,
-        allow_in_place: bool,
-    ) {
+    fn start_pgn_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
         if self.session.is_empty() {
             self.status = "There are no games to save.".to_string();
             return;
         }
-        let mut path = match target {
-            Some(path) => path,
-            None => {
-                let default = self.default_database_save_path(DatabaseFormat::Pgn);
-                let Some(path) = save_format_dialog(DatabaseFormat::Pgn, &default) else {
-                    self.status = "Save cancelled.".to_string();
-                    return;
-                };
-                path
-            }
-        };
         if path.extension().is_none() {
             path.set_extension("pgn");
         }
@@ -7262,27 +7408,11 @@ impl App {
         }
     }
 
-    fn start_scid_save_mode(
-        &mut self,
-        target: Option<PathBuf>,
-        close_after: bool,
-        allow_in_place: bool,
-    ) {
+    fn start_scid_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
         if self.session.is_empty() {
             self.status = "There are no games to save.".to_string();
             return;
         }
-        let mut path = match target {
-            Some(path) => path,
-            None => {
-                let default = self.default_database_save_path(DatabaseFormat::Scid);
-                let Some(path) = save_format_dialog(DatabaseFormat::Scid, &default) else {
-                    self.status = "Save cancelled.".to_string();
-                    return;
-                };
-                path
-            }
-        };
         if !path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -7437,27 +7567,11 @@ impl App {
         }
     }
 
-    fn start_cbh_save_mode(
-        &mut self,
-        target: Option<PathBuf>,
-        close_after: bool,
-        allow_in_place: bool,
-    ) {
+    fn start_cbh_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
         if self.session.is_empty() {
             self.status = "There are no games to save.".to_string();
             return;
         }
-        let mut path = match target {
-            Some(path) => path,
-            None => {
-                let default = self.default_database_save_path(DatabaseFormat::Cbh);
-                let Some(path) = save_format_dialog(DatabaseFormat::Cbh, &default) else {
-                    self.status = "Save cancelled.".to_string();
-                    return;
-                };
-                path
-            }
-        };
         if !path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -7628,12 +7742,14 @@ impl App {
 
     #[cfg(test)]
     fn start_two_cbh_save(&mut self, target: Option<PathBuf>, close_after: bool) {
-        self.start_two_cbh_save_mode(target, close_after, false);
+        if let Some(path) = target {
+            self.start_two_cbh_save_mode(path, close_after, false);
+        }
     }
 
     fn start_two_cbh_save_mode(
         &mut self,
-        target: Option<PathBuf>,
+        mut path: PathBuf,
         close_after: bool,
         allow_in_place: bool,
     ) {
@@ -7642,17 +7758,6 @@ impl App {
             return;
         }
         self.persist_current_edit();
-        let mut path = match target {
-            Some(path) => path,
-            None => {
-                let default = self.default_database_save_path(DatabaseFormat::TwoCbh);
-                let Some(path) = save_format_dialog(DatabaseFormat::TwoCbh, &default) else {
-                    self.status = "Save cancelled.".to_string();
-                    return;
-                };
-                path
-            }
-        };
         let core_extension = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -7739,10 +7844,7 @@ impl App {
             .is_some_and(|fmt| fmt == DatabaseFormat::TwoCbh);
         let skip_untouched_primary = primary_is_2cbh || self.session.len() > 50_000;
         for slot in self.session.slots() {
-            if skip_untouched_primary
-                && slot.is_primary()
-                && !self.edited.contains_key(&slot.id)
-            {
+            if skip_untouched_primary && slot.is_primary() && !self.edited.contains_key(&slot.id) {
                 continue;
             }
             let game = self
@@ -8136,10 +8238,9 @@ impl App {
             } else {
                 default
             };
-            if let Some(path) = save_print_dialog(&default) {
-                self.remember_print_dir(&path);
-                self.print_export_path = path.display().to_string();
-            }
+            self.spawn_file_dialog(FileDialogTarget::PrintExportBrowse, move || {
+                save_print_dialog(&default)
+            });
         }
         if export {
             self.export_current_game_as_typst();
@@ -9618,7 +9719,8 @@ impl App {
                 self.custom_piece_set_dir.as_deref().map(PathBuf::from),
             )
         };
-        let (textures, notice) = PieceTextures::load_with_choice(ctx, choice, custom_dir.as_deref());
+        let (textures, notice) =
+            PieceTextures::load_with_choice(ctx, choice, custom_dir.as_deref());
         self.textures = textures;
         self.piece_set_status = notice;
     }
@@ -9641,7 +9743,10 @@ impl App {
 
     fn apply_ui_and_font_scale(&mut self, ctx: &egui::Context) {
         let (ui_pct, font_pct) = if self.show_settings {
-            (self.settings_ui_scale_percent, self.settings_font_scale_percent)
+            (
+                self.settings_ui_scale_percent,
+                self.settings_font_scale_percent,
+            )
         } else {
             (self.ui_scale_percent, self.font_scale_percent)
         };
@@ -18099,14 +18204,13 @@ impl App {
             return;
         }
         let parsed0 = crate::guiding::parse_guiding_html(&variants[0].html);
-        if title.starts_with("Report #") {
-            if let Some(h) = parsed0.blocks.iter().find_map(|b| match b {
+        if title.starts_with("Report #")
+            && let Some(h) = parsed0.blocks.iter().find_map(|b| match b {
                 crate::guiding::GuidingBlock::Heading(h) if !h.trim().is_empty() => Some(h.clone()),
                 _ => None,
             }) {
                 title = h;
             }
-        }
         if parsed0.blocks.is_empty() && variants.len() == 1 {
             self.status = format!("Report #{id} has no readable content.");
             return;
@@ -18618,12 +18722,10 @@ impl App {
         };
         if !event.trim().is_empty()
             && let Some(indices) = library.event_game_indices(event, "", None)
-        {
-            if let Some(id) = check_indices(&indices) {
+            && let Some(id) = check_indices(&indices) {
                 self.select_slot(id);
                 return;
             }
-        }
         if library.len() <= 100_000 {
             let all: Vec<usize> = (0..library.len()).collect();
             if let Some(id) = check_indices(&all) {
@@ -18724,18 +18826,38 @@ impl App {
                                         ui.label(RichText::new("#").small().strong());
                                         ui.label(RichText::new("Player").small().strong());
                                         ui.label(RichText::new("Elo").small().strong());
-                                        for (col, opp_name) in round_robin.players.iter().enumerate() {
-                                            ui.label(RichText::new(format!("{}", col + 1)).monospace().small().strong())
-                                                .on_hover_text(opp_name);
+                                        for (col, opp_name) in
+                                            round_robin.players.iter().enumerate()
+                                        {
+                                            ui.label(
+                                                RichText::new(format!("{}", col + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .strong(),
+                                            )
+                                            .on_hover_text(opp_name);
                                         }
                                         ui.label(RichText::new("Pts").small().strong());
                                         ui.label(RichText::new("SB").small().strong());
                                         ui.end_row();
-                                        for (row, player) in round_robin.players.iter().enumerate() {
-                                            ui.label(RichText::new(format!("{}", row + 1)).monospace().small().weak());
+                                        for (row, player) in round_robin.players.iter().enumerate()
+                                        {
+                                            ui.label(
+                                                RichText::new(format!("{}", row + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             if ui
-                                                .add(egui::Button::new(RichText::new(player).small().strong()).frame(false))
-                                                .on_hover_text("Click to filter game list to this player")
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(player).small().strong(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(
+                                                    "Click to filter game list to this player",
+                                                )
                                                 .clicked()
                                             {
                                                 filter_player = Some(player.clone());
@@ -18768,7 +18890,8 @@ impl App {
                                                             1 => "½",
                                                             _ => "0",
                                                         };
-                                                        let color = if cell.is_white { "w" } else { "b" };
+                                                        let color =
+                                                            if cell.is_white { "w" } else { "b" };
                                                         if ui
                                                             .small_button(format!("{label}{color}"))
                                                             .on_hover_text(format!(
@@ -18784,8 +18907,24 @@ impl App {
                                                     }
                                                 });
                                             }
-                                            ui.label(RichText::new(format!("{:.1}", round_robin.points[row])).monospace().small().strong());
-                                            ui.label(RichText::new(format!("{:.2}", round_robin.sb[row])).monospace().small().weak());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.1}",
+                                                    round_robin.points[row]
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.2}",
+                                                    round_robin.sb[row]
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .weak(),
+                                            );
                                             ui.end_row();
                                         }
                                     });
@@ -18809,10 +18948,22 @@ impl App {
                                         ui.label(RichText::new("TPR").small().strong());
                                         ui.end_row();
                                         for (rank, row) in swiss.rows.iter().enumerate() {
-                                            ui.label(RichText::new(format!("{}", rank + 1)).monospace().small().weak());
+                                            ui.label(
+                                                RichText::new(format!("{}", rank + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             if ui
-                                                .add(egui::Button::new(RichText::new(&row.player).small().strong()).frame(false))
-                                                .on_hover_text("Click to filter game list to this player")
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(&row.player).small().strong(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(
+                                                    "Click to filter game list to this player",
+                                                )
                                                 .clicked()
                                             {
                                                 filter_player = Some(row.player.clone());
@@ -18834,8 +18985,18 @@ impl App {
                                                 .monospace()
                                                 .small(),
                                             );
-                                            ui.label(RichText::new(format!("{:.1}", row.points)).monospace().small().strong());
-                                            ui.label(RichText::new(format!("{:.2}", row.sb)).monospace().small().weak());
+                                            ui.label(
+                                                RichText::new(format!("{:.1}", row.points))
+                                                    .monospace()
+                                                    .small()
+                                                    .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.2}", row.sb))
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             ui.label(
                                                 RichText::new(
                                                     row.tpr
@@ -19574,14 +19735,16 @@ impl App {
             let plus = cmd
                 && (i.key_pressed(Key::Plus)
                     || i.key_pressed(Key::Equals)
-                    || i.raw.events.iter().any(|e| {
-                        matches!(e, egui::Event::Text(t) if t == "+" || t == "=")
-                    }));
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "+" || t == "=")));
             let minus = cmd
                 && (i.key_pressed(Key::Minus)
-                    || i.raw.events.iter().any(|e| {
-                        matches!(e, egui::Event::Text(t) if t == "-")
-                    }));
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "-")));
             let zero = cmd && i.key_pressed(Key::Num0);
             (plus, minus, zero)
         });
@@ -23633,9 +23796,10 @@ impl App {
                     self.puzzle_status = "No puzzles returned by Lichess.".to_string();
                     return;
                 }
-                let start_now = self.active_puzzle.as_ref().is_none_or(|p| {
-                    p.status != crate::puzzles::PuzzleStatus::Solving
-                });
+                let start_now = self
+                    .active_puzzle
+                    .as_ref()
+                    .is_none_or(|p| p.status != crate::puzzles::PuzzleStatus::Solving);
                 if start_now {
                     let first = items.remove(0);
                     self.puzzle_queue.extend(items);
@@ -24262,24 +24426,15 @@ impl App {
                                     .clone()
                                     .unwrap_or_else(documents_path);
                                 let default_path = default_dir.join(format!("{}.pgn", rep.name));
-                                if let Some(target) =
-                                    save_format_dialog(DatabaseFormat::Pgn, &default_path)
-                                {
-                                    let pgn_text = crate::pgn::game_to_pgn(&rep.parse_game());
-                                    match std::fs::write(&target, pgn_text) {
-                                        Ok(()) => {
-                                            self.repertoire_status = format!(
-                                                "Exported '{}' to {}.",
-                                                rep.name,
-                                                target.display()
-                                            );
-                                        }
-                                        Err(err) => {
-                                            self.repertoire_status =
-                                                format!("Could not export PGN: {err:#}");
-                                        }
-                                    }
-                                }
+                                let pgn_text = crate::pgn::game_to_pgn(&rep.parse_game());
+                                let name = rep.name;
+                                self.spawn_file_dialog(
+                                    FileDialogTarget::ExportRepertoirePgn {
+                                        name,
+                                        pgn: pgn_text,
+                                    },
+                                    move || save_format_dialog(DatabaseFormat::Pgn, &default_path),
+                                );
                             }
                             if ui
                                 .add_enabled(has_rep, egui::Button::new("Copy PGN").small())
@@ -25575,7 +25730,7 @@ impl App {
                                     let idx = p.checked_sub(1)?;
                                     let node_idx = *mainline.get(idx)?;
                                     let mv = game.nodes.get(node_idx)?.mv.as_ref()?;
-                                    let num = (p + 1) / 2;
+                                    let num = p.div_ceil(2);
                                     Some(if mv.color == Color::White {
                                         format!("{num}. {}", mv.san)
                                     } else {
@@ -32251,7 +32406,7 @@ impl App {
     fn hub_live_panel_ui(
         &mut self,
         ui: &mut Ui,
-        mut hub_actions: Option<&mut HubActions>,
+        hub_actions: Option<&mut HubActions>,
     ) -> Option<(String, Game, usize)> {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Live Feed:").small().strong());
@@ -32961,7 +33116,11 @@ impl App {
                                         RichText::new(format!(
                                             "{} board{}",
                                             self.live_entries.len(),
-                                            if self.live_entries.len() == 1 { "" } else { "s" }
+                                            if self.live_entries.len() == 1 {
+                                                ""
+                                            } else {
+                                                "s"
+                                            }
                                         ))
                                         .small()
                                         .monospace()
@@ -33028,7 +33187,7 @@ impl App {
             }
         }
         if let Some((entry, focus_main)) = open_entry {
-            if let Some(actions) = hub_actions.as_deref_mut() {
+            if let Some(actions) = hub_actions {
                 actions.open_live = Some((entry, focus_main));
             } else {
                 self.open_live_game_entry(entry);
@@ -33479,7 +33638,7 @@ impl App {
         self.twic_download_progress = Some((0, urls.len(), "Starting…".to_string()));
         self.twic_status = format!("Downloading {} TWIC file(s)…", urls.len());
 
-        let destination = self.twic_destination.clone();
+        let destination = self.twic_destination;
         let target_shelf = self.active_db_index;
         let snapshot = if destination == TwicDestination::ActiveDb {
             self.persist_current_edit();
@@ -33589,8 +33748,7 @@ impl App {
         self.twic_download_cancel = None;
         self.twic_download_progress = None;
         if let Some(issue) = max_issue {
-            self.last_twic_issue =
-                Some(self.last_twic_issue.map_or(issue, |prev| prev.max(issue)));
+            self.last_twic_issue = Some(self.last_twic_issue.map_or(issue, |prev| prev.max(issue)));
             self.save_display_prefs();
         }
     }
@@ -39028,30 +39186,16 @@ impl App {
                                 {
                                     let default_path =
                                         documents_path().join("brett-custom-filters.json");
-                                    if let Some(path) = save_file_dialog(
-                                        "Export all custom positional filters",
-                                        Some(&default_path),
-                                        &[("Brett filter JSON",
-                                        &["*.json"])],
-                                    ) {
-                                        match search::export_presets_json(
-                                            &self.pos_search_custom_presets,
-                                        )
-                                        .and_then(|json| Ok(std::fs::write(&path, json)?))
-                                        {
-                                            Ok(()) => {
-                                                self.pos_search_status = format!(
-                                                    "Exported {} filter(s) to {}.",
-                                                    self.pos_search_custom_presets.len(),
-                                                    path.display()
-                                                );
-                                            }
-                                            Err(err) => {
-                                                self.pos_search_status =
-                                                    format!("Could not export filters: {err:#}");
-                                            }
-                                        }
-                                    }
+                                    self.spawn_file_dialog(
+                                        FileDialogTarget::ExportCustomPresets,
+                                        move || {
+                                            save_file_dialog(
+                                                "Export all custom positional filters",
+                                                Some(&default_path),
+                                                &[("Brett filter JSON", &["*.json"])],
+                                            )
+                                        },
+                                    );
                                 }
                                 if ui
                                     .small_button("Import…")
@@ -40175,35 +40319,24 @@ impl App {
                                             )
                                             .clicked()
                                         {
-                                            let preset = self.current_board_pattern_preset(
-                                                "Untitled position filter",
+                                            let preset = Box::new(
+                                                self.current_board_pattern_preset(
+                                                    "Untitled position filter",
+                                                ),
                                             );
                                             let default_path = documents_path().join(
                                                 search::sanitize_preset_filename(&preset.name),
                                             );
-                                            if let Some(path) = save_file_dialog(
-                                                "Export positional filter",
-                                                Some(&default_path),
-                                                &[("Brett filter JSON",
-                                                &["*.json"])]
-                                            ) {
-                                                match search::export_single_preset_json(&preset)
-                                                    .and_then(|json| Ok(std::fs::write(&path, json)?))
-                                                {
-                                                    Ok(()) => {
-                                                        self.pos_search_status = format!(
-                                                            "Exported filter '{}' to {}.",
-                                                            preset.name,
-                                                            path.display()
-                                                        );
-                                                    }
-                                                    Err(err) => {
-                                                        self.pos_search_status = format!(
-                                                            "Could not export filter: {err:#}"
-                                                        );
-                                                    }
-                                                }
-                                            }
+                                            self.spawn_file_dialog(
+                                                FileDialogTarget::ExportSinglePreset(preset),
+                                                move || {
+                                                    save_file_dialog(
+                                                        "Export positional filter",
+                                                        Some(&default_path),
+                                                        &[("Brett filter JSON", &["*.json"])],
+                                                    )
+                                                },
+                                            );
                                         }
                                         if ui
                                             .add_enabled(
@@ -42214,26 +42347,16 @@ impl App {
                                                 {
                                                     let default_path = documents_path()
                                                         .join("brett_analysis_backup.db");
-                                                    if let Some(target) = save_file_dialog(
-                                                        "Export Analysis Cache",
-                                                        Some(&default_path),
-                                                        &[("SQLite database",
-                                                        &["db"],)]
-                                                    ) {
-                                                        match cache.export_to(&target) {
-                                                            Ok(()) => {
-                                                                self.status = format!(
-                                                                    "Cache exported to {}.",
-                                                                    target.display()
-                                                                );
-                                                            }
-                                                            Err(err) => {
-                                                                self.status = format!(
-                                                                    "Failed to export cache: {err:#}"
-                                                                );
-                                                            }
-                                                        }
-                                                    }
+                                                    self.spawn_file_dialog(
+                                                        FileDialogTarget::ExportAnalysisCache,
+                                                        move || {
+                                                            save_file_dialog(
+                                                                "Export Analysis Cache",
+                                                                Some(&default_path),
+                                                                &[("SQLite database", &["db"])],
+                                                            )
+                                                        },
+                                                    );
                                                 }
                                                 if ui
                                                     .button("Import cache…")
@@ -42622,21 +42745,13 @@ impl App {
         }
         if export_settings {
             let default_path = documents_path().join("brett_settings.json");
-            if let Some(target) = save_file_dialog(
-                "Export All Settings",
-                Some(&default_path),
-                &[("JSON settings bundle", &["*.json"])],
-            ) {
-                match crate::settings::SettingsBundle::current().export_to_file(&target) {
-                    Ok(()) => {
-                        self.settings_status =
-                            format!("Settings exported to {}.", target.display());
-                    }
-                    Err(e) => {
-                        self.settings_status = format!("Export failed: {e}");
-                    }
-                }
-            }
+            self.spawn_file_dialog(FileDialogTarget::ExportSettings, move || {
+                save_file_dialog(
+                    "Export All Settings",
+                    Some(&default_path),
+                    &[("JSON settings bundle", &["*.json"])],
+                )
+            });
         }
         if import_settings {
             self.spawn_file_dialog(FileDialogTarget::ImportSettings, || {
@@ -42778,20 +42893,17 @@ impl App {
                 });
             });
         if choose_portrait {
-            self.spawn_file_dialog(
-                FileDialogTarget::PlayerPortrait(name.clone()),
-                || {
-                    open_file_dlg_single_filter(
-                        "Choose player portrait",
-                        None,
-                        "Images",
-                        &[
-                            "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif",
-                            "GIF", "bmp", "BMP",
-                        ],
-                    )
-                },
-            );
+            self.spawn_file_dialog(FileDialogTarget::PlayerPortrait(name.clone()), || {
+                open_file_dlg_single_filter(
+                    "Choose player portrait",
+                    None,
+                    "Images",
+                    &[
+                        "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif", "GIF",
+                        "bmp", "BMP",
+                    ],
+                )
+            });
         }
         if remove_portrait {
             match crate::photos::remove_custom_with_aliases(&name, &custom_aliases) {
@@ -42968,29 +43080,24 @@ impl App {
                 ));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if let Some(cache) = self.analysis_cache.clone()
+                    let has_cache = self.analysis_cache.is_some();
+                    if has_cache
                         && ui
                             .button("Export backup first…")
                             .on_hover_text("Save a compacted SQLite backup before clearing")
                             .clicked()
                     {
                         let default_path = documents_path().join("brett_analysis_backup.db");
-                        if let Some(target) = save_file_dialog(
-                            "Export Analysis Cache Backup",
-                            Some(&default_path,),
-                            &[("SQLite database",
-                            &["*.db"],)]
-                        ) {
-                            match cache.export_to(&target) {
-                                Ok(()) => {
-                                    self.status =
-                                        format!("Cache backup exported to {}.", target.display());
-                                }
-                                Err(err) => {
-                                    self.status = format!("Cache backup failed: {err:#}");
-                                }
-                            }
-                        }
+                        self.spawn_file_dialog(
+                            FileDialogTarget::ExportAnalysisCacheBackup,
+                            move || {
+                                save_file_dialog(
+                                    "Export Analysis Cache Backup",
+                                    Some(&default_path),
+                                    &[("SQLite database", &["*.db"])],
+                                )
+                            },
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui

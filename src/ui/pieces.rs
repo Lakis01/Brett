@@ -37,15 +37,18 @@ impl PieceTextures {
     ) -> (Self, Option<String>) {
         let mut map = HashMap::with_capacity(12);
         let mut missing = Vec::new();
-        let dir_ok = matches!(choice, PieceSetChoice::CustomFolder)
-            && custom_dir.is_some_and(Path::is_dir);
+        let dir_ok =
+            matches!(choice, PieceSetChoice::CustomFolder) && custom_dir.is_some_and(Path::is_dir);
         if matches!(choice, PieceSetChoice::CustomFolder) && !dir_ok {
             let msg = match custom_dir {
                 Some(d) => format!("Custom piece folder does not exist: {}", d.display()),
                 None => "Choose a folder containing wK.png .. bP.png.".to_string(),
             };
             for &(color, role, key) in &PIECE_KEYS {
-                map.insert((color, role), load_builtin_texture(ctx, PieceSetChoice::Cburnett, color, key));
+                map.insert(
+                    (color, role),
+                    load_builtin_texture(ctx, PieceSetChoice::Cburnett, color, key),
+                );
             }
             return (Self { map }, Some(msg));
         }
@@ -65,7 +68,10 @@ impl PieceTextures {
             } else {
                 choice
             };
-            map.insert((color, role), load_builtin_texture(ctx, effective, color, key));
+            map.insert(
+                (color, role),
+                load_builtin_texture(ctx, effective, color, key),
+            );
         }
 
         let notice = if !missing.is_empty() {
@@ -113,7 +119,7 @@ fn tint_rgba(choice: PieceSetChoice, color: Color, rgba: &mut [u8]) {
         (PieceSetChoice::Cburnett | PieceSetChoice::CustomFolder, _) => return,
     };
 
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 {
             continue;
         }

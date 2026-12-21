@@ -1059,11 +1059,10 @@ impl TwoCbhLibrary {
             return None;
         }
         let candidates = self.text_event_map().get(&want_event)?;
-        if !want_site.is_empty() && want_site != "?" {
-            if let Some((_, id)) = candidates.iter().find(|(p, _)| p == &want_site) {
+        if !want_site.is_empty() && want_site != "?"
+            && let Some((_, id)) = candidates.iter().find(|(p, _)| p == &want_site) {
                 return Some(*id);
             }
-        }
         candidates.first().map(|(_, id)| *id)
     }
 
@@ -1759,12 +1758,7 @@ impl GameLibrary for TwoCbhLibrary {
         TwoCbhLibrary::find_text_for_event(self, event, site)
     }
 
-    fn event_game_indices(
-        &self,
-        event: &str,
-        site: &str,
-        year: Option<u32>,
-    ) -> Option<Vec<usize>> {
+    fn event_game_indices(&self, event: &str, site: &str, year: Option<u32>) -> Option<Vec<usize>> {
         let accelerator = self.accelerator.as_ref()?;
         let mut indices = Vec::new();
         for record_id in self.event_record_ids(event, site) {
@@ -1967,13 +1961,7 @@ impl NameBase {
                 text_title_off,
             )
         } else {
-            (
-                LID_FIRST,
-                LID_STRIDE,
-                LID_EVENT,
-                LID_SOURCE,
-                LID_TEXT_TITLE,
-            )
+            (LID_FIRST, LID_STRIDE, LID_EVENT, LID_SOURCE, LID_TEXT_TITLE)
         };
 
         Ok(Self {

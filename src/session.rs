@@ -526,9 +526,8 @@ impl GameList {
         }
         let snapshot = self.dedup_snapshot(edited);
         let cancel = AtomicBool::new(false);
-        let (unique, skipped) =
-            filter_duplicate_games_against_snapshot(games, &snapshot, &cancel)
-                .unwrap_or_else(|_| (Vec::new(), 0));
+        let (unique, skipped) = filter_duplicate_games_against_snapshot(games, &snapshot, &cancel)
+            .unwrap_or_else(|_| (Vec::new(), 0));
         let ids = self.insert_games_batch(unique, insert_at);
         (ids, skipped)
     }
@@ -655,7 +654,9 @@ impl GameList {
                     &headers_vec
                 };
                 let candidates: Vec<usize> = if let Some(map) = candidates_map.as_ref() {
-                    map.get(&duplicate_key(headers)).cloned().unwrap_or_default()
+                    map.get(&duplicate_key(headers))
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
                     self.duplicate_candidate_ids(headers)
                 };
@@ -828,7 +829,9 @@ impl GameList {
             if deduplicate {
                 let headers = slot.headers_with(source_primary);
                 let candidates: Vec<usize> = if let Some(map) = candidates_map.as_ref() {
-                    map.get(&duplicate_key(headers)).cloned().unwrap_or_default()
+                    map.get(&duplicate_key(headers))
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
                     self.duplicate_candidate_ids(headers)
                 };
@@ -1042,7 +1045,10 @@ fn headers_date_result(headers: &[(SharedStr, SharedStr)]) -> (u32, u8) {
             .map(|(_, value)| value.as_str())
             .unwrap_or("")
     };
-    (parse_date_num(header("Date")), parse_result_code(header("Result")))
+    (
+        parse_date_num(header("Date")),
+        parse_result_code(header("Result")),
+    )
 }
 
 /// Filter `games` against `snapshot` and intra-batch duplicates in O(N + M).

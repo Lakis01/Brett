@@ -749,11 +749,13 @@ impl ReviewState {
         };
         if let (Some(s1), Some(s2)) = (shallow_pv1.as_ref(), shallow_pv2.as_ref()) {
             let shallow_best_matches =
-                s1.pv.first().is_some() && s1.pv.first() == best_uci.as_ref();
+                !s1.pv.is_empty() && s1.pv.first() == best_uci.as_ref();
             let shallow_lead = match (s1.score, s2.score) {
                 (Some(sc1), Some(sc2)) => {
-                    let sw1 = WhiteScore::from_side_to_move(sc1, pos_turn).win_percent_for(pos_turn);
-                    let sw2 = WhiteScore::from_side_to_move(sc2, pos_turn).win_percent_for(pos_turn);
+                    let sw1 =
+                        WhiteScore::from_side_to_move(sc1, pos_turn).win_percent_for(pos_turn);
+                    let sw2 =
+                        WhiteScore::from_side_to_move(sc2, pos_turn).win_percent_for(pos_turn);
                     (sw1 - sw2) >= 15.0
                 }
                 _ => false,
@@ -811,9 +813,7 @@ impl ReviewState {
         self.evaluated[target_idx] = Some(Evaluated {
             eval: pv1_info.score,
             best: best_uci,
-            white_cp: pv1_info
-                .score
-                .map(|score| score_white_cp(score, pos_turn)),
+            white_cp: pv1_info.score.map(|score| score_white_cp(score, pos_turn)),
             pv,
             second_eval: pv2_info.and_then(|i| i.score),
             depth: (pv1_info.depth > 0).then_some(pv1_info.depth),
@@ -1132,8 +1132,7 @@ fn attackers_to(
     by_color: cozy_chess::Color,
 ) -> cozy_chess::BitBoard {
     let occ = board.occupied();
-    let pawns =
-        cozy_chess::get_pawn_attacks(sq, !by_color) & board.pieces(cozy_chess::Piece::Pawn);
+    let pawns = cozy_chess::get_pawn_attacks(sq, !by_color) & board.pieces(cozy_chess::Piece::Pawn);
     let knights = cozy_chess::get_knight_moves(sq) & board.pieces(cozy_chess::Piece::Knight);
     let kings = cozy_chess::get_king_moves(sq) & board.pieces(cozy_chess::Piece::King);
     let diag = cozy_chess::get_bishop_moves(sq, occ)
@@ -1143,20 +1142,14 @@ fn attackers_to(
     (pawns | knights | kings | diag | ortho) & board.colors(by_color)
 }
 
-fn min_attacker_cp(
-    board: &cozy_chess::Board,
-    attackers: cozy_chess::BitBoard,
-) -> Option<i32> {
+fn min_attacker_cp(board: &cozy_chess::Board, attackers: cozy_chess::BitBoard) -> Option<i32> {
     attackers
         .into_iter()
         .filter_map(|sq| board.piece_on(sq).map(piece_cp))
         .min()
 }
 
-fn legal_capturers_to(
-    board: &cozy_chess::Board,
-    sq: cozy_chess::Square,
-) -> cozy_chess::BitBoard {
+fn legal_capturers_to(board: &cozy_chess::Board, sq: cozy_chess::Square) -> cozy_chess::BitBoard {
     let mut mask = cozy_chess::BitBoard::EMPTY;
     board.generate_moves(|moves| {
         if moves.to.has(sq) {
@@ -1935,12 +1928,8 @@ pub fn explain_move(mov: &MoveReview) -> Option<String> {
         }
     } else {
         match mov.time_tag {
-            Some(TimeManagementTag::Overthink) => {
-                "Long think on a quiet position".to_string()
-            }
-            Some(TimeManagementTag::Clutch) => {
-                "Well-spent time on a critical move".to_string()
-            }
+            Some(TimeManagementTag::Overthink) => "Long think on a quiet position".to_string(),
+            Some(TimeManagementTag::Clutch) => "Well-spent time on a critical move".to_string(),
             Some(TimeManagementTag::Rushed) => "Played quickly in a critical spot".to_string(),
             Some(TimeManagementTag::TimeTrouble) => "Played under time pressure".to_string(),
             None => return None,
@@ -2029,10 +2018,20 @@ pub fn compute_takeaways(moves: &[MoveReview], summary: &AccuracySummary) -> Gam
     let mut weakest_phase: Option<(f64, &str, &str, f64)> = None;
     let candidates = [
         ("White", "opening", summary.white, summary.white_opening),
-        ("White", "middlegame", summary.white, summary.white_middlegame),
+        (
+            "White",
+            "middlegame",
+            summary.white,
+            summary.white_middlegame,
+        ),
         ("White", "endgame", summary.white, summary.white_endgame),
         ("Black", "opening", summary.black, summary.black_opening),
-        ("Black", "middlegame", summary.black, summary.black_middlegame),
+        (
+            "Black",
+            "middlegame",
+            summary.black,
+            summary.black_middlegame,
+        ),
         ("Black", "endgame", summary.black, summary.black_endgame),
     ];
     for (side, phase, overall_opt, phase_opt) in candidates {
@@ -2043,13 +2042,14 @@ pub fn compute_takeaways(moves: &[MoveReview], summary: &AccuracySummary) -> Gam
             }
         }
     }
-    let phase_note = weakest_phase.map(|(_, side, phase, ph)| {
-        format!("{side}'s {phase} lagged behind at {ph:.0}% accuracy")
-    });
+    let phase_note = weakest_phase
+        .map(|(_, side, phase, ph)| format!("{side}'s {phase} lagged behind at {ph:.0}% accuracy"));
 
     let mut clock_parts = Vec::new();
     if w_rushed > 0 || b_rushed > 0 {
-        clock_parts.push(format!("Rushed critical moves: W {w_rushed} · B {b_rushed}"));
+        clock_parts.push(format!(
+            "Rushed critical moves: W {w_rushed} · B {b_rushed}"
+        ));
     }
     if w_tt > 0 || b_tt > 0 {
         clock_parts.push(format!("Time-trouble errors: W {w_tt} · B {b_tt}"));
@@ -2326,8 +2326,7 @@ mod tests {
 
     #[test]
     fn pinned_defender_does_not_create_false_brilliant_sacrifice() {
-        let board_before: cozy_chess::Board =
-            "7k/6r1/3N1B2/8/8/8/8/7K w - - 0 1".parse().unwrap();
+        let board_before: cozy_chess::Board = "7k/6r1/3N1B2/8/8/8/8/7K w - - 0 1".parse().unwrap();
         let mv = cozy_chess::util::parse_uci_move(&board_before, "d6f7").unwrap();
         let mut board_after = board_before.clone();
         board_after.play(mv);

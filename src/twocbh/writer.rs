@@ -1024,7 +1024,7 @@ impl TwoCbhWriter {
                 record[0x80..0x82].copy_from_slice(&eco.to_le_bytes());
             }
         }
-        let medals = crate::library::medals::from_game(&game);
+        let medals = crate::library::medals::from_game(game);
         if medals != 0 {
             record[0x82..0x84].copy_from_slice(&medals.to_le_bytes());
         }

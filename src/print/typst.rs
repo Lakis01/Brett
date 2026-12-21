@@ -143,7 +143,10 @@ pub fn review_source(report: &ReviewPrintReport, diagram_dir: &str) -> String {
     out.push_str("      columns: (1fr, auto),\n");
     out.push_str(&format!(
         "      [#text({})],\n",
-        typst_string(&format!("Brett Game Review · {}", header_line(&report.game_doc)))
+        typst_string(&format!(
+            "Brett Game Review · {}",
+            header_line(&report.game_doc)
+        ))
     ));
     out.push_str("      counter(page).display(),\n");
     out.push_str("    )\n");
@@ -201,7 +204,10 @@ pub fn review_source(report: &ReviewPrintReport, diagram_dir: &str) -> String {
     if report.book_plies > 0 {
         out.push_str(&format!(
             "    #text(size: 7.8pt, fill: luma(90), {})\n",
-            typst_string(&format!("Opening book skipped: {} plies", report.book_plies))
+            typst_string(&format!(
+                "Opening book skipped: {} plies",
+                report.book_plies
+            ))
         ));
     }
     out.push_str("  ],\n");
@@ -234,7 +240,10 @@ pub fn review_source(report: &ReviewPrintReport, diagram_dir: &str) -> String {
     // Evaluation graph
     let eval_path = format!("{diagram_dir}/eval-graph.svg");
     out.push_str("#text(size: 9.5pt, weight: \"bold\")[Evaluation Graph]\n#v(0.15em)\n");
-    out.push_str(&format!("#image({}, width: 100%)\n#v(0.4em)\n\n", typst_string(&eval_path)));
+    out.push_str(&format!(
+        "#image({}, width: 100%)\n#v(0.4em)\n\n",
+        typst_string(&eval_path)
+    ));
 
     // Key insights
     if !report.takeaways.is_empty() {
@@ -260,10 +269,7 @@ pub fn review_source(report: &ReviewPrintReport, diagram_dir: &str) -> String {
         out.push_str("  align: (left, center, right, left, left),\n");
         out.push_str("  [*Move*], [*Grade*], [*Eval*], [*Note*], [*Better*],\n");
         for m in &report.key_moments {
-            let loss = m
-                .cp_loss
-                .map(|l| format!(" (-{l})"))
-                .unwrap_or_default();
+            let loss = m.cp_loss.map(|l| format!(" (-{l})")).unwrap_or_default();
             out.push_str(&format!(
                 "  [#text(weight: \"bold\", {})], [#text({})], [#text({})], [#text({})], [#text(size: 8pt, {})],\n",
                 typst_string(&m.move_label),

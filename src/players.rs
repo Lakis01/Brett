@@ -6432,12 +6432,14 @@ mod tests {
             canonical_pgn_player_name("Hinterreiter, Markus"),
             "Hinterreiter, Markus"
         );
-        assert_eq!(
-            canonical_pgn_player_name("Loek van Wely"),
-            "van Wely, Loek"
-        );
+        assert_eq!(canonical_pgn_player_name("Loek van Wely"), "van Wely, Loek");
 
-        let mut g = otb_game("Hinterreiter, M.", "Hinterreiter, A.", "2026.02.01", "1. d4 d5 1-0");
+        let mut g = otb_game(
+            "Hinterreiter, M.",
+            "Hinterreiter, A.",
+            "2026.02.01",
+            "1. d4 d5 1-0",
+        );
         canonicalize_player_tags(&mut g, "Hinterreiter, Markus");
         assert_eq!(g.white(), "Hinterreiter, Markus");
         assert_eq!(g.black(), "Hinterreiter, A.");
@@ -8023,8 +8025,16 @@ mod tests {
         )
         .unwrap();
         let target_key = player_key("Müller, Thomas").unwrap();
-        assert!(game_involves_player(&games[0], &target_key, "Müller, Thomas"));
-        assert!(!game_involves_player(&games[0], &player_key("Nakamura, Hikaru").unwrap(), "Nakamura, Hikaru"));
+        assert!(game_involves_player(
+            &games[0],
+            &target_key,
+            "Müller, Thomas"
+        ));
+        assert!(!game_involves_player(
+            &games[0],
+            &player_key("Nakamura, Hikaru").unwrap(),
+            "Nakamura, Hikaru"
+        ));
         canonicalize_matching_player_side(
             &mut games[0],
             &target_key,

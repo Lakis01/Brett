@@ -460,7 +460,11 @@ fn pv_san_line(game: &Game, move_node: usize, best: Option<&str>, best_pv: &[Str
 
 /// Build a printable Game Review report from `game` and `review` without
 /// mutating `game`.
-pub fn build_review_report(game: &Game, review: &ReviewState, meta: PrintMeta) -> ReviewPrintReport {
+pub fn build_review_report(
+    game: &Game,
+    review: &ReviewState,
+    meta: PrintMeta,
+) -> ReviewPrintReport {
     let moves = review.moves(game);
     let summary = accuracy_summary(&moves);
     let counts = review.quality_counts_by_color(&moves);

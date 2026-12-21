@@ -2910,11 +2910,7 @@ impl OnlineIdentityCache {
                 entries.insert(k, None);
                 continue;
             }
-            let src = match v
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or("lichess")
-            {
+            let src = match v.get("source").and_then(Value::as_str).unwrap_or("lichess") {
                 "chesscom" => OnlineSource::ChessCom,
                 "chessabc" => OnlineSource::ChessAbc,
                 _ => OnlineSource::Lichess,
@@ -3000,7 +2996,11 @@ impl OnlineIdentityCache {
     }
 
     #[must_use]
-    pub fn get(&self, source: OnlineSource, username: &str) -> Option<&Option<OnlinePlayerIdentity>> {
+    pub fn get(
+        &self,
+        source: OnlineSource,
+        username: &str,
+    ) -> Option<&Option<OnlinePlayerIdentity>> {
         self.entries.get(&Self::key(source, username))
     }
 
@@ -3016,7 +3016,12 @@ impl OnlineIdentityCache {
         None
     }
 
-    pub fn insert(&mut self, source: OnlineSource, username: &str, val: Option<OnlinePlayerIdentity>) {
+    pub fn insert(
+        &mut self,
+        source: OnlineSource,
+        username: &str,
+        val: Option<OnlinePlayerIdentity>,
+    ) {
         self.entries.insert(Self::key(source, username), val);
     }
 }
@@ -3044,7 +3049,10 @@ pub fn resolve_online_player_identity(
             }
             let mut body = String::new();
             if let Ok(resp) = req.call() {
-                let _ = resp.into_reader().take(256 * 1024).read_to_string(&mut body);
+                let _ = resp
+                    .into_reader()
+                    .take(256 * 1024)
+                    .read_to_string(&mut body);
             }
             parse_lichess_identity_json(clean_user, &body).unwrap_or(OnlinePlayerIdentity {
                 source,
@@ -3628,7 +3636,11 @@ mod tests {
         let wiki_res = crate::wiki::lookup_with_fide(real_name, None).expect("wiki lookup");
         match wiki_res {
             crate::wiki::Lookup::Summary(summary) => {
-                println!("Wiki resolved: {} ({})", summary.title, summary.excerpt(100));
+                println!(
+                    "Wiki resolved: {} ({})",
+                    summary.title,
+                    summary.excerpt(100)
+                );
                 assert!(summary.title.contains("Hikaru Nakamura"));
             }
             other => panic!("expected wiki Summary for {real_name}, got {other:?}"),

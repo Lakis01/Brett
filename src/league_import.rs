@@ -121,7 +121,11 @@ pub fn current_split_season_start_year() -> u32 {
     let today = crate::players::today();
     let year = today / 10_000;
     let month = (today / 100) % 100;
-    if month >= 8 { year } else { year.saturating_sub(1) }
+    if month >= 8 {
+        year
+    } else {
+        year.saturating_sub(1)
+    }
 }
 
 impl LeagueSeason {
@@ -249,12 +253,18 @@ fn parse_cr_year_month(raw: &str) -> Option<(u32, u32)> {
         .collect();
     if digits.len() >= 2 && digits[0].len() == 4 {
         let y = digits[0].parse::<u32>().ok()?;
-        let m = digits[1].parse::<u32>().ok().filter(|&m| (1..=12).contains(&m))?;
+        let m = digits[1]
+            .parse::<u32>()
+            .ok()
+            .filter(|&m| (1..=12).contains(&m))?;
         return Some((y, m));
     }
     if digits.len() >= 3 && digits[2].len() == 4 {
         let y = digits[2].parse::<u32>().ok()?;
-        let m = digits[1].parse::<u32>().ok().filter(|&m| (1..=12).contains(&m))?;
+        let m = digits[1]
+            .parse::<u32>()
+            .ok()
+            .filter(|&m| (1..=12).contains(&m))?;
         return Some((y, m));
     }
     None
@@ -336,12 +346,13 @@ pub fn strip_season_from_title(title: &str) -> String {
             skip_next = false;
             continue;
         }
-        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '-' | '–'));
+        let clean =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '-' | '–'));
         let lower = clean.to_ascii_lowercase();
         if (lower == "saison" || lower == "season" || lower == "sezon" || lower == "stagione")
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|n| detect_split_season_in_text(n).is_some() || extract_single_year_in_text(n).is_some())
+            && tokens.get(idx + 1).is_some_and(|n| {
+                detect_split_season_in_text(n).is_some() || extract_single_year_in_text(n).is_some()
+            })
         {
             skip_next = true;
             continue;
@@ -556,7 +567,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "schweiz switzerland biel davos bundesturnier chess-results pgn",
         default_query: Some("SUI:all"),
     },
-
     // --- Western Europe ---
     ProviderDescriptor {
         id: "4ncl-uk",
@@ -624,7 +634,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "france top 16 top16 ffe paris lyon marseille bordeaux",
         default_query: Some("French Top 16"),
     },
-
     // --- Northern Europe ---
     ProviderDescriptor {
         id: "skakligaen-denmark",
@@ -681,7 +690,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "lithuania lietuva vilnius kaunas lsl chess-results",
         default_query: Some("LTU:team"),
     },
-
     // --- Central & Eastern Europe ---
     ProviderDescriptor {
         id: "ekstraliga-poland",
@@ -782,7 +790,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "romania superliga campionatul chess-results pgn",
         default_query: Some("ROU:team"),
     },
-
     // --- Southern Europe & Balkans ---
     ProviderDescriptor {
         id: "ceclub-spain",
@@ -927,7 +934,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "israel tel aviv jerusalem beer sheva leumit national team chess-results",
         default_query: Some("ISR:team"),
     },
-
     // --- Americas ---
     ProviderDescriptor {
         id: "chess-results-arg",
@@ -962,7 +968,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "mexico cdmx fenamac liga equipos chess-results",
         default_query: Some("MEX:team"),
     },
-
     // --- Asia-Pacific & Africa ---
     ProviderDescriptor {
         id: "chinese-league-lichess",
@@ -1008,7 +1013,6 @@ pub static PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         keywords: "morocco casablanca rabat frme equipe chess-results",
         default_query: Some("MAR:team"),
     },
-
     // --- International & Custom ---
     ProviderDescriptor {
         id: "lichess-broadcasts",
@@ -1814,10 +1818,7 @@ fn format_cr_date_to_pgn(raw: &str) -> Option<String> {
             && parts[2].len() == 4
             && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
         {
-            return Some(format!(
-                "{}.{:0>2}.{:0>2}",
-                parts[2], parts[1], parts[0]
-            ));
+            return Some(format!("{}.{:0>2}.{:0>2}", parts[2], parts[1], parts[0]));
         }
     }
     None
@@ -1840,8 +1841,10 @@ pub fn parse_chess_results_single_game_html(html: &str, url: &str) -> Result<Gam
         };
         let tag_end = start + tag_close_rel;
         let tag_inner = &html[start + 2..tag_end];
-        let is_game0 = attr_value(tag_inner, "class")
-            .is_some_and(|c| c.split_whitespace().any(|tok| tok.eq_ignore_ascii_case("game0")));
+        let is_game0 = attr_value(tag_inner, "class").is_some_and(|c| {
+            c.split_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("game0"))
+        });
         if !is_game0 {
             pos = tag_end + 1;
             continue;
@@ -2012,11 +2015,9 @@ fn download_chess_results_pgn_post(page_url: &str) -> Result<Vec<u8>> {
     if !form_fields
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("__VIEWSTATE"))
-    {
-        if let Some(vs) = extract_hidden_input(&html, "__VIEWSTATE") {
+        && let Some(vs) = extract_hidden_input(&html, "__VIEWSTATE") {
             form_fields.push(("__VIEWSTATE".to_string(), vs));
         }
-    }
     if form_fields.is_empty() {
         bail!("No ASP.NET __VIEWSTATE found on Chess-Results page {url}");
     }
@@ -2085,12 +2086,13 @@ fn collect_chess_results_page_links(
     let tour_title = extract_chess_results_title(html);
     let initial_round = extract_chess_results_round(page_url);
     if html_lower.contains("cb_downloadpgn") {
-        let post_url = format!("{CHESS_RESULTS_POST_PREFIX}{}", normalize_chess_results_url(page_url));
+        let post_url = format!(
+            "{CHESS_RESULTS_POST_PREFIX}{}",
+            normalize_chess_results_url(page_url)
+        );
         let title = tour_title
             .clone()
-            .or_else(|| {
-                extract_chess_results_tnr(page_url).map(|t| format!("Tournament {t}"))
-            })
+            .or_else(|| extract_chess_results_tnr(page_url).map(|t| format!("Tournament {t}")))
             .map(|t| format!("{t} — All Games (Chess-Results PGN)"))
             .unwrap_or_else(|| "All Games (Chess-Results PGN)".to_string());
         out.push(DiscoveredPgnLink {
@@ -2207,8 +2209,16 @@ pub fn parse_4ncl_pgn_archive(html: &str, page_url: &str) -> Vec<DiscoveredPgnLi
         match key {
             "div1" => (1, "4NCL Division 1", "4NCL Division One"),
             "div2" => (2, "4NCL Division 2", "4NCL Division Two"),
-            "div3b" => (3, "4NCL Division 3 (Bishops)", "4NCL Division Three Bishops"),
-            "div3k" => (4, "4NCL Division 3 (Knights)", "4NCL Division Three Knights"),
+            "div3b" => (
+                3,
+                "4NCL Division 3 (Bishops)",
+                "4NCL Division Three Bishops",
+            ),
+            "div3k" => (
+                4,
+                "4NCL Division 3 (Knights)",
+                "4NCL Division Three Knights",
+            ),
             "div3" => (5, "4NCL Division 3", "4NCL Division Three"),
             "div4" => (6, "4NCL Division 4", "4NCL Division Four"),
             _ => (9, "4NCL Division", "4NCL Division"),
@@ -2241,8 +2251,16 @@ pub fn parse_4ncl_pgn_archive(html: &str, page_url: &str) -> Vec<DiscoveredPgnLi
             .collect();
         if divs.is_empty() {
             divs = vec![
-                (1, "4NCL Division 1".to_string(), "4NCL Division One".to_string()),
-                (2, "4NCL Division 2".to_string(), "4NCL Division Two".to_string()),
+                (
+                    1,
+                    "4NCL Division 1".to_string(),
+                    "4NCL Division One".to_string(),
+                ),
+                (
+                    2,
+                    "4NCL Division 2".to_string(),
+                    "4NCL Division Two".to_string(),
+                ),
                 (
                     3,
                     "4NCL Division 3 (Bishops)".to_string(),
@@ -2253,7 +2271,11 @@ pub fn parse_4ncl_pgn_archive(html: &str, page_url: &str) -> Vec<DiscoveredPgnLi
                     "4NCL Division 3 (Knights)".to_string(),
                     "4NCL Division Three Knights".to_string(),
                 ),
-                (6, "4NCL Division 4".to_string(), "4NCL Division Four".to_string()),
+                (
+                    6,
+                    "4NCL Division 4".to_string(),
+                    "4NCL Division Four".to_string(),
+                ),
             ];
         }
         divs.sort_by_key(|d| d.0);
@@ -2399,8 +2421,7 @@ pub fn fetch_portal_pgn_links(portal_url: &str) -> Result<Vec<DiscoveredPgnLink>
     }
 
     if let Some((_, host, _)) = url_scheme_and_origin(&normalized)
-        && (host.eq_ignore_ascii_case("4ncl.co.uk")
-            || host.eq_ignore_ascii_case("www.4ncl.co.uk"))
+        && (host.eq_ignore_ascii_case("4ncl.co.uk") || host.eq_ignore_ascii_case("www.4ncl.co.uk"))
     {
         let four_ncl = parse_4ncl_pgn_archive(&text, &normalized);
         if !four_ncl.is_empty() {
@@ -2411,61 +2432,68 @@ pub fn fetch_portal_pgn_links(portal_url: &str) -> Result<Vec<DiscoveredPgnLink>
     let mut links = discover_html_pgn_links(&text, &normalized);
     let mut seen_pgns: BTreeSet<String> = links.iter().map(|l| l.pgn_url.clone()).collect();
     let mut seen_tnr = BTreeSet::new();
-    let collect_external_links = |page_html: &str,
-                                  page_url: &str,
-                                  links: &mut Vec<DiscoveredPgnLink>,
-                                  seen_pgns: &mut BTreeSet<String>,
-                                  seen_tnr: &mut BTreeSet<String>| {
-        for (_, href, anchor_text) in extract_anchors(page_html) {
-            let Some(resolved) = resolve_generic_url(page_url, &href) else {
-                continue;
-            };
-            if is_chess_results_host(&resolved)
-                && let Some(tnr) = extract_chess_results_tnr(&resolved)
-                && seen_tnr.insert(tnr.clone())
-                && let Some(bulk_url) = chess_results_bulk_post_url(&resolved, &tnr)
-                && seen_pgns.insert(bulk_url.clone())
-            {
-                let clean_text = anchor_text.trim();
-                let title = if clean_text.is_empty() {
-                    format!("Chess-Results Tournament {tnr}")
-                } else {
-                    format!("{clean_text} [Chess-Results]")
+    let collect_external_links =
+        |page_html: &str,
+         page_url: &str,
+         links: &mut Vec<DiscoveredPgnLink>,
+         seen_pgns: &mut BTreeSet<String>,
+         seen_tnr: &mut BTreeSet<String>| {
+            for (_, href, anchor_text) in extract_anchors(page_html) {
+                let Some(resolved) = resolve_generic_url(page_url, &href) else {
+                    continue;
                 };
-                links.push(DiscoveredPgnLink {
-                    title,
-                    pgn_url: bulk_url,
-                    source_label: url_scheme_and_origin(&resolved)
-                        .map(|(_, h, _)| h.to_string())
-                        .unwrap_or_else(|| "chess-results.com".to_string()),
-                    initial_round: extract_chess_results_round(&resolved),
-                });
-            } else if let Some(lichess_pgn) = rewrite_direct_portal_pgn_url(&resolved)
-                && seen_pgns.insert(lichess_pgn.clone())
-            {
-                let clean_text = anchor_text.trim();
-                let title = if clean_text.is_empty() {
-                    lichess_pgn
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("Lichess Broadcast PGN")
-                        .to_string()
-                } else {
-                    clean_text.to_string()
-                };
-                links.push(DiscoveredPgnLink {
-                    title,
-                    pgn_url: lichess_pgn,
-                    source_label: url_scheme_and_origin(&resolved)
-                        .map(|(_, h, _)| h.to_string())
-                        .unwrap_or_else(|| "lichess.org".to_string()),
-                    initial_round: None,
-                });
+                if is_chess_results_host(&resolved)
+                    && let Some(tnr) = extract_chess_results_tnr(&resolved)
+                    && seen_tnr.insert(tnr.clone())
+                    && let Some(bulk_url) = chess_results_bulk_post_url(&resolved, &tnr)
+                    && seen_pgns.insert(bulk_url.clone())
+                {
+                    let clean_text = anchor_text.trim();
+                    let title = if clean_text.is_empty() {
+                        format!("Chess-Results Tournament {tnr}")
+                    } else {
+                        format!("{clean_text} [Chess-Results]")
+                    };
+                    links.push(DiscoveredPgnLink {
+                        title,
+                        pgn_url: bulk_url,
+                        source_label: url_scheme_and_origin(&resolved)
+                            .map(|(_, h, _)| h.to_string())
+                            .unwrap_or_else(|| "chess-results.com".to_string()),
+                        initial_round: extract_chess_results_round(&resolved),
+                    });
+                } else if let Some(lichess_pgn) = rewrite_direct_portal_pgn_url(&resolved)
+                    && seen_pgns.insert(lichess_pgn.clone())
+                {
+                    let clean_text = anchor_text.trim();
+                    let title = if clean_text.is_empty() {
+                        lichess_pgn
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("Lichess Broadcast PGN")
+                            .to_string()
+                    } else {
+                        clean_text.to_string()
+                    };
+                    links.push(DiscoveredPgnLink {
+                        title,
+                        pgn_url: lichess_pgn,
+                        source_label: url_scheme_and_origin(&resolved)
+                            .map(|(_, h, _)| h.to_string())
+                            .unwrap_or_else(|| "lichess.org".to_string()),
+                        initial_round: None,
+                    });
+                }
             }
-        }
-    };
+        };
 
-    collect_external_links(&text, &normalized, &mut links, &mut seen_pgns, &mut seen_tnr);
+    collect_external_links(
+        &text,
+        &normalized,
+        &mut links,
+        &mut seen_pgns,
+        &mut seen_tnr,
+    );
     if links.is_empty() {
         let base_host = url_scheme_and_origin(&normalized).map(|(_, h, _)| h.to_ascii_lowercase());
         let mut seen_urls = BTreeSet::new();
@@ -2477,8 +2505,7 @@ pub fn fetch_portal_pgn_links(portal_url: &str) -> Result<Vec<DiscoveredPgnLink>
             if sub_url == normalized || !seen_urls.insert(sub_url.clone()) {
                 continue;
             }
-            let same_host = url_scheme_and_origin(&sub_url)
-                .map(|(_, h, _)| h.to_ascii_lowercase())
+            let same_host = url_scheme_and_origin(&sub_url).map(|(_, h, _)| h.to_ascii_lowercase())
                 == base_host;
             if !same_host {
                 continue;
@@ -3885,7 +3912,9 @@ pub fn parse_chess_results_search_results(
         }
 
         let title = if link_text.trim().is_empty() {
-            tds.get(1).cloned().unwrap_or_else(|| format!("Tournament {tnr}"))
+            tds.get(1)
+                .cloned()
+                .unwrap_or_else(|| format!("Tournament {tnr}"))
         } else {
             link_text
         };
@@ -4049,7 +4078,11 @@ pub fn fetch_chess_results_tournaments_for_season(
                 Some(ChessResultsTournament {
                     tnr: v.get("tnr")?.as_str()?.to_string(),
                     title: v.get("title")?.as_str()?.to_string(),
-                    fed: v.get("fed").and_then(Value::as_str).unwrap_or("").to_string(),
+                    fed: v
+                        .get("fed")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     last_update: v
                         .get("last_update")
                         .and_then(Value::as_str)
@@ -4226,7 +4259,10 @@ pub fn download_raw_league_games_cached(
         if !trimmed.starts_with("[Event ")
             && (text.contains("class=\"game0\"") || text.contains("class='game0'"))
         {
-            return Ok(vec![parse_chess_results_single_game_html(&text, &normalized)?]);
+            return Ok(vec![parse_chess_results_single_game_html(
+                &text,
+                &normalized,
+            )?]);
         }
     }
     let unpacked = unpack_pgn_or_zip(&raw)?;
@@ -4695,22 +4731,26 @@ pub fn build_league_roster_index(
             (
                 game.white().trim(),
                 wc.as_deref(),
-                game.header("WhiteElo").and_then(|e| e.trim().parse::<u16>().ok()),
+                game.header("WhiteElo")
+                    .and_then(|e| e.trim().parse::<u16>().ok()),
             ),
             (
                 game.black().trim(),
                 bc.as_deref(),
-                game.header("BlackElo").and_then(|e| e.trim().parse::<u16>().ok()),
+                game.header("BlackElo")
+                    .and_then(|e| e.trim().parse::<u16>().ok()),
             ),
         ];
         for (pname, club_opt, elo_opt) in sides {
             if !pname.is_empty() && pname != "?" {
-                let acc = player_map.entry(pname.to_string()).or_insert_with(|| PlayerAcc {
-                    clubs: BTreeMap::new(),
-                    games: 0,
-                    elo: None,
-                    rounds: BTreeSet::new(),
-                });
+                let acc = player_map
+                    .entry(pname.to_string())
+                    .or_insert_with(|| PlayerAcc {
+                        clubs: BTreeMap::new(),
+                        games: 0,
+                        elo: None,
+                        rounds: BTreeSet::new(),
+                    });
                 acc.games += 1;
                 if let Some(c) = club_opt {
                     *acc.clubs.entry(c.to_string()).or_insert(0) += 1;
@@ -4977,12 +5017,7 @@ pub struct LeagueTreeNode {
 impl LeagueTreeNode {
     #[must_use]
     pub fn leaf_count(&self) -> usize {
-        self.leaves.len()
-            + self
-                .children
-                .iter()
-                .map(Self::leaf_count)
-                .sum::<usize>()
+        self.leaves.len() + self.children.iter().map(Self::leaf_count).sum::<usize>()
     }
 
     #[must_use]
@@ -5023,11 +5058,10 @@ impl LeagueTreeNode {
     }
 
     fn filter_node(&self, terms: &[String], ancestor_matched: bool) -> Option<Self> {
-        let branch_matches = ancestor_matched
-            || {
-                let hay = self.label.to_lowercase();
-                terms.iter().all(|t| hay.contains(t))
-            };
+        let branch_matches = ancestor_matched || {
+            let hay = self.label.to_lowercase();
+            terms.iter().all(|t| hay.contains(t))
+        };
         let children: Vec<Self> = self
             .children
             .iter()
@@ -5244,7 +5278,19 @@ fn split_sibling_stem(label: &str) -> Option<String> {
                 .to_ascii_lowercase();
             if matches!(
                 prev.as_str(),
-                "gruppe" | "gr" | "group" | "groupe" | "grp" | "staffel" | "pool" | "zone" | "div" | "division" | "series" | "serie" | "poule"
+                "gruppe"
+                    | "gr"
+                    | "group"
+                    | "groupe"
+                    | "grp"
+                    | "staffel"
+                    | "pool"
+                    | "zone"
+                    | "div"
+                    | "division"
+                    | "series"
+                    | "serie"
+                    | "poule"
             ) {
                 let stem = words[..words.len() - 2].join(" ");
                 if !stem.is_empty() {
@@ -5293,7 +5339,9 @@ fn collapse_sibling_stems(node: &mut LeagueTreeNode) {
                 .find(|c| c.label.eq_ignore_ascii_case(&stem))
             {
                 existing.leaves.extend(group);
-                existing.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+                existing
+                    .leaves
+                    .sort_by(|a, b| natural_cmp(&a.label, &b.label));
             } else {
                 node.children.push(LeagueTreeNode {
                     id: child_id,
@@ -5309,8 +5357,11 @@ fn collapse_sibling_stems(node: &mut LeagueTreeNode) {
     }
     ungrouped.sort_by(|a, b| natural_cmp(&a.label, &b.label));
     node.leaves = ungrouped;
-    node.children
-        .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+    node.children.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| natural_cmp(&a.label, &b.label))
+    });
 }
 
 fn promote_singleton_children(node: &mut LeagueTreeNode) {
@@ -5320,15 +5371,18 @@ fn promote_singleton_children(node: &mut LeagueTreeNode) {
     let mut kept = Vec::with_capacity(node.children.len());
     for mut child in std::mem::take(&mut node.children) {
         if child.children.is_empty() && child.leaves.len() == 1 {
-            node.leaves.extend(child.leaves.drain(..));
+            node.leaves.append(&mut child.leaves);
         } else {
             kept.push(child);
         }
     }
     node.children = kept;
     node.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
-    node.children
-        .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+    node.children.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| natural_cmp(&a.label, &b.label))
+    });
 }
 
 /// Build the clean, hierarchical LigaManager Bayern tree:
@@ -5338,8 +5392,13 @@ fn promote_singleton_children(node: &mut LeagueTreeNode) {
 #[must_use]
 pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNode> {
     let mut bsb_by_tier: BTreeMap<(i32, String), Vec<LigaManagerLeague>> = BTreeMap::new();
-    let mut bezirke: BTreeMap<u32, (String, BTreeMap<Option<u32>, (String, Vec<LigaManagerLeague>)>)> =
-        BTreeMap::new();
+    let mut bezirke: BTreeMap<
+        u32,
+        (
+            String,
+            BTreeMap<Option<u32>, (String, Vec<LigaManagerLeague>)>,
+        ),
+    > = BTreeMap::new();
     let mut uncoded_districts: BTreeMap<String, Vec<LigaManagerLeague>> = BTreeMap::new();
 
     for l in leagues {
@@ -5365,7 +5424,11 @@ pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNo
                 if code == bezirk_code && !clean_district.is_empty() {
                     entry.0 = clean_district.clone();
                 }
-                let sub_key = if code == bezirk_code { None } else { Some(code) };
+                let sub_key = if code == bezirk_code {
+                    None
+                } else {
+                    Some(code)
+                };
                 let sub_label = if code == bezirk_code {
                     "Bezirksebene".to_string()
                 } else {
@@ -5374,7 +5437,10 @@ pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNo
                         .unwrap_or(&clean_district)
                         .to_string()
                 };
-                let sub = entry.1.entry(sub_key).or_insert_with(|| (sub_label, Vec::new()));
+                let sub = entry
+                    .1
+                    .entry(sub_key)
+                    .or_insert_with(|| (sub_label, Vec::new()));
                 sub.1.push(l.clone());
             }
             _ => {
@@ -5447,11 +5513,7 @@ pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNo
                 }
             } else {
                 let mut k_node = LeagueTreeNode {
-                    id: format!(
-                        "lm-kreis:{}:{}",
-                        b_code,
-                        sub_code_opt.unwrap_or(0)
-                    ),
+                    id: format!("lm-kreis:{}:{}", b_code, sub_code_opt.unwrap_or(0)),
                     label: format!("Kreis {sub_label}"),
                     priority: 80 + sub_code_opt.unwrap_or(0) as i32,
                     children: Vec::new(),
@@ -5461,10 +5523,14 @@ pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNo
                 bezirk_node.children.push(k_node);
             }
         }
+        bezirk_node.children.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| natural_cmp(&a.label, &b.label))
+        });
         bezirk_node
-            .children
-            .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
-        bezirk_node.leaves.sort_by(|a, b| natural_cmp(&a.label, &b.label));
+            .leaves
+            .sort_by(|a, b| natural_cmp(&a.label, &b.label));
         roots.push(bezirk_node);
     }
 
@@ -5480,7 +5546,11 @@ pub fn build_ligamanager_tree(leagues: &[LigaManagerLeague]) -> Vec<LeagueTreeNo
         roots.push(node);
     }
 
-    roots.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+    roots.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| natural_cmp(&a.label, &b.label))
+    });
     roots
 }
 
@@ -5543,16 +5613,14 @@ fn aut_bundesland_and_tier(title: &str) -> (Option<(&'static str, i32)>, (&'stat
     let norm = deunicode::deunicode(title).to_ascii_lowercase();
 
     // National Austrian leagues check first
-    if norm.contains("1. bundesliga") || norm.contains("1.bundesliga") {
-        if !norm.contains("frauen") && !norm.contains("damen") {
+    if (norm.contains("1. bundesliga") || norm.contains("1.bundesliga"))
+        && !norm.contains("frauen") && !norm.contains("damen") {
             return (None, ("1. Bundesliga", 5));
         }
-    }
-    if norm.contains("2. bundesliga") || norm.contains("2.bundesliga") {
-        if !norm.contains("frauen") && !norm.contains("damen") {
+    if (norm.contains("2. bundesliga") || norm.contains("2.bundesliga"))
+        && !norm.contains("frauen") && !norm.contains("damen") {
             return (None, ("2. Bundesliga", 10));
         }
-    }
     if (norm.contains("frauen") || norm.contains("damen")) && norm.contains("bundesliga") {
         return (None, ("Frauenbundesliga", 15));
     }
@@ -5747,7 +5815,10 @@ fn generic_tier_for_country(fed: &str, title: &str) -> (&'static str, i32) {
     {
         return ("Youth & Junior", 45);
     }
-    if norm.contains("cup") || norm.contains("pokal") || norm.contains("copa") || norm.contains("coupe")
+    if norm.contains("cup")
+        || norm.contains("pokal")
+        || norm.contains("copa")
+        || norm.contains("coupe")
     {
         return ("Cup", 55);
     }
@@ -5859,7 +5930,11 @@ pub fn build_chess_results_tree(
             promote_singleton_children(&mut land_node);
             roots.push(land_node);
         }
-        roots.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| natural_cmp(&a.label, &b.label)));
+        roots.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| natural_cmp(&a.label, &b.label))
+        });
         return roots;
     }
 
@@ -6219,9 +6294,7 @@ mod provider_portal_tests {
     fn catalog_filters_regional_and_international_providers() {
         let all = filter_providers("");
         assert_eq!(
-            all.iter()
-                .find(|p| p.country_code == "GER")
-                .map(|p| p.id),
+            all.iter().find(|p| p.country_code == "GER").map(|p| p.id),
             Some("dsb-ergebnisdienst"),
             "Germany should lead with national DSB Ergebnisdienst, not regional Bavaria"
         );
@@ -6275,8 +6348,14 @@ mod provider_portal_tests {
         assert!(past.matches_tournament("2023/10/14", "2024/03/22", "1. Bundesliga 2023/2024"));
         assert!(!past.matches_tournament("2025/10/14", "2026/03/22", "1. Bundesliga 2025/2026"));
 
-        assert_eq!(strip_season_from_title("1. BUNDESLIGA AUT 2026/2027"), "1. BUNDESLIGA AUT");
-        assert_eq!(strip_season_from_title("Oberliga Saison 2025/26"), "Oberliga");
+        assert_eq!(
+            strip_season_from_title("1. BUNDESLIGA AUT 2026/2027"),
+            "1. BUNDESLIGA AUT"
+        );
+        assert_eq!(
+            strip_season_from_title("Oberliga Saison 2025/26"),
+            "Oberliga"
+        );
         assert_eq!(
             LeagueSeason::from_storage_key(&LeagueSeason::Split(2024).storage_key()),
             LeagueSeason::Split(2024)
@@ -6292,7 +6371,9 @@ mod provider_portal_tests {
             last_update: "1d".to_string(),
             start_date: "2025/10/01".to_string(),
             end_date: "2026/04/01".to_string(),
-            bulk_pgn_url: format!("brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr={tnr}"),
+            bulk_pgn_url: format!(
+                "brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr={tnr}"
+            ),
         };
         let items = vec![
             cr_item("1", "1. Bundesliga AUT 2025/2026"),
@@ -6317,7 +6398,11 @@ mod provider_portal_tests {
         assert_eq!(bl2.leaf_count(), 3);
 
         let wien = tree.iter().find(|n| n.label == "Wien").unwrap();
-        let ll = wien.children.iter().find(|n| n.label == "Landesliga").unwrap();
+        let ll = wien
+            .children
+            .iter()
+            .find(|n| n.label == "Landesliga")
+            .unwrap();
         assert_eq!(ll.leaves.len(), 2);
         let mut branch_ids = Vec::new();
         wien.collect_branch_ids(&mut branch_ids);
@@ -6348,11 +6433,21 @@ mod provider_portal_tests {
             },
         ];
         let tree = build_ligamanager_tree(&lm_items);
-        let oberliga = tree.iter().find(|n| n.label == "Oberliga").expect("clean Oberliga node");
+        let oberliga = tree
+            .iter()
+            .find(|n| n.label == "Oberliga")
+            .expect("clean Oberliga node");
         assert_eq!(oberliga.leaves[0].label, "Oberliga");
         assert!(!tree.iter().any(|n| n.label.contains("200")));
-        let mfr = tree.iter().find(|n| n.label == "Mittelfranken").expect("clean Mittelfranken");
-        assert!(mfr.children.iter().any(|c| c.label.contains("Mittelfranken-Nord")));
+        let mfr = tree
+            .iter()
+            .find(|n| n.label == "Mittelfranken")
+            .expect("clean Mittelfranken");
+        assert!(
+            mfr.children
+                .iter()
+                .any(|c| c.label.contains("Mittelfranken-Nord"))
+        );
         let by_club = LeagueTreeNode::filter_tree(&tree, "Erlangen");
         assert_eq!(by_club.len(), 1);
         assert_eq!(by_club[0].label, "Oberliga");
@@ -6367,7 +6462,9 @@ mod provider_portal_tests {
             last_update: String::new(),
             start_date: "2025/10/01".to_string(),
             end_date: "2026/05/01".to_string(),
-            bulk_pgn_url: format!("brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr={tnr}"),
+            bulk_pgn_url: format!(
+                "brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr={tnr}"
+            ),
         };
         let sui = build_chess_results_tree(
             "SUI",
@@ -6429,7 +6526,10 @@ mod provider_portal_tests {
 
         assert_eq!(
             parse_cr_default_query(Some("AUT:team")),
-            ("AUT".to_string(), ChessResultsTournamentType::TeamRoundRobin)
+            (
+                "AUT".to_string(),
+                ChessResultsTournamentType::TeamRoundRobin
+            )
         );
         assert_eq!(
             parse_cr_default_query(Some("-:all")),
@@ -6581,9 +6681,11 @@ mod provider_portal_tests {
             Some("abc123&xyz")
         );
         let (fields, btn_val) = collect_chess_results_form_inputs(html);
-        assert!(fields
-            .iter()
-            .any(|(k, v)| k == "ctl00$P1$txt_dbkey" && v == "1410724"));
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "ctl00$P1$txt_dbkey" && v == "1410724")
+        );
         assert_eq!(btn_val.as_deref(), Some("Download as PGN-File"));
 
         let links = collect_chess_results_page_links(
@@ -6625,7 +6727,11 @@ mod provider_portal_tests {
             "https://s1.chess-results.com/PartieSuche.aspx?art=36&id=6716323&lan=1",
             "s1.chess-results.com",
         );
-        assert_eq!(links.len(), 1, "expected 1 deduped game link, got {links:?}");
+        assert_eq!(
+            links.len(),
+            1,
+            "expected 1 deduped game link, got {links:?}"
+        );
         assert!(links[0].title.contains("Fedorovsky, Michael"));
         assert!(links[0].title.contains("Hinterreiter, Markus"));
         assert!(!links[0].pgn_url.contains("fsize="));
@@ -6658,7 +6764,11 @@ mod provider_portal_tests {
             rd5_links[0].pgn_url,
             "brett-cr-post:https://s1.chess-results.com/PartieSuche.aspx?lan=1&art=4&tnr=1410724"
         );
-        assert!(rd5_links[0].title.contains("2. BUNDESLIGA WEST AUT 2026/2027"));
+        assert!(
+            rd5_links[0]
+                .title
+                .contains("2. BUNDESLIGA WEST AUT 2026/2027")
+        );
 
         let html_art0 = r#"
             <h2>2. BUNDESLIGA WEST AUT 2026/2027</h2>
@@ -6722,12 +6832,18 @@ mod provider_portal_tests {
         assert_eq!(roster.rounds, vec![1, 3, 5]);
         assert_eq!(roster.players.len(), 3);
         assert_eq!(roster.clubs.len(), 3);
-        let doe = roster.players.iter().find(|p| p.name == "Doe, Jane").unwrap();
+        let doe = roster
+            .players
+            .iter()
+            .find(|p| p.name == "Doe, Jane")
+            .unwrap();
         assert_eq!(doe.elo, Some(2320));
         assert_eq!(doe.rounds, vec![1, 3]);
 
         assert_eq!(
-            parse_round_spec("1-3, 5, 6").into_iter().collect::<Vec<_>>(),
+            parse_round_spec("1-3, 5, 6")
+                .into_iter()
+                .collect::<Vec<_>>(),
             vec![1, 2, 3, 5, 6]
         );
 
@@ -6772,18 +6888,23 @@ mod provider_portal_tests {
                 .iter()
                 .find(|p| p.id == expected)
                 .unwrap_or_else(|| panic!("missing provider {expected}"));
-            assert!(!p.country_name.is_empty(), "empty country_name on {expected}");
+            assert!(
+                !p.country_name.is_empty(),
+                "empty country_name on {expected}"
+            );
         }
     }
 
     #[test]
     #[ignore = "live network smoke test"]
     fn live_chess_results_single_game_6716323() {
-        let links =
-            fetch_portal_pgn_links("https://s1.chess-results.com/PartieSuche.aspx?art=36&id=6716323")
-                .expect("fetch id=6716323");
+        let links = fetch_portal_pgn_links(
+            "https://s1.chess-results.com/PartieSuche.aspx?art=36&id=6716323",
+        )
+        .expect("fetch id=6716323");
         assert_eq!(links.len(), 1, "expected 1 deduped link, got {links:?}");
-        let (total, games) = download_and_parse_league_pgn(&links[0].pgn_url, "").expect("parse game");
+        let (total, games) =
+            download_and_parse_league_pgn(&links[0].pgn_url, "").expect("parse game");
         assert_eq!(total, 1);
         assert_eq!(games.len(), 1);
         let g = &games[0];
@@ -6810,14 +6931,22 @@ mod provider_portal_tests {
             "https://s1.chess-results.com/tnr1410724.aspx?lan=1&art=3&rd=5&SNode=S0",
         )
         .expect("fetch rd=5");
-        assert_eq!(rd5.len(), 1, "expected single bulk link on rd=5, got {rd5:?}");
+        assert_eq!(
+            rd5.len(),
+            1,
+            "expected single bulk link on rd=5, got {rd5:?}"
+        );
         assert_eq!(rd5[0].initial_round, Some(5));
 
         let art0 = fetch_portal_pgn_links(
             "https://s3.chess-results.com/tnr1410724.aspx?lan=1&art=0&SNode=S0",
         )
         .expect("fetch art=0");
-        assert_eq!(art0.len(), 1, "expected single bulk link on art=0, got {art0:?}");
+        assert_eq!(
+            art0.len(),
+            1,
+            "expected single bulk link on art=0, got {art0:?}"
+        );
         assert_eq!(art0[0].initial_round, None);
 
         let roster = fetch_league_roster_index(&art0[0].pgn_url, &art0[0].title)
@@ -6829,8 +6958,16 @@ mod provider_portal_tests {
             roster.clubs.len(),
             roster.rounds
         );
-        assert!(roster.games.len() >= 100, "got {} games", roster.games.len());
-        assert!(roster.players.len() >= 50, "got {} players", roster.players.len());
+        assert!(
+            roster.games.len() >= 100,
+            "got {} games",
+            roster.games.len()
+        );
+        assert!(
+            roster.players.len() >= 50,
+            "got {} players",
+            roster.players.len()
+        );
         assert!(roster.clubs.len() >= 8, "got {} clubs", roster.clubs.len());
         assert!(
             roster
@@ -6861,14 +6998,23 @@ mod provider_portal_tests {
         assert!(!lm_dir.leagues.is_empty());
         let first_lm = &lm_dir.leagues[0];
         let dl = fetch_ligamanager_downloads(&first_lm.path_prefix).expect("LM downloads");
-        println!("LM first league: {} (all={:?}, rounds={})", dl.title, dl.all_pgn_url, dl.rounds.len());
+        println!(
+            "LM first league: {} (all={:?}, rounds={})",
+            dl.title,
+            dl.all_pgn_url,
+            dl.rounds.len()
+        );
         let lm_url = dl
             .all_pgn_url
             .clone()
             .or_else(|| dl.rounds.first().map(|r| r.pgn_url.clone()))
             .expect("LM download URL");
         let lm_roster = fetch_league_roster_index(&lm_url, &dl.title).expect("LM roster");
-        println!("LM roster: {} games, {} players", lm_roster.games.len(), lm_roster.players.len());
+        println!(
+            "LM roster: {} games, {} players",
+            lm_roster.games.len(),
+            lm_roster.players.len()
+        );
         assert!(!lm_roster.games.is_empty());
 
         let dsb_dir = fetch_dsb_directory("").expect("DSB directory");
@@ -6877,8 +7023,13 @@ mod provider_portal_tests {
         let dsb_pgn = fetch_dsb_league_pgn("", "bl").expect("DSB Bundesliga PGN");
         println!("DSB bl PGN: {}", dsb_pgn.pgn_url);
         assert!(dsb_pgn.pgn_url.contains(".pgn"));
-        let dsb_roster = fetch_league_roster_index(&dsb_pgn.pgn_url, &dsb_pgn.league_name).expect("DSB bl roster");
-        println!("DSB bl roster: {} games, {} clubs", dsb_roster.games.len(), dsb_roster.clubs.len());
+        let dsb_roster = fetch_league_roster_index(&dsb_pgn.pgn_url, &dsb_pgn.league_name)
+            .expect("DSB bl roster");
+        println!(
+            "DSB bl roster: {} games, {} clubs",
+            dsb_roster.games.len(),
+            dsb_roster.clubs.len()
+        );
         assert!(!dsb_roster.games.is_empty());
 
         let broadcasts = fetch_lichess_broadcasts(10, None).expect("Lichess broadcasts");
@@ -6891,8 +7042,13 @@ mod provider_portal_tests {
             .find(|r| r.finished || r.ongoing)
             .map(|r| r.pgn_url.as_str())
             .unwrap_or(first_tour.all_pgn_url.as_str());
-        let (bc_total, bc_games) = download_and_parse_league_pgn(tour_url, "").expect("Lichess broadcast PGN");
-        println!("Lichess broadcast '{}': {} games parsed", first_tour.name, bc_games.len());
+        let (bc_total, bc_games) =
+            download_and_parse_league_pgn(tour_url, "").expect("Lichess broadcast PGN");
+        println!(
+            "Lichess broadcast '{}': {} games parsed",
+            first_tour.name,
+            bc_games.len()
+        );
         assert!(bc_total > 0);
 
         let aut_leagues = fetch_chess_results_tournaments(
@@ -6903,12 +7059,14 @@ mod provider_portal_tests {
             "0",
         )
         .expect("AUT Chess-Results team leagues");
-        println!("Chess-Results AUT team leagues with PGN: {}", aut_leagues.len());
+        println!(
+            "Chess-Results AUT team leagues with PGN: {}",
+            aut_leagues.len()
+        );
         assert!(!aut_leagues.is_empty());
         if let Some(first_aut) = aut_leagues.first() {
-            let aut_roster =
-                fetch_league_roster_index(&first_aut.bulk_pgn_url, &first_aut.title)
-                    .expect("AUT Chess-Results roster");
+            let aut_roster = fetch_league_roster_index(&first_aut.bulk_pgn_url, &first_aut.title)
+                .expect("AUT Chess-Results roster");
             println!(
                 "AUT '{}': {} games",
                 first_aut.title,
@@ -6925,12 +7083,17 @@ mod provider_portal_tests {
         println!("4NCL UK links: {} (first: {})", uk.len(), uk[0].pgn_url);
         assert!(!uk.is_empty());
 
-        let mentor = fetch_portal_pgn_links("https://www.pgnmentor.com/files.html").expect("PGN Mentor");
+        let mentor =
+            fetch_portal_pgn_links("https://www.pgnmentor.com/files.html").expect("PGN Mentor");
         println!("PGN Mentor links: {}", mentor.len());
         assert!(mentor.len() >= 100);
         if let Some(sample_zip) = mentor.iter().find(|l| l.pgn_url.ends_with(".zip")) {
-            let (m_total, _) = download_and_parse_league_pgn(&sample_zip.pgn_url, "").expect("PGN Mentor zip");
-            println!("PGN Mentor sample '{}': {} games", sample_zip.title, m_total);
+            let (m_total, _) =
+                download_and_parse_league_pgn(&sample_zip.pgn_url, "").expect("PGN Mentor zip");
+            println!(
+                "PGN Mentor sample '{}': {} games",
+                sample_zip.title, m_total
+            );
             assert!(m_total > 0);
         }
     }
@@ -6970,7 +7133,10 @@ mod provider_portal_tests {
         let games = parse_pgn(game_str.as_bytes()).unwrap();
         assert_eq!(
             extract_game_clubs(&games[0]),
-            (Some("SK Dessau 93".to_string()), Some("SG 1871 Löberitz".to_string()))
+            (
+                Some("SK Dessau 93".to_string()),
+                Some("SG 1871 Löberitz".to_string())
+            )
         );
         assert_eq!(
             extract_game_clubs(&games[1]),
@@ -7063,7 +7229,11 @@ mod provider_portal_tests {
             <a href="https://www.4ncl.co.uk/replay/2526/otb/div1.htm">Div 1</a>
         </body></html>"#;
         let links = parse_4ncl_pgn_archive(html, "https://4ncl.co.uk/pgn-replay.htm");
-        assert!(links.iter().any(|l| l.title.contains("All Divisions (2026/27)")));
+        assert!(
+            links
+                .iter()
+                .any(|l| l.title.contains("All Divisions (2026/27)"))
+        );
         assert!(links.iter().any(|l| {
             l.pgn_url == "brett-4ncl-div:https://www.4ncl.co.uk/pgn/2627/otb/4NCLotb2627all.pgn#4NCL Division One"
         }));
@@ -7073,10 +7243,12 @@ mod provider_portal_tests {
 
         let tree_25 = build_portal_tree_for_season(&links, LeagueSeason::Split(2025));
         assert_eq!(tree_25.len(), 1);
-        assert!(tree_25[0]
-            .leaves
-            .iter()
-            .all(|l| l.full_title.contains("2025/26")));
+        assert!(
+            tree_25[0]
+                .leaves
+                .iter()
+                .all(|l| l.full_title.contains("2025/26"))
+        );
     }
 
     #[test]
@@ -7104,9 +7276,14 @@ mod provider_portal_tests {
         assert!(!dsb_dir.leagues.is_empty());
         let dsb_pgn = fetch_dsb_league_pgn("", "olob").expect("DSB olob");
         assert_eq!(dsb_pgn.league_name, "2. Oberliga Ost A");
-        let dsb_games = download_raw_league_games_cached(&dsb_pgn.pgn_url, None, true).expect("DSB PGN");
+        let dsb_games =
+            download_raw_league_games_cached(&dsb_pgn.pgn_url, None, true).expect("DSB PGN");
         assert!(!dsb_games.is_empty());
-        println!("VERIFIED DSB olob: {} ({} games)", dsb_pgn.league_name, dsb_games.len());
+        println!(
+            "VERIFIED DSB olob: {} ({} games)",
+            dsb_pgn.league_name,
+            dsb_games.len()
+        );
 
         // 2. Germany LigaManager Bayern
         let lm_dir = fetch_ligamanager_directory(None).expect("LM directory");
@@ -7122,13 +7299,19 @@ mod provider_portal_tests {
         println!("VERIFIED LigaManager Oberliga: {} games", lm_games.len());
 
         // 3. UK 4NCL archive + Division 1 filter
-        let ncl = fetch_portal_pgn_links("https://4ncl.co.uk/pgn-replay.htm").expect("4NCL archive");
-        assert!(ncl.len() >= 6, "expected >= 6 4NCL season/division links, got {}", ncl.len());
+        let ncl =
+            fetch_portal_pgn_links("https://4ncl.co.uk/pgn-replay.htm").expect("4NCL archive");
+        assert!(
+            ncl.len() >= 6,
+            "expected >= 6 4NCL season/division links, got {}",
+            ncl.len()
+        );
         let div1 = ncl
             .iter()
             .find(|l| l.title.contains("Division 1") && l.source_label == "2026/27")
             .expect("4NCL Div 1 2026/27");
-        let div1_games = download_raw_league_games_cached(&div1.pgn_url, None, true).expect("4NCL Div 1 PGN");
+        let div1_games =
+            download_raw_league_games_cached(&div1.pgn_url, None, true).expect("4NCL Div 1 PGN");
         assert!(!div1_games.is_empty());
         println!("VERIFIED 4NCL Div 1 (2026/27): {} games", div1_games.len());
 
@@ -7141,15 +7324,23 @@ mod provider_portal_tests {
             let tours = fetch_lichess_broadcasts(30, Some(q)).unwrap_or_else(|e| {
                 panic!("Lichess broadcast '{}' ({q}) failed: {e}", p.id);
             });
-            assert!(!tours.is_empty(), "Lichess broadcast '{}' ({q}) returned 0 tours", p.id);
-            println!("VERIFIED Lichess '{}': {} tours (first: {})", p.id, tours.len(), tours[0].name);
+            assert!(
+                !tours.is_empty(),
+                "Lichess broadcast '{}' ({q}) returned 0 tours",
+                p.id
+            );
+            println!(
+                "VERIFIED Lichess '{}': {} tours (first: {})",
+                p.id,
+                tours.len(),
+                tours[0].name
+            );
         }
 
         // 5. Chess-Results country portals (spot-check every region)
-        for p in PROVIDER_CATALOG
-            .iter()
-            .filter(|p| p.kind == ProviderKind::ChessResultsFederation && !p.country_code.is_empty())
-        {
+        for p in PROVIDER_CATALOG.iter().filter(|p| {
+            p.kind == ProviderKind::ChessResultsFederation && !p.country_code.is_empty()
+        }) {
             let (fed, ttype) = parse_cr_default_query(p.default_query);
             let list = fetch_chess_results_tournaments_for_season(
                 &fed,
@@ -7331,15 +7522,30 @@ mod provider_portal_tests {
             assert_eq!(p.clubs.len(), 1, "{} had {:?}", p.name, p.clubs);
         }
         assert_eq!(
-            roster.players.iter().find(|p| p.name == "A1").unwrap().clubs,
+            roster
+                .players
+                .iter()
+                .find(|p| p.name == "A1")
+                .unwrap()
+                .clubs,
             vec!["Team A"]
         );
         assert_eq!(
-            roster.players.iter().find(|p| p.name == "A2").unwrap().clubs,
+            roster
+                .players
+                .iter()
+                .find(|p| p.name == "A2")
+                .unwrap()
+                .clubs,
             vec!["Team A"]
         );
         assert_eq!(
-            roster.players.iter().find(|p| p.name == "B2").unwrap().clubs,
+            roster
+                .players
+                .iter()
+                .find(|p| p.name == "B2")
+                .unwrap()
+                .clubs,
             vec!["Team B"]
         );
     }
