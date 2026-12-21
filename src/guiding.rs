@@ -94,7 +94,12 @@ impl GuidingTextDocument {
 /// navigation sidebar (`id="content1"`) alongside `id="ContentArea"` or `id="content2"`.
 fn extract_main_content(html: &str) -> &str {
     let lower = html.to_ascii_lowercase();
-    for id_needle in ["id=\"contentarea\"", "id='contentarea'", "id=\"content2\"", "id='content2'"] {
+    for id_needle in [
+        "id=\"contentarea\"",
+        "id='contentarea'",
+        "id=\"content2\"",
+        "id='content2'",
+    ] {
         if let Some(pos) = lower.find(id_needle)
             && let Some(tag_open) = lower[..pos].rfind("<div")
             && let Some(gt_rel) = lower[pos..].find('>')
@@ -813,9 +818,7 @@ pub(crate) fn decode_entities(raw: &str) -> String {
                 .strip_prefix("#x")
                 .or_else(|| entity.strip_prefix("#X"))
             {
-                u32::from_str_radix(hex, 16)
-                    .ok()
-                    .and_then(char::from_u32)
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
             } else if let Some(dec) = entity.strip_prefix('#') {
                 dec.parse::<u32>().ok().and_then(char::from_u32)
             } else {
@@ -952,9 +955,9 @@ mod tests {
         let doc = parse_guiding_html(html);
         assert!(
             doc.blocks.iter().all(|b| match b {
-                GuidingBlock::Paragraph(spans) => spans
-                    .iter()
-                    .all(|s| !span_text(s).contains("font-family") && !span_text(s).contains("Meta Title")),
+                GuidingBlock::Paragraph(spans) =>
+                    spans.iter().all(|s| !span_text(s).contains("font-family")
+                        && !span_text(s).contains("Meta Title")),
                 GuidingBlock::Heading(h) => !h.contains("font-family"),
                 _ => true,
             }),
@@ -990,17 +993,16 @@ mod tests {
             .blocks
             .iter()
             .find_map(|b| match b {
-                GuidingBlock::Paragraph(spans) => Some(
-                    spans
-                        .iter()
-                        .map(span_text)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
+                GuidingBlock::Paragraph(spans) => {
+                    Some(spans.iter().map(span_text).collect::<Vec<_>>().join(" "))
+                }
                 _ => None,
             })
             .expect("paragraph present");
-        assert!(p_text.contains("İstanbul & Österreich ½ š ♔"), "got {p_text}");
+        assert!(
+            p_text.contains("İstanbul & Österreich ½ š ♔"),
+            "got {p_text}"
+        );
 
         let table = doc
             .blocks
@@ -1053,7 +1055,10 @@ mod tests {
 "#;
         let doc = parse_guiding_html(html);
         let debug = format!("{:?}", doc.blocks);
-        assert!(!debug.contains("Sidebar Tournament"), "sidebar leaked: {debug}");
+        assert!(
+            !debug.contains("Sidebar Tournament"),
+            "sidebar leaked: {debug}"
+        );
         assert!(
             !doc.blocks
                 .iter()

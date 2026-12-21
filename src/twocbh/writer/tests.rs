@@ -699,11 +699,17 @@ fn sidecar_game_uses_native_move_frame_checksum() {
 fn append_games_to_2cbh_merges_and_rebuilds_accelerator() {
     let dir = TempDir::new();
     let path = dir.path().join("target.2cbh");
-    let g1 = parse_one("[White \"Alpha\"]\n[Black \"Beta\"]\n[Date \"2026.01.01\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0");
-    let g2 = parse_one("[White \"Gamma\"]\n[Black \"Delta\"]\n[Date \"2026.01.02\"]\n[Result \"0-1\"]\n\n1. d4 d5 2. c4 e6 0-1");
+    let g1 = parse_one(
+        "[White \"Alpha\"]\n[Black \"Beta\"]\n[Date \"2026.01.01\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0",
+    );
+    let g2 = parse_one(
+        "[White \"Gamma\"]\n[Black \"Delta\"]\n[Date \"2026.01.02\"]\n[Result \"0-1\"]\n\n1. d4 d5 2. c4 e6 0-1",
+    );
     write_database(&path, [Ok(g1.clone()), Ok(g2)]).unwrap();
 
-    let g3 = parse_one("[White \"Epsilon\"]\n[Black \"Zeta\"]\n[Date \"2026.01.03\"]\n[Result \"1/2-1/2\"]\n\n1. c4 e5 2. Nc3 Nf6 1/2-1/2");
+    let g3 = parse_one(
+        "[White \"Epsilon\"]\n[Black \"Zeta\"]\n[Date \"2026.01.03\"]\n[Result \"1/2-1/2\"]\n\n1. c4 e5 2. Nc3 Nf6 1/2-1/2",
+    );
     let report = super::append_games_to_2cbh(&path, &[g1, g3]).unwrap();
     assert_eq!(report.games, 1);
 

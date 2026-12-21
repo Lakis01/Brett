@@ -338,10 +338,11 @@ pub fn draw_with_style(
             {
                 let mut r = square_rect(sq).shrink(cell * 0.04);
                 if let Some(anim) = &st.animation
-                    && let Some(oldsq) = anim.animated.get(&sq) {
-                        let oldr = square_rect(*oldsq).shrink(cell * 0.04);
-                        r = mix_rects_for_anim(anim.progress(), oldr, r);
-                    }
+                    && let Some(oldsq) = anim.animated.get(&sq)
+                {
+                    let oldr = square_rect(*oldsq).shrink(cell * 0.04);
+                    r = mix_rects_for_anim(anim.progress(), oldr, r);
+                }
                 painter.image(
                     texture.id(),
                     r,
@@ -584,7 +585,8 @@ pub(crate) fn is_dark(sq: Square) -> bool {
 fn contrast_text_for_style(dark_square: bool, style: BoardStyle) -> Color32 {
     let bg = if dark_square { style.dark } else { style.light };
     let other = if dark_square { style.light } else { style.dark };
-    let lum = |c: Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
+    let lum =
+        |c: Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
     if (lum(bg) - lum(other)).abs() >= 45.0 {
         other
     } else if lum(bg) >= 128.0 {

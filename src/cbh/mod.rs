@@ -455,8 +455,9 @@ impl CbhLibrary {
         let mut file = File::open(&self.cbh_path)
             .with_context(|| format!("opening {}", self.cbh_path.display()))?;
         let offset = u64::from(record_id) * RECORD_SIZE as u64;
-        file.seek(SeekFrom::Start(offset))
-            .with_context(|| format!("seeking record {record_id} in {}", self.cbh_path.display()))?;
+        file.seek(SeekFrom::Start(offset)).with_context(|| {
+            format!("seeking record {record_id} in {}", self.cbh_path.display())
+        })?;
         let mut record = [0u8; RECORD_SIZE];
         file.read_exact(&mut record)
             .with_context(|| format!("ChessBase text record {record_id} is truncated"))?;
@@ -500,7 +501,7 @@ impl CbhLibrary {
             .with_context(|| format!("ChessBase text record at {offset} is truncated"))?;
         let total_len =
             (u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & 0x7fff_ffff) as usize;
-        if head[4] != 3 || head[5] != 0 || total_len < 4 || total_len > MAX_MOVE_RECORD {
+        if head[4] != 3 || head[5] != 0 || !(4..=MAX_MOVE_RECORD).contains(&total_len) {
             bail!("ChessBase text record at {offset} is malformed");
         }
         let mut record_bytes = vec![0u8; 4 + total_len];
@@ -574,11 +575,17 @@ impl CbhLibrary {
                 let Ok(tournament_id) = self.text_tournament_id(id) else {
                     continue;
                 };
-                let title = entities.tournament_title(tournament_id).trim().to_lowercase();
+                let title = entities
+                    .tournament_title(tournament_id)
+                    .trim()
+                    .to_lowercase();
                 if title.is_empty() || title == "?" {
                     continue;
                 }
-                let place = entities.tournament_place(tournament_id).trim().to_lowercase();
+                let place = entities
+                    .tournament_place(tournament_id)
+                    .trim()
+                    .to_lowercase();
                 map.entry(title).or_default().push((place, id));
             }
             map
@@ -593,11 +600,10 @@ impl CbhLibrary {
             return None;
         }
         let candidates = self.text_event_map().get(&want_event)?;
-        if !want_site.is_empty() && want_site != "?" {
-            if let Some((_, id)) = candidates.iter().find(|(p, _)| p == &want_site) {
+        if !want_site.is_empty() && want_site != "?"
+            && let Some((_, id)) = candidates.iter().find(|(p, _)| p == &want_site) {
                 return Some(*id);
             }
-        }
         candidates.first().map(|(_, id)| *id)
     }
 }

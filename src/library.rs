@@ -156,7 +156,9 @@ pub mod medals {
         if trimmed.is_empty() {
             return 0;
         }
-        if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
             && let Ok(val) = u16::from_str_radix(hex.trim(), 16)
         {
             return val;
@@ -1490,7 +1492,8 @@ mod medals_and_delete_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("brett-medals-test-{}-{stamp}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("brett-medals-test-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         for ext in ["2cbh", "cbh", "si4", "pgn"] {
@@ -1519,7 +1522,10 @@ mod medals_and_delete_tests {
             drop(lib);
 
             let companions = database_companion_files_for_deletion(&path);
-            assert!(!companions.is_empty(), "expected companion files for .{ext}");
+            assert!(
+                !companions.is_empty(),
+                "expected companion files for .{ext}"
+            );
             for c in companions {
                 std::fs::remove_file(c).unwrap();
             }

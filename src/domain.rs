@@ -2043,9 +2043,10 @@ mod tests {
         assert_eq!(live.nodes[nc6_node].comment, "My analysis");
 
         // Later, live broadcasts that 2. Nf3 was actually played (DGT correction) with 2... Nc6 3. Bb5.
-        let fresh2 = parse_pgn(b"[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 {[%clk 1:28:10]} Nc6 3. Bb5 1-0")
-            .unwrap()
-            .remove(0);
+        let fresh2 =
+            parse_pgn(b"[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 {[%clk 1:28:10]} Nc6 3. Bb5 1-0")
+                .unwrap()
+                .remove(0);
         let tip2 = live.merge_live_mainline(&fresh2);
         assert_eq!(live.nodes[tip2].mv.as_ref().unwrap().san, "Bb5");
         assert_eq!(live.nodes[e5_node].children[0], nf3_node);

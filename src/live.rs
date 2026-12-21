@@ -282,7 +282,7 @@ pub fn parse_broadcast_tc_centis(tc: &str) -> Option<(u64, Option<u64>)> {
         .skip(1)
         .filter_map(|stage| time_control_number_and_unit(stage))
         .filter(|(_, unit)| *unit != TimeUnit::Minutes)
-        .last()
+        .next_back()
         .map(|(value, _)| value.saturating_mul(100));
     Some((initial_centis, increment_centis))
 }
@@ -312,8 +312,7 @@ pub fn parse_initial_time_centis(game: &Game) -> Option<u64> {
         && !tc.is_empty()
         && tc != "-"
         && tc != "?"
-    {
-        if let Some((base, unit)) = time_control_number_and_unit(time_control_base_component(tc))
+        && let Some((base, unit)) = time_control_number_and_unit(time_control_base_component(tc))
             && base > 0
         {
             let inc_secs = first_time_control_stage(tc)
@@ -341,7 +340,6 @@ pub fn parse_initial_time_centis(game: &Game) -> Option<u64> {
             };
             return Some(base_centis);
         }
-    }
     max_mainline_clock(game, Some(2))
 }
 
@@ -2685,9 +2683,10 @@ mod tests {
 
     #[test]
     fn parses_board_numbers_and_summarizes_round_time_controls() {
-        let g_round = parse_pgn(b"[Round \"7.14\"]\n[TimeControl \"90 min + 30 s/move\"]\n\n1. e4 *\n")
-            .unwrap()
-            .remove(0);
+        let g_round =
+            parse_pgn(b"[Round \"7.14\"]\n[TimeControl \"90 min + 30 s/move\"]\n\n1. e4 *\n")
+                .unwrap()
+                .remove(0);
         assert_eq!(parse_board_number(&g_round), Some(14));
 
         let g_board = parse_pgn(b"[Round \"3\"]\n[Board \"4\"]\n\n1. d4 *\n")
@@ -2695,9 +2694,7 @@ mod tests {
             .remove(0);
         assert_eq!(parse_board_number(&g_board), Some(4));
 
-        let g_plain = parse_pgn(b"[Round \"5\"]\n\n1. c4 *\n")
-            .unwrap()
-            .remove(0);
+        let g_plain = parse_pgn(b"[Round \"5\"]\n\n1. c4 *\n").unwrap().remove(0);
         assert_eq!(parse_board_number(&g_plain), None);
 
         let e1 = game_to_live_entry(

@@ -124,9 +124,8 @@ impl Crosstable {
                         }
                     }
                 }
-                (played_pairs * 4 < total_pairs * 3).then(|| {
-                    format!("Partial table · {played_pairs}/{total_pairs} pairings in DB")
-                })
+                (played_pairs * 4 < total_pairs * 3)
+                    .then(|| format!("Partial table · {played_pairs}/{total_pairs} pairings in DB"))
             }
             CrosstableKind::Swiss(sw) => {
                 let max_rounds = sw
@@ -135,9 +134,7 @@ impl Crosstable {
                     .map(|r| r.wins + r.draws + r.losses)
                     .max()
                     .unwrap_or(0);
-                (max_rounds < 3).then(|| {
-                    format!("Partial table · max {max_rounds} round(s) in DB")
-                })
+                (max_rounds < 3).then(|| format!("Partial table · max {max_rounds} round(s) in DB"))
             }
         }
     }

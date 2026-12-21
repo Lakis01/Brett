@@ -4009,11 +4009,10 @@ impl EndgameFilter {
                     return false;
                 }
             }
-            EndgamePreset::QueenVsThreeMinors => {
-                if minor_count(effective_b) != 3 {
+            EndgamePreset::QueenVsThreeMinors
+                if minor_count(effective_b) != 3 => {
                     return false;
                 }
-            }
             _ => {}
         }
         let a_pawns_mask = board.colored_pieces_mask(effective_a, Role::Pawn);

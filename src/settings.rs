@@ -2251,10 +2251,7 @@ impl DisplayPrefs {
             json!(self.review_preset.config_value()),
         );
         if let Some(ep) = self.review_engine_preset {
-            map.insert(
-                "review_engine_preset".to_string(),
-                json!(ep.config_value()),
-            );
+            map.insert("review_engine_preset".to_string(), json!(ep.config_value()));
         }
         map.insert(
             "review_show_estimated_elo".to_string(),
@@ -3391,7 +3388,8 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
         assert_eq!(bundle_parsed.leagues, prefs);
 
         // Old settings bundle JSON without `leagues` defaults cleanly.
-        let legacy = SettingsBundle::from_json(r#"{"version":1,"display":{"show_clocks":false}}"#).unwrap();
+        let legacy =
+            SettingsBundle::from_json(r#"{"version":1,"display":{"show_clocks":false}}"#).unwrap();
         assert_eq!(legacy.leagues, LeaguePrefs::default());
         assert!(!legacy.display.show_clocks);
     }

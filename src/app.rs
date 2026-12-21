@@ -4790,7 +4790,8 @@ impl App {
                                 .map(|s| s.to_string_lossy().to_string())
                                 .unwrap_or_else(|| "Repertoire".to_string());
                             let id = repertoire::unique_id_for_name(&name, &self.repertoires);
-                            let mut rep = Repertoire::new(id, name.clone(), self.repertoire_new_color);
+                            let mut rep =
+                                Repertoire::new(id, name.clone(), self.repertoire_new_color);
                             rep.set_game(&game);
                             let _ = repertoire::save_repertoire(&rep);
                             self.repertoires.push(rep);
@@ -4880,7 +4881,10 @@ impl App {
                         }
                     }
                 }
-                FileDialogTarget::SaveDatabaseAs { format, close_after } => {
+                FileDialogTarget::SaveDatabaseAs {
+                    format,
+                    close_after,
+                } => {
                     self.finish_save_database_as(format, close_after, path);
                 }
                 FileDialogTarget::SaveDatabaseNew {
@@ -4905,15 +4909,11 @@ impl App {
                 FileDialogTarget::ExportRepertoirePgn { name, pgn } => {
                     match std::fs::write(&path, pgn) {
                         Ok(()) => {
-                            self.repertoire_status = format!(
-                                "Exported '{}' to {}.",
-                                name,
-                                path.display()
-                            );
+                            self.repertoire_status =
+                                format!("Exported '{}' to {}.", name, path.display());
                         }
                         Err(err) => {
-                            self.repertoire_status =
-                                format!("Could not export PGN: {err:#}");
+                            self.repertoire_status = format!("Could not export PGN: {err:#}");
                         }
                     }
                 }
@@ -4929,8 +4929,7 @@ impl App {
                             );
                         }
                         Err(err) => {
-                            self.pos_search_status =
-                                format!("Could not export filters: {err:#}");
+                            self.pos_search_status = format!("Could not export filters: {err:#}");
                         }
                     }
                 }
@@ -4939,15 +4938,11 @@ impl App {
                         .and_then(|json| Ok(std::fs::write(&path, json)?))
                     {
                         Ok(()) => {
-                            self.pos_search_status = format!(
-                                "Exported filter '{}' to {}.",
-                                preset.name,
-                                path.display()
-                            );
+                            self.pos_search_status =
+                                format!("Exported filter '{}' to {}.", preset.name, path.display());
                         }
                         Err(err) => {
-                            self.pos_search_status =
-                                format!("Could not export filter: {err:#}");
+                            self.pos_search_status = format!("Could not export filter: {err:#}");
                         }
                     }
                 }
@@ -4955,14 +4950,10 @@ impl App {
                     if let Some(cache) = self.analysis_cache.clone() {
                         match cache.export_to(&path) {
                             Ok(()) => {
-                                self.status = format!(
-                                    "Cache exported to {}.",
-                                    path.display()
-                                );
+                                self.status = format!("Cache exported to {}.", path.display());
                             }
                             Err(err) => {
-                                self.status =
-                                    format!("Failed to export cache: {err:#}");
+                                self.status = format!("Failed to export cache: {err:#}");
                             }
                         }
                     }
@@ -4971,14 +4962,11 @@ impl App {
                     if let Some(cache) = self.analysis_cache.clone() {
                         match cache.export_to(&path) {
                             Ok(()) => {
-                                self.status = format!(
-                                    "Cache backup exported to {}.",
-                                    path.display()
-                                );
+                                self.status =
+                                    format!("Cache backup exported to {}.", path.display());
                             }
                             Err(err) => {
-                                self.status =
-                                    format!("Cache backup failed: {err:#}");
+                                self.status = format!("Cache backup failed: {err:#}");
                             }
                         }
                     }
@@ -4995,10 +4983,7 @@ impl App {
                     }
                 }
             },
-            Ok(FileDialogResult {
-                target,
-                path: None,
-            }) => {
+            Ok(FileDialogResult { target, path: None }) => {
                 self.open_into_new_shelf = false;
                 match target {
                     FileDialogTarget::SaveDatabaseNew { .. } => {
@@ -7193,12 +7178,7 @@ impl App {
         }
     }
 
-    fn start_pgn_save_mode(
-        &mut self,
-        mut path: PathBuf,
-        close_after: bool,
-        allow_in_place: bool,
-    ) {
+    fn start_pgn_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
         if self.session.is_empty() {
             self.status = "There are no games to save.".to_string();
             return;
@@ -7428,12 +7408,7 @@ impl App {
         }
     }
 
-    fn start_scid_save_mode(
-        &mut self,
-        mut path: PathBuf,
-        close_after: bool,
-        allow_in_place: bool,
-    ) {
+    fn start_scid_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
         if self.session.is_empty() {
             self.status = "There are no games to save.".to_string();
             return;
@@ -7592,12 +7567,7 @@ impl App {
         }
     }
 
-    fn start_cbh_save_mode(
-        &mut self,
-        mut path: PathBuf,
-        close_after: bool,
-        allow_in_place: bool,
-    ) {
+    fn start_cbh_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
         if self.session.is_empty() {
             self.status = "There are no games to save.".to_string();
             return;
@@ -7874,10 +7844,7 @@ impl App {
             .is_some_and(|fmt| fmt == DatabaseFormat::TwoCbh);
         let skip_untouched_primary = primary_is_2cbh || self.session.len() > 50_000;
         for slot in self.session.slots() {
-            if skip_untouched_primary
-                && slot.is_primary()
-                && !self.edited.contains_key(&slot.id)
-            {
+            if skip_untouched_primary && slot.is_primary() && !self.edited.contains_key(&slot.id) {
                 continue;
             }
             let game = self
@@ -9752,7 +9719,8 @@ impl App {
                 self.custom_piece_set_dir.as_deref().map(PathBuf::from),
             )
         };
-        let (textures, notice) = PieceTextures::load_with_choice(ctx, choice, custom_dir.as_deref());
+        let (textures, notice) =
+            PieceTextures::load_with_choice(ctx, choice, custom_dir.as_deref());
         self.textures = textures;
         self.piece_set_status = notice;
     }
@@ -9775,7 +9743,10 @@ impl App {
 
     fn apply_ui_and_font_scale(&mut self, ctx: &egui::Context) {
         let (ui_pct, font_pct) = if self.show_settings {
-            (self.settings_ui_scale_percent, self.settings_font_scale_percent)
+            (
+                self.settings_ui_scale_percent,
+                self.settings_font_scale_percent,
+            )
         } else {
             (self.ui_scale_percent, self.font_scale_percent)
         };
@@ -18233,14 +18204,13 @@ impl App {
             return;
         }
         let parsed0 = crate::guiding::parse_guiding_html(&variants[0].html);
-        if title.starts_with("Report #") {
-            if let Some(h) = parsed0.blocks.iter().find_map(|b| match b {
+        if title.starts_with("Report #")
+            && let Some(h) = parsed0.blocks.iter().find_map(|b| match b {
                 crate::guiding::GuidingBlock::Heading(h) if !h.trim().is_empty() => Some(h.clone()),
                 _ => None,
             }) {
                 title = h;
             }
-        }
         if parsed0.blocks.is_empty() && variants.len() == 1 {
             self.status = format!("Report #{id} has no readable content.");
             return;
@@ -18752,12 +18722,10 @@ impl App {
         };
         if !event.trim().is_empty()
             && let Some(indices) = library.event_game_indices(event, "", None)
-        {
-            if let Some(id) = check_indices(&indices) {
+            && let Some(id) = check_indices(&indices) {
                 self.select_slot(id);
                 return;
             }
-        }
         if library.len() <= 100_000 {
             let all: Vec<usize> = (0..library.len()).collect();
             if let Some(id) = check_indices(&all) {
@@ -18858,18 +18826,38 @@ impl App {
                                         ui.label(RichText::new("#").small().strong());
                                         ui.label(RichText::new("Player").small().strong());
                                         ui.label(RichText::new("Elo").small().strong());
-                                        for (col, opp_name) in round_robin.players.iter().enumerate() {
-                                            ui.label(RichText::new(format!("{}", col + 1)).monospace().small().strong())
-                                                .on_hover_text(opp_name);
+                                        for (col, opp_name) in
+                                            round_robin.players.iter().enumerate()
+                                        {
+                                            ui.label(
+                                                RichText::new(format!("{}", col + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .strong(),
+                                            )
+                                            .on_hover_text(opp_name);
                                         }
                                         ui.label(RichText::new("Pts").small().strong());
                                         ui.label(RichText::new("SB").small().strong());
                                         ui.end_row();
-                                        for (row, player) in round_robin.players.iter().enumerate() {
-                                            ui.label(RichText::new(format!("{}", row + 1)).monospace().small().weak());
+                                        for (row, player) in round_robin.players.iter().enumerate()
+                                        {
+                                            ui.label(
+                                                RichText::new(format!("{}", row + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             if ui
-                                                .add(egui::Button::new(RichText::new(player).small().strong()).frame(false))
-                                                .on_hover_text("Click to filter game list to this player")
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(player).small().strong(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(
+                                                    "Click to filter game list to this player",
+                                                )
                                                 .clicked()
                                             {
                                                 filter_player = Some(player.clone());
@@ -18902,7 +18890,8 @@ impl App {
                                                             1 => "½",
                                                             _ => "0",
                                                         };
-                                                        let color = if cell.is_white { "w" } else { "b" };
+                                                        let color =
+                                                            if cell.is_white { "w" } else { "b" };
                                                         if ui
                                                             .small_button(format!("{label}{color}"))
                                                             .on_hover_text(format!(
@@ -18918,8 +18907,24 @@ impl App {
                                                     }
                                                 });
                                             }
-                                            ui.label(RichText::new(format!("{:.1}", round_robin.points[row])).monospace().small().strong());
-                                            ui.label(RichText::new(format!("{:.2}", round_robin.sb[row])).monospace().small().weak());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.1}",
+                                                    round_robin.points[row]
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.2}",
+                                                    round_robin.sb[row]
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .weak(),
+                                            );
                                             ui.end_row();
                                         }
                                     });
@@ -18943,10 +18948,22 @@ impl App {
                                         ui.label(RichText::new("TPR").small().strong());
                                         ui.end_row();
                                         for (rank, row) in swiss.rows.iter().enumerate() {
-                                            ui.label(RichText::new(format!("{}", rank + 1)).monospace().small().weak());
+                                            ui.label(
+                                                RichText::new(format!("{}", rank + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             if ui
-                                                .add(egui::Button::new(RichText::new(&row.player).small().strong()).frame(false))
-                                                .on_hover_text("Click to filter game list to this player")
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(&row.player).small().strong(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(
+                                                    "Click to filter game list to this player",
+                                                )
                                                 .clicked()
                                             {
                                                 filter_player = Some(row.player.clone());
@@ -18968,8 +18985,18 @@ impl App {
                                                 .monospace()
                                                 .small(),
                                             );
-                                            ui.label(RichText::new(format!("{:.1}", row.points)).monospace().small().strong());
-                                            ui.label(RichText::new(format!("{:.2}", row.sb)).monospace().small().weak());
+                                            ui.label(
+                                                RichText::new(format!("{:.1}", row.points))
+                                                    .monospace()
+                                                    .small()
+                                                    .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.2}", row.sb))
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             ui.label(
                                                 RichText::new(
                                                     row.tpr
@@ -19708,14 +19735,16 @@ impl App {
             let plus = cmd
                 && (i.key_pressed(Key::Plus)
                     || i.key_pressed(Key::Equals)
-                    || i.raw.events.iter().any(|e| {
-                        matches!(e, egui::Event::Text(t) if t == "+" || t == "=")
-                    }));
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "+" || t == "=")));
             let minus = cmd
                 && (i.key_pressed(Key::Minus)
-                    || i.raw.events.iter().any(|e| {
-                        matches!(e, egui::Event::Text(t) if t == "-")
-                    }));
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "-")));
             let zero = cmd && i.key_pressed(Key::Num0);
             (plus, minus, zero)
         });
@@ -23767,9 +23796,10 @@ impl App {
                     self.puzzle_status = "No puzzles returned by Lichess.".to_string();
                     return;
                 }
-                let start_now = self.active_puzzle.as_ref().is_none_or(|p| {
-                    p.status != crate::puzzles::PuzzleStatus::Solving
-                });
+                let start_now = self
+                    .active_puzzle
+                    .as_ref()
+                    .is_none_or(|p| p.status != crate::puzzles::PuzzleStatus::Solving);
                 if start_now {
                     let first = items.remove(0);
                     self.puzzle_queue.extend(items);
@@ -25700,7 +25730,7 @@ impl App {
                                     let idx = p.checked_sub(1)?;
                                     let node_idx = *mainline.get(idx)?;
                                     let mv = game.nodes.get(node_idx)?.mv.as_ref()?;
-                                    let num = (p + 1) / 2;
+                                    let num = p.div_ceil(2);
                                     Some(if mv.color == Color::White {
                                         format!("{num}. {}", mv.san)
                                     } else {
@@ -32376,7 +32406,7 @@ impl App {
     fn hub_live_panel_ui(
         &mut self,
         ui: &mut Ui,
-        mut hub_actions: Option<&mut HubActions>,
+        hub_actions: Option<&mut HubActions>,
     ) -> Option<(String, Game, usize)> {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Live Feed:").small().strong());
@@ -33086,7 +33116,11 @@ impl App {
                                         RichText::new(format!(
                                             "{} board{}",
                                             self.live_entries.len(),
-                                            if self.live_entries.len() == 1 { "" } else { "s" }
+                                            if self.live_entries.len() == 1 {
+                                                ""
+                                            } else {
+                                                "s"
+                                            }
                                         ))
                                         .small()
                                         .monospace()
@@ -33153,7 +33187,7 @@ impl App {
             }
         }
         if let Some((entry, focus_main)) = open_entry {
-            if let Some(actions) = hub_actions.as_deref_mut() {
+            if let Some(actions) = hub_actions {
                 actions.open_live = Some((entry, focus_main));
             } else {
                 self.open_live_game_entry(entry);
@@ -33604,7 +33638,7 @@ impl App {
         self.twic_download_progress = Some((0, urls.len(), "Starting…".to_string()));
         self.twic_status = format!("Downloading {} TWIC file(s)…", urls.len());
 
-        let destination = self.twic_destination.clone();
+        let destination = self.twic_destination;
         let target_shelf = self.active_db_index;
         let snapshot = if destination == TwicDestination::ActiveDb {
             self.persist_current_edit();
@@ -33714,8 +33748,7 @@ impl App {
         self.twic_download_cancel = None;
         self.twic_download_progress = None;
         if let Some(issue) = max_issue {
-            self.last_twic_issue =
-                Some(self.last_twic_issue.map_or(issue, |prev| prev.max(issue)));
+            self.last_twic_issue = Some(self.last_twic_issue.map_or(issue, |prev| prev.max(issue)));
             self.save_display_prefs();
         }
     }
@@ -42860,20 +42893,17 @@ impl App {
                 });
             });
         if choose_portrait {
-            self.spawn_file_dialog(
-                FileDialogTarget::PlayerPortrait(name.clone()),
-                || {
-                    open_file_dlg_single_filter(
-                        "Choose player portrait",
-                        None,
-                        "Images",
-                        &[
-                            "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif",
-                            "GIF", "bmp", "BMP",
-                        ],
-                    )
-                },
-            );
+            self.spawn_file_dialog(FileDialogTarget::PlayerPortrait(name.clone()), || {
+                open_file_dlg_single_filter(
+                    "Choose player portrait",
+                    None,
+                    "Images",
+                    &[
+                        "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "gif", "GIF",
+                        "bmp", "BMP",
+                    ],
+                )
+            });
         }
         if remove_portrait {
             match crate::photos::remove_custom_with_aliases(&name, &custom_aliases) {
