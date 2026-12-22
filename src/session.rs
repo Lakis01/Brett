@@ -236,6 +236,20 @@ pub struct MergeReport {
     pub skipped: usize,
 }
 
+/// Extended report when smart deduplication also enriches existing duplicates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnrichmentReport {
+    pub added: usize,
+    pub enriched: usize,
+    pub skipped: usize,
+}
+
+/// Enrich an existing duplicate game with missing headers, `[%clk]`, `[%eval]`,
+/// comments, NAGs, or additional mainline moves from `incoming`.
+pub fn enrich_game_if_duplicate(existing: &mut Game, incoming: &Game) -> bool {
+    crate::players::merge_game_enrichment(existing, incoming)
+}
+
 /// The ordered list of rows currently shown in the Games tab.
 pub struct GameList {
     primary: Option<Arc<dyn GameLibrary>>,

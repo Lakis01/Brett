@@ -4,6 +4,7 @@
 *.brettpos
 *.brettacc
 *.brettstruct
+*.brettann
 Cargo.lock
 
 # Local test data: never redistributed, may be copyrighted

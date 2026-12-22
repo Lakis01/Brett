@@ -787,6 +787,271 @@ pub fn format_expected_start(
     }
 }
 
+fn month_short_name(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "?",
+    }
+}
+
+fn offset_parts(ts_ms: i64, tz_offset_secs: i64) -> (i64, i64, u32, u32, i64, i64) {
+    let local_secs = ts_ms.div_euclid(1000).saturating_add(tz_offset_secs);
+    let day = local_secs.div_euclid(86_400);
+    let day_secs = local_secs.rem_euclid(86_400);
+    let hour = day_secs / 3600;
+    let minute = day_secs % 3600 / 60;
+    let (year, month, date) = civil_from_days(day);
+    (day, year, month, date, hour, minute)
+}
+
+/// Parse a TZif v1/v2/v3 binary buffer and return `(utoff_secs, abbr)` active at `epoch_secs`.
+#[must_use]
+pub fn parse_tzif_offset(data: &[u8], epoch_secs: i64) -> Option<(i64, String)> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        let s = buf.get(off..off + 4)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_i32 = |buf: &[u8], off: usize| -> Option<i32> {
+        let s = buf.get(off..off + 4)?;
+        Some(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_i64 = |buf: &[u8], off: usize| -> Option<i64> {
+        let s = buf.get(off..off + 8)?;
+        Some(i64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+    let parse_block = |buf: &[u8], time_size: usize| -> Option<(i64, String)> {
+        let isutcnt = read_u32(buf, 20)? as usize;
+        let isstdcnt = read_u32(buf, 24)? as usize;
+        let leapcnt = read_u32(buf, 28)? as usize;
+        let timecnt = read_u32(buf, 32)? as usize;
+        let typecnt = read_u32(buf, 36)? as usize;
+        let charcnt = read_u32(buf, 40)? as usize;
+        if typecnt == 0 {
+            return None;
+        }
+        let mut cur = 44usize;
+        let times_start = cur;
+        cur = cur.checked_add(timecnt.checked_mul(time_size)?)?;
+        let type_idx_start = cur;
+        cur = cur.checked_add(timecnt)?;
+        let ttinfo_start = cur;
+        cur = cur.checked_add(typecnt.checked_mul(6)?)?;
+        let abbr_start = cur;
+        cur = cur.checked_add(charcnt)?;
+        let _leap_end = cur
+            .checked_add(leapcnt.checked_mul(time_size + 4)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        if buf.len() < abbr_start + charcnt {
+            return None;
+        }
+        let mut chosen_type = 0usize;
+        let mut found = false;
+        for i in 0..timecnt {
+            let t = if time_size == 8 {
+                read_i64(buf, times_start + i * 8)?
+            } else {
+                i64::from(read_i32(buf, times_start + i * 4)?)
+            };
+            if t <= epoch_secs {
+                chosen_type = usize::from(*buf.get(type_idx_start + i)?);
+                found = true;
+            } else {
+                break;
+            }
+        }
+        if !found {
+            chosen_type = 0;
+        }
+        if chosen_type >= typecnt {
+            chosen_type = 0;
+        }
+        let tt_off = ttinfo_start + chosen_type * 6;
+        let utoff = i64::from(read_i32(buf, tt_off)?);
+        let abbr_idx = usize::from(*buf.get(tt_off + 5)?);
+        let abbr_bytes = buf.get(abbr_start + abbr_idx..abbr_start + charcnt)?;
+        let end = abbr_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(abbr_bytes.len());
+        let abbr = std::str::from_utf8(&abbr_bytes[..end])
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UTC")
+            .to_string();
+        Some((utoff, abbr))
+    };
+
+    let version = data[4];
+    if version == b'2' || version == b'3' {
+        let isutcnt = read_u32(data, 20)? as usize;
+        let isstdcnt = read_u32(data, 24)? as usize;
+        let leapcnt = read_u32(data, 28)? as usize;
+        let timecnt = read_u32(data, 32)? as usize;
+        let typecnt = read_u32(data, 36)? as usize;
+        let charcnt = read_u32(data, 40)? as usize;
+        let v1_len = 44usize
+            .checked_add(timecnt.checked_mul(4)?)?
+            .checked_add(timecnt)?
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(8)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        if let Some(v2) = data.get(v1_len..)
+            && v2.len() >= 44
+            && &v2[0..4] == b"TZif"
+            && let Some(parsed) = parse_block(v2, 8)
+        {
+            return Some(parsed);
+        }
+    }
+    parse_block(data, 4)
+}
+
+#[cfg(unix)]
+fn local_utc_offset_at(epoch_secs: i64) -> (i64, String) {
+    use std::sync::OnceLock;
+    static TZIF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = TZIF.get_or_init(|| std::fs::read("/etc/localtime").ok());
+    bytes
+        .as_deref()
+        .and_then(|b| parse_tzif_offset(b, epoch_secs))
+        .unwrap_or_else(|| (0, "UTC".to_string()))
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset_at(_epoch_secs: i64) -> (i64, String) {
+    (0, "UTC".to_string())
+}
+
+/// Format an expected broadcast start using an explicit timezone offset and abbreviation.
+#[must_use]
+pub fn format_expected_start_with_offset(
+    starts_at_ms: Option<i64>,
+    starts_after_previous: bool,
+    now_ms: i64,
+    tz_offset_secs: i64,
+    tz_abbr: &str,
+) -> Option<String> {
+    if let Some(ts) = starts_at_ms {
+        let delta_secs = ts.saturating_sub(now_ms) / 1000;
+        let (target_day, year, month, date, hour, minute) = offset_parts(ts, tz_offset_secs);
+        let (now_day, _, _, _, _, _) = offset_parts(now_ms, tz_offset_secs);
+        let hh_mm = format!("{hour:02}:{minute:02}");
+        let tz = if tz_abbr.trim().is_empty() {
+            "UTC"
+        } else {
+            tz_abbr.trim()
+        };
+        let day_diff = target_day - now_day;
+        if delta_secs >= 86_400 {
+            let days = delta_secs / 86_400;
+            let hours = delta_secs % 86_400 / 3600;
+            let when = if day_diff == 1 {
+                format!("Tomorrow {hh_mm} {tz}")
+            } else if day_diff < 180 {
+                format!("{} {date:02} {hh_mm} {tz}", month_short_name(month))
+            } else {
+                format!("{year:04}-{month:02}-{date:02} {hh_mm} {tz}")
+            };
+            Some(format!("Starts {when} (in {days}d {hours}h)"))
+        } else if delta_secs >= 3600 {
+            let hours = delta_secs / 3600;
+            let minutes = delta_secs % 3600 / 60;
+            let prefix = if day_diff == 1 { "Tomorrow " } else { "" };
+            Some(format!("Starts {prefix}{hh_mm} {tz} (in {hours}h {minutes}m)"))
+        } else if delta_secs >= 60 {
+            let prefix = if day_diff == 1 { "Tomorrow " } else { "" };
+            Some(format!("Starts {prefix}{hh_mm} {tz} (in {}m)", delta_secs / 60))
+        } else if delta_secs > -3600 {
+            Some(format!("Starts shortly ({hh_mm} {tz})"))
+        } else {
+            None
+        }
+    } else if starts_after_previous {
+        Some("Starts after previous round".to_string())
+    } else {
+        None
+    }
+}
+
+/// Short inline label for future round pills and broadcast rows using an explicit timezone offset.
+#[must_use]
+pub fn format_expected_start_compact_with_offset(
+    starts_at_ms: Option<i64>,
+    starts_after_previous: bool,
+    now_ms: i64,
+    tz_offset_secs: i64,
+) -> Option<String> {
+    if let Some(ts) = starts_at_ms {
+        let delta_secs = ts.saturating_sub(now_ms) / 1000;
+        if delta_secs <= -3600 {
+            return None;
+        }
+        let (target_day, year, month, date, hour, minute) = offset_parts(ts, tz_offset_secs);
+        let (now_day, _, _, _, _, _) = offset_parts(now_ms, tz_offset_secs);
+        let day_diff = target_day - now_day;
+        if day_diff == 0 {
+            Some(format!("{hour:02}:{minute:02}"))
+        } else if day_diff == 1 {
+            Some(format!("Tom {hour:02}:{minute:02}"))
+        } else if (2..180).contains(&day_diff) {
+            Some(format!(
+                "{} {date:02} {hour:02}:{minute:02}",
+                month_short_name(month)
+            ))
+        } else {
+            Some(format!("{year:04}-{month:02}-{date:02} {hour:02}:{minute:02}"))
+        }
+    } else if starts_after_previous {
+        Some("after prev".to_string())
+    } else {
+        None
+    }
+}
+
+/// Format an expected broadcast start in the host's local timezone.
+#[must_use]
+pub fn format_expected_start_local(
+    starts_at_ms: Option<i64>,
+    starts_after_previous: bool,
+    now_ms: i64,
+) -> Option<String> {
+    let ref_secs = starts_at_ms.unwrap_or(now_ms).div_euclid(1000);
+    let (off, abbr) = local_utc_offset_at(ref_secs);
+    format_expected_start_with_offset(starts_at_ms, starts_after_previous, now_ms, off, &abbr)
+}
+
+/// Short inline expected start time in the host's local timezone.
+#[must_use]
+pub fn format_expected_start_compact(
+    starts_at_ms: Option<i64>,
+    starts_after_previous: bool,
+    now_ms: i64,
+) -> Option<String> {
+    let ref_secs = starts_at_ms.unwrap_or(now_ms).div_euclid(1000);
+    let (off, _) = local_utc_offset_at(ref_secs);
+    format_expected_start_compact_with_offset(starts_at_ms, starts_after_previous, now_ms, off)
+}
+
 /// Fetch active and recent Lichess official broadcasts (mirroring `lichess.org/broadcast`).
 /// Public broadcast endpoints are called anonymously so scoped user tokens never trigger 403.
 pub fn fetch_lichess_broadcasts(_token: Option<&str>) -> Result<Vec<LiveBroadcastSummary>> {
@@ -2300,6 +2565,167 @@ fn dirs_avatar_cache() -> PathBuf {
         .join("live_avatars")
 }
 
+/// Persistent watchlist for starred players/rounds and desktop alerts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveWatchlist {
+    pub players: Vec<String>,
+    pub rounds: Vec<String>,
+    pub desktop_notifications: bool,
+}
+
+impl Default for LiveWatchlist {
+    fn default() -> Self {
+        Self {
+            players: Vec::new(),
+            rounds: Vec::new(),
+            desktop_notifications: true,
+        }
+    }
+}
+
+impl LiveWatchlist {
+    #[must_use]
+    pub fn is_player_watched(&self, name: &str) -> bool {
+        let needle = name.trim();
+        !needle.is_empty() && self.players.iter().any(|p| p.eq_ignore_ascii_case(needle))
+    }
+
+    pub fn toggle_player(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.players.iter().position(|p| p.eq_ignore_ascii_case(trimmed)) {
+            self.players.remove(pos);
+            false
+        } else {
+            self.players.push(trimmed.to_string());
+            true
+        }
+    }
+
+    #[must_use]
+    pub fn is_round_watched(&self, round_id: &str) -> bool {
+        let needle = round_id.trim();
+        !needle.is_empty() && self.rounds.iter().any(|r| r == needle)
+    }
+
+    pub fn toggle_round(&mut self, round_id: &str) -> bool {
+        let trimmed = round_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.rounds.iter().position(|r| r == trimmed) {
+            self.rounds.remove(pos);
+            false
+        } else {
+            self.rounds.push(trimmed.to_string());
+            true
+        }
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "players": self.players,
+            "rounds": self.rounds,
+            "desktop_notifications": self.desktop_notifications,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    #[must_use]
+    pub fn from_json(text: &str) -> Self {
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            return Self::default();
+        };
+        let players = v
+            .get("players")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rounds = v
+            .get("rounds")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let desktop_notifications = v
+            .get("desktop_notifications")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        Self {
+            players,
+            rounds,
+            desktop_notifications,
+        }
+    }
+}
+
+#[must_use]
+pub fn live_watchlist_path() -> Option<PathBuf> {
+    crate::settings::config_dir().map(|dir| dir.join("live_watchlist.json"))
+}
+
+#[must_use]
+pub fn load_live_watchlist() -> LiveWatchlist {
+    live_watchlist_path()
+        .and_then(|p| crate::settings::read_with_backup_json(&p))
+        .map(|text| LiveWatchlist::from_json(&text))
+        .unwrap_or_default()
+}
+
+pub fn save_live_watchlist(watchlist: &LiveWatchlist) -> anyhow::Result<()> {
+    let path = live_watchlist_path()
+        .ok_or_else(|| anyhow::anyhow!("No config directory for live watchlist"))?;
+    crate::settings::write_atomic_with_backup(&path, &watchlist.to_json())
+}
+
+/// Returns `true` when an upcoming round starts within `lead_secs` seconds of `now_ms`.
+#[must_use]
+pub fn upcoming_round_notification_due(
+    starts_at_ms: Option<i64>,
+    now_ms: i64,
+    lead_secs: i64,
+) -> bool {
+    let Some(ts) = starts_at_ms else {
+        return false;
+    };
+    let delta_secs = ts.saturating_sub(now_ms) / 1000;
+    delta_secs > 0 && delta_secs <= lead_secs
+}
+
+/// Send a native Linux desktop notification (best-effort via `notify-send`).
+pub fn send_desktop_notification(summary: &str, body: &str) {
+    #[cfg(all(unix, not(test)))]
+    {
+        let summary = summary.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "Brett", "-i", "chess", &summary, &body])
+                .status();
+        });
+    }
+    #[cfg(not(all(unix, not(test))))]
+    {
+        let _ = (summary, body);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2536,6 +2962,123 @@ mod tests {
     }
 
     #[test]
+    fn formats_local_and_compact_broadcast_start_times() {
+        // Base time: 2026-12-22 10:00 UTC = 11:00 CET (+3600s)
+        let now_ms = 1_797_933_600_000_i64; // 2026-12-22T10:00:00Z
+        let (day_check, y, m, d, h, min) = offset_parts(now_ms, 3600);
+        assert_eq!((y, m, d, h, min), (2026, 12, 22, 11, 0));
+        assert!(day_check > 0);
+
+        // Same day (+4h -> 15:00 CET)
+        let same_day = now_ms + 4 * 3_600_000;
+        assert_eq!(
+            format_expected_start_compact_with_offset(Some(same_day), false, now_ms, 3600)
+                .as_deref(),
+            Some("15:00")
+        );
+        assert_eq!(
+            format_expected_start_with_offset(Some(same_day), false, now_ms, 3600, "CET")
+                .as_deref(),
+            Some("Starts 15:00 CET (in 4h 0m)")
+        );
+
+        // Tomorrow (+27h -> Dec 23 14:00 CET)
+        let tomorrow = now_ms + 27 * 3_600_000;
+        assert_eq!(
+            format_expected_start_compact_with_offset(Some(tomorrow), false, now_ms, 3600)
+                .as_deref(),
+            Some("Tom 14:00")
+        );
+        assert_eq!(
+            format_expected_start_with_offset(Some(tomorrow), false, now_ms, 3600, "CET")
+                .as_deref(),
+            Some("Starts Tomorrow 14:00 CET (in 1d 3h)")
+        );
+
+        // Multi-day (+3d 2h -> Dec 25 13:00 CET)
+        let multi_day = now_ms + (3 * 86_400 + 2 * 3600) * 1000;
+        assert_eq!(
+            format_expected_start_compact_with_offset(Some(multi_day), false, now_ms, 3600)
+                .as_deref(),
+            Some("Dec 25 13:00")
+        );
+        assert_eq!(
+            format_expected_start_with_offset(Some(multi_day), false, now_ms, 3600, "CET")
+                .as_deref(),
+            Some("Starts Dec 25 13:00 CET (in 3d 2h)")
+        );
+
+        // Negative offset (-5h -> EST, same day in UTC becomes previous day locally)
+        let est_early = now_ms - 6 * 3_600_000; // 04:00 UTC = 2026-12-21 23:00 EST
+        assert_eq!(
+            format_expected_start_with_offset(
+                Some(now_ms + 2 * 3_600_000),
+                false,
+                now_ms,
+                -5 * 3600,
+                "EST"
+            )
+            .as_deref(),
+            Some("Starts 07:00 EST (in 2h 0m)")
+        );
+        let (_, ey, em, ed, eh, emin) = offset_parts(est_early, -5 * 3600);
+        assert_eq!((ey, em, ed, eh, emin), (2026, 12, 21, 23, 0));
+
+        // starts_after_previous & expired
+        assert_eq!(
+            format_expected_start_compact_with_offset(None, true, now_ms, 3600).as_deref(),
+            Some("after prev")
+        );
+        assert_eq!(
+            format_expected_start_compact_with_offset(Some(now_ms - 3_600_000), false, now_ms, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_tzif_v2_offset_and_rejects_invalid_bytes() {
+        assert_eq!(parse_tzif_offset(b"not tzif", 0), None);
+        assert_eq!(parse_tzif_offset(&[], 0), None);
+
+        // Minimal synthetic TZif v2 payload: v1 empty (1 type UTC+0), v2 with 1 transition -> CET (+3600)
+        let mut buf = Vec::new();
+        let write_header = |out: &mut Vec<u8>, version: u8, timecnt: u32, typecnt: u32, charcnt: u32| {
+            out.extend_from_slice(b"TZif");
+            out.push(version);
+            out.extend_from_slice(&[0u8; 15]);
+            out.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
+            out.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
+            out.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+            out.extend_from_slice(&timecnt.to_be_bytes());
+            out.extend_from_slice(&typecnt.to_be_bytes());
+            out.extend_from_slice(&charcnt.to_be_bytes());
+        };
+        // v1 block: 0 transitions, 1 ttinfo ("UTC\0")
+        write_header(&mut buf, b'2', 0, 1, 4);
+        buf.extend_from_slice(&0i32.to_be_bytes()); // utoff=0
+        buf.push(0); // isdst=0
+        buf.push(0); // abbr_idx=0
+        buf.extend_from_slice(b"UTC\0");
+
+        // v2 block: 1 transition at t=1000 -> type 1 (CET +3600)
+        write_header(&mut buf, b'2', 1, 2, 8);
+        buf.extend_from_slice(&1000i64.to_be_bytes()); // transition time (8 bytes)
+        buf.push(1); // type index for transition 0
+        // ttinfo[0]: UTC (+0)
+        buf.extend_from_slice(&0i32.to_be_bytes());
+        buf.push(0);
+        buf.push(0);
+        // ttinfo[1]: CET (+3600)
+        buf.extend_from_slice(&3600i32.to_be_bytes());
+        buf.push(0);
+        buf.push(4);
+        buf.extend_from_slice(b"UTC\0CET\0");
+
+        assert_eq!(parse_tzif_offset(&buf, 500), Some((0, "UTC".to_string())));
+        assert_eq!(parse_tzif_offset(&buf, 1500), Some((3600, "CET".to_string())));
+    }
+
+    #[test]
     fn parses_lichess_tv_channels_and_game_clocks_titles() {
         let tv = json!({
             "blitz": {
@@ -2719,5 +3262,24 @@ mod tests {
             summarize_round_time_control(&[e1, e2, e3], Some("fallback")).as_deref(),
             Some("90 min + 30 s/move")
         );
+    }
+
+    #[test]
+    fn live_watchlist_json_round_trip_and_upcoming_notification() {
+        let mut wl = LiveWatchlist::default();
+        assert!(wl.toggle_player("Keymer, Vincent"));
+        assert!(wl.is_player_watched("keymer, vincent"));
+        assert!(wl.toggle_round("round-42"));
+        assert!(wl.is_round_watched("round-42"));
+        wl.desktop_notifications = false;
+
+        let parsed = LiveWatchlist::from_json(&wl.to_json());
+        assert_eq!(parsed, wl);
+
+        let now_ms = 1_700_000_000_000i64;
+        assert!(upcoming_round_notification_due(Some(now_ms + 300_000), now_ms, 600));
+        assert!(!upcoming_round_notification_due(Some(now_ms + 900_000), now_ms, 600));
+        assert!(!upcoming_round_notification_due(Some(now_ms - 5_000), now_ms, 600));
+        assert!(!upcoming_round_notification_due(None, now_ms, 600));
     }
 }

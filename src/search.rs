@@ -87,6 +87,7 @@ pub enum SquareConstraint {
     Any,
     Empty,
     Piece(Piece),
+    NotPiece(Piece),
 }
 
 /// Atomic board condition inside a Boolean [`PatternClause`].
@@ -300,6 +301,11 @@ pub struct CustomStructurePreset {
     pub extra_clauses: Vec<PatternClause>,
     pub side_to_move: SideToMoveFilter,
     pub ignore_color_flip: bool,
+    pub overrides_preset: Option<StructurePreset>,
+    pub require_bishop_pair: Option<Color>,
+    pub opposite_colored_bishops: bool,
+    pub queenless: bool,
+    pub min_consecutive_plies: u8,
 }
 
 fn piece_to_code(piece: Piece) -> String {
@@ -416,6 +422,7 @@ impl CustomStructurePreset {
                 SquareConstraint::Any => None,
                 SquareConstraint::Empty => Some(json!({"sq": Square::new(i as u32).to_string(), "constraint": "empty"})),
                 SquareConstraint::Piece(p) => Some(json!({"sq": Square::new(i as u32).to_string(), "constraint": piece_to_code(*p)})),
+                SquareConstraint::NotPiece(p) => Some(json!({"sq": Square::new(i as u32).to_string(), "constraint": format!("!{}", piece_to_code(*p))})),
             })
             .collect();
         let clauses_json: Vec<Value> = self
@@ -433,13 +440,39 @@ impl CustomStructurePreset {
             SideToMoveFilter::White => "white",
             SideToMoveFilter::Black => "black",
         };
-        json!({
+        let mut obj = json!({
             "name": self.name,
             "squares": squares_json,
             "clauses": clauses_json,
             "side_to_move": stm,
             "ignore_color_flip": self.ignore_color_flip,
-        })
+        });
+        if let Some(target) = self.overrides_preset
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("overrides_preset".to_string(), json!(target.id()));
+        }
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(c) = self.require_bishop_pair {
+                map.insert(
+                    "require_bishop_pair".to_string(),
+                    json!(if c == Color::White { "white" } else { "black" }),
+                );
+            }
+            if self.opposite_colored_bishops {
+                map.insert("opposite_colored_bishops".to_string(), json!(true));
+            }
+            if self.queenless {
+                map.insert("queenless".to_string(), json!(true));
+            }
+            if self.min_consecutive_plies > 1 {
+                map.insert(
+                    "min_consecutive_plies".to_string(),
+                    json!(self.min_consecutive_plies),
+                );
+            }
+        }
+        obj
     }
 
     #[must_use]
@@ -463,6 +496,13 @@ impl CustomStructurePreset {
                 };
                 let constraint = if cstr.eq_ignore_ascii_case("empty") {
                     SquareConstraint::Empty
+                } else if let Some(rest) = cstr.strip_prefix('!').or_else(|| cstr.strip_prefix('¬'))
+                {
+                    if let Some(p) = piece_from_code(rest) {
+                        SquareConstraint::NotPiece(p)
+                    } else {
+                        continue;
+                    }
                 } else if let Some(p) = piece_from_code(cstr) {
                     SquareConstraint::Piece(p)
                 } else {
@@ -498,12 +538,39 @@ impl CustomStructurePreset {
             .get("ignore_color_flip")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let overrides_preset = v
+            .get("overrides_preset")
+            .and_then(Value::as_str)
+            .and_then(StructurePreset::from_id);
+        let require_bishop_pair = match v.get("require_bishop_pair").and_then(Value::as_str) {
+            Some("white") => Some(Color::White),
+            Some("black") => Some(Color::Black),
+            _ => None,
+        };
+        let opposite_colored_bishops = v
+            .get("opposite_colored_bishops")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let queenless = v
+            .get("queenless")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let min_consecutive_plies = v
+            .get("min_consecutive_plies")
+            .and_then(Value::as_u64)
+            .map(|n| (n as u8).clamp(1, 20))
+            .unwrap_or(1);
         Some(Self {
             name,
             squares,
             extra_clauses,
             side_to_move,
             ignore_color_flip,
+            overrides_preset,
+            require_bishop_pair,
+            opposite_colored_bishops,
+            queenless,
+            min_consecutive_plies,
         })
     }
 }
@@ -613,17 +680,34 @@ pub fn sanitize_preset_filename(name: &str) -> String {
     format!("{slug}.json")
 }
 
+/// Resolve which built-in [`StructurePreset`] a saved custom preset overrides:
+/// either its explicit `overrides_preset` field, or a legacy case-insensitive
+/// match against `preset.label()`.
+#[must_use]
+pub fn resolved_override_preset(preset: &CustomStructurePreset) -> Option<StructurePreset> {
+    preset.overrides_preset.or_else(|| {
+        StructurePreset::ALL
+            .iter()
+            .copied()
+            .find(|sp| preset.name.trim().eq_ignore_ascii_case(sp.label()))
+    })
+}
+
 /// Find a user-saved custom preset that overrides a built-in [`StructurePreset`]
-/// (matched case-insensitively by `preset.label()`).
+/// (explicit `overrides_preset` first, then legacy case-insensitive match by `preset.label()`).
 #[must_use]
 pub fn find_custom_override(
     custom: &[CustomStructurePreset],
     preset: StructurePreset,
 ) -> Option<&CustomStructurePreset> {
-    let target = preset.label();
     custom
         .iter()
-        .find(|p| p.name.trim().eq_ignore_ascii_case(target))
+        .find(|p| p.overrides_preset == Some(preset))
+        .or_else(|| {
+            custom.iter().find(|p| {
+                p.overrides_preset.is_none() && p.name.trim().eq_ignore_ascii_case(preset.label())
+            })
+        })
 }
 
 /// Which orientation(s) a structural/endgame/pattern match satisfied.
@@ -1080,6 +1164,87 @@ impl StructurePreset {
         Self::CzechBenoni,
         Self::NimzoDoubledCPawns,
     ];
+
+    /// Stable identifier for serialization (e.g. `overrides_preset` in custom JSON).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::StonewallAny => "StonewallAny",
+            Self::StonewallClassic => "StonewallClassic",
+            Self::StonewallNc6 => "StonewallNc6",
+            Self::StonewallBadBishopTrade => "StonewallBadBishopTrade",
+            Self::StonewallC5Break => "StonewallC5Break",
+            Self::StonewallBd2e1h4 => "StonewallBd2e1h4",
+            Self::BadewanneAny => "BadewanneAny",
+            Self::BadewanneFlexibleRim => "BadewanneFlexibleRim",
+            Self::BadewanneCentral => "BadewanneCentral",
+            Self::CarlsbadAny => "CarlsbadAny",
+            Self::CarlsbadNoFianchettoBoth => "CarlsbadNoFianchettoBoth",
+            Self::CarlsbadBlackFianchetto => "CarlsbadBlackFianchetto",
+            Self::CarlsbadWhiteFianchetto => "CarlsbadWhiteFianchetto",
+            Self::CarlsbadDoubleFianchetto => "CarlsbadDoubleFianchetto",
+            Self::CarlsbadMinorityAttack => "CarlsbadMinorityAttack",
+            Self::CarlsbadCentralE4 => "CarlsbadCentralE4",
+            Self::CarlsbadF3E4 => "CarlsbadF3E4",
+            Self::IqpDFile => "IqpDFile",
+            Self::IqpVsEPawnNoFianchetto => "IqpVsEPawnNoFianchetto",
+            Self::IqpVsEPawnFianchetto => "IqpVsEPawnFianchetto",
+            Self::IqpVsCPawnNoFianchetto => "IqpVsCPawnNoFianchetto",
+            Self::IqpVsCPawnFianchetto => "IqpVsCPawnFianchetto",
+            Self::IqpVsEPawn => "IqpVsEPawn",
+            Self::IqpVsCPawn => "IqpVsCPawn",
+            Self::IqpVsNoFianchetto => "IqpVsNoFianchetto",
+            Self::IqpVsFianchetto => "IqpVsFianchetto",
+            Self::IqpDynamic => "IqpDynamic",
+            Self::IqpBlockaded => "IqpBlockaded",
+            Self::IqpAnyCentralFile => "IqpAnyCentralFile",
+            Self::PanovFormation => "PanovFormation",
+            Self::HangingPawnsClassic => "HangingPawnsClassic",
+            Self::HangingPawnsVsNoFianchetto => "HangingPawnsVsNoFianchetto",
+            Self::HangingPawnsVsFianchetto => "HangingPawnsVsFianchetto",
+            Self::HangingPawnsDynamic => "HangingPawnsDynamic",
+            Self::MaroczyBindAny => "MaroczyBindAny",
+            Self::MaroczyBindNoFianchetto => "MaroczyBindNoFianchetto",
+            Self::MaroczyBindFianchetto => "MaroczyBindFianchetto",
+            Self::Hedgehog => "Hedgehog",
+            Self::HedgehogVsBg2 => "HedgehogVsBg2",
+            Self::Boleslavsky => "Boleslavsky",
+            Self::Scheveningen => "Scheveningen",
+            Self::Dragon => "Dragon",
+            Self::NajdorfStructure => "NajdorfStructure",
+            Self::NajdorfQueensideB5 => "NajdorfQueensideB5",
+            Self::NajdorfE5VsF4 => "NajdorfE5VsF4",
+            Self::SlavCaroKann => "SlavCaroKann",
+            Self::SlavMainline => "SlavMainline",
+            Self::SlavFormation => "SlavFormation",
+            Self::SemiSlavMeran => "SemiSlavMeran",
+            Self::GrunfeldCenter => "GrunfeldCenter",
+            Self::GrunfeldD5PassedPawn => "GrunfeldD5PassedPawn",
+            Self::GrunfeldQueensideMajority => "GrunfeldQueensideMajority",
+            Self::Botvinnik => "Botvinnik",
+            Self::BotvinnikTriangle => "BotvinnikTriangle",
+            Self::FrenchChain => "FrenchChain",
+            Self::FrenchWinawerC4 => "FrenchWinawerC4",
+            Self::FrenchTarraschDxE => "FrenchTarraschDxE",
+            Self::KingsIndianChain => "KingsIndianChain",
+            Self::KingsIndianC5Chain => "KingsIndianC5Chain",
+            Self::KingsIndianExchange => "KingsIndianExchange",
+            Self::BenoniStructure => "BenoniStructure",
+            Self::BenkoGambit => "BenkoGambit",
+            Self::CzechBenoni => "CzechBenoni",
+            Self::NimzoDoubledCPawns => "NimzoDoubledCPawns",
+        }
+    }
+
+    /// Look up a built-in preset by its stable [`Self::id`] (case-insensitive).
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let needle = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.id().eq_ignore_ascii_case(needle))
+    }
 
     /// Presets explicitly hand-tuned by the user. Must never be overwritten by
     /// automated batch structure updates (`docs/HANDCRAFTED_FILTERS.md`).
@@ -4140,6 +4305,11 @@ pub struct PositionQuery {
     pub metadata: MetadataFilter,
     pub min_ply: u32,
     pub max_ply: u32,
+    pub require_bishop_pair: Option<Color>,
+    pub opposite_colored_bishops: bool,
+    pub queenless: bool,
+    /// Require the position match to hold for at least N consecutive plies (1..=20).
+    pub min_consecutive_plies: u8,
 }
 
 impl Default for PositionQuery {
@@ -4157,6 +4327,10 @@ impl Default for PositionQuery {
             metadata: MetadataFilter::default(),
             min_ply: 0,
             max_ply: 200,
+            require_bishop_pair: None,
+            opposite_colored_bishops: false,
+            queenless: false,
+            min_consecutive_plies: 1,
         }
     }
 }
@@ -4186,6 +4360,10 @@ impl PositionQuery {
             metadata: MetadataFilter::default(),
             min_ply: 0,
             max_ply: 200,
+            require_bishop_pair: None,
+            opposite_colored_bishops: false,
+            queenless: false,
+            min_consecutive_plies: 1,
         }
     }
 
@@ -4235,6 +4413,10 @@ impl PositionQuery {
             metadata: MetadataFilter::default(),
             min_ply: 8,
             max_ply: 140,
+            require_bishop_pair: None,
+            opposite_colored_bishops: false,
+            queenless: false,
+            min_consecutive_plies: 1,
         }
     }
 
@@ -4279,6 +4461,9 @@ impl PositionQuery {
             || self.squares.iter().any(|c| *c != SquareConstraint::Any)
             || self.extra_clauses.iter().any(|c| !c.is_empty())
             || self.side_to_move != SideToMoveFilter::Any
+            || self.require_bishop_pair.is_some()
+            || self.opposite_colored_bishops
+            || self.queenless
     }
 
     #[must_use]
@@ -4319,6 +4504,7 @@ fn piece_index(piece: Piece) -> usize {
 #[derive(Clone, Debug)]
 struct PatternMasks {
     pieces: [u64; 12],
+    forbidden_pieces: [u64; 12],
     must_be_empty: u64,
     side_to_move: SideToMoveFilter,
 }
@@ -4338,6 +4524,10 @@ impl PatternMasks {
                     if req != 0 && (board.colored_pieces_mask(color, role) & req) != req {
                         return false;
                     }
+                    let forbid = self.forbidden_pieces[idx];
+                    if forbid != 0 && (board.colored_pieces_mask(color, role) & forbid) != 0 {
+                        return false;
+                    }
                 }
                 true
             }
@@ -4354,12 +4544,16 @@ impl PatternMasks {
 
     fn mirrored_colors(&self) -> Self {
         let mut pieces = [0u64; 12];
+        let mut forbidden_pieces = [0u64; 12];
         for i in 0..6 {
             pieces[i] = self.pieces[i + 6].swap_bytes();
             pieces[i + 6] = self.pieces[i].swap_bytes();
+            forbidden_pieces[i] = self.forbidden_pieces[i + 6].swap_bytes();
+            forbidden_pieces[i + 6] = self.forbidden_pieces[i].swap_bytes();
         }
         Self {
             pieces,
+            forbidden_pieces,
             must_be_empty: self.must_be_empty.swap_bytes(),
             side_to_move: self.side_to_move.flipped(),
         }
@@ -4453,12 +4647,17 @@ pub struct CompiledPattern {
     eco_ranges: Vec<(u16, u16)>,
     min_ply: u32,
     max_ply: u32,
+    require_bishop_pair: Option<Color>,
+    opposite_colored_bishops: bool,
+    queenless: bool,
+    min_consecutive_plies: u8,
 }
 
 impl CompiledPattern {
     #[must_use]
     pub fn from_query(query: &PositionQuery) -> Self {
         let mut pieces = [0u64; 12];
+        let mut forbidden_pieces = [0u64; 12];
         let mut must_be_empty = 0u64;
         for (sq_idx, constraint) in query.squares.iter().enumerate() {
             let bit = 1u64 << sq_idx;
@@ -4468,10 +4667,14 @@ impl CompiledPattern {
                 SquareConstraint::Piece(piece) => {
                     pieces[piece_index(*piece)] |= bit;
                 }
+                SquareConstraint::NotPiece(piece) => {
+                    forbidden_pieces[piece_index(*piece)] |= bit;
+                }
             }
         }
         let primary = PatternMasks {
             pieces,
+            forbidden_pieces,
             must_be_empty,
             side_to_move: query.side_to_move,
         };
@@ -4534,6 +4737,10 @@ impl CompiledPattern {
             metadata: query.metadata.clone(),
             min_ply,
             max_ply,
+            require_bishop_pair: query.require_bishop_pair,
+            opposite_colored_bishops: query.opposite_colored_bishops,
+            queenless: query.queenless,
+            min_consecutive_plies: query.min_consecutive_plies.clamp(1, 20),
         }
     }
 
@@ -4600,6 +4807,41 @@ impl CompiledPattern {
                 (false, false) => None,
             };
             acc = MatchOrientation::combine(acc, m);
+            acc?;
+        }
+        if self.queenless || self.opposite_colored_bishops || self.require_bishop_pair.is_some() {
+            let board = pos.board();
+            if self.queenless
+                && (board.colored_pieces_mask(Color::White, Role::Queen) != 0
+                    || board.colored_pieces_mask(Color::Black, Role::Queen) != 0)
+            {
+                return None;
+            }
+            if self.opposite_colored_bishops {
+                let wb = board.colored_pieces_mask(Color::White, Role::Bishop);
+                let bb = board.colored_pieces_mask(Color::Black, Role::Bishop);
+                if wb.count_ones() != 1 || bb.count_ones() != 1 {
+                    return None;
+                }
+                if ((wb & LIGHT_SQUARES_MASK) != 0) == ((bb & LIGHT_SQUARES_MASK) != 0) {
+                    return None;
+                }
+            }
+            if let Some(req_color) = self.require_bishop_pair {
+                let norm_ok = board.colored_pieces_mask(req_color, Role::Bishop).count_ones() >= 2;
+                let flip_ok = self.ignore_color_flip
+                    && board
+                        .colored_pieces_mask(req_color.other(), Role::Bishop)
+                        .count_ones()
+                        >= 2;
+                let m = match (norm_ok, flip_ok) {
+                    (true, true) => Some(MatchOrientation::Both),
+                    (true, false) => Some(MatchOrientation::Normal),
+                    (false, true) => Some(MatchOrientation::Flipped),
+                    (false, false) => None,
+                };
+                acc = MatchOrientation::combine(acc, m);
+            }
         }
         acc
     }
@@ -5098,6 +5340,168 @@ impl PositionHit {
             (w, b) if w > 0 && b > 0 => ((u32::from(w) + u32::from(b)) / 2) as u16,
             (w, b) => w.max(b),
         }
+    }
+}
+
+/// Top specialist player for a structure/position search result set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpecialistStat {
+    pub player: String,
+    pub games: u32,
+    pub score_pct: f32,
+    pub avg_elo: u32,
+}
+
+/// Common next move/pawn break observed at `matched_ply` in a search hit set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextMoveStat {
+    pub san: String,
+    pub count: u32,
+    pub score_pct: f32,
+}
+
+/// Aggregate statistical summary bar computed across [`PositionHit`]s.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchHitSummary {
+    pub total: usize,
+    pub structure_wins: u32,
+    pub draws: u32,
+    pub structure_losses: u32,
+    pub avg_ply: f32,
+    pub avg_elo: Option<u32>,
+    pub top_specialists: Vec<SpecialistStat>,
+    pub top_next_moves: Vec<NextMoveStat>,
+}
+
+/// Compute aggregate W/D/L from the structure holder's side, average ply/Elo,
+/// top specialist players (`>= 2` games), and sampled next moves at `matched_ply`.
+#[must_use]
+pub fn compute_hit_stats(
+    hits: &[PositionHit],
+    lib: Option<&dyn GameLibrary>,
+    max_move_samples: usize,
+) -> SearchHitSummary {
+    if hits.is_empty() {
+        return SearchHitSummary::default();
+    }
+    let mut wins = 0u32;
+    let mut draws = 0u32;
+    let mut losses = 0u32;
+    let mut ply_sum = 0u64;
+    let mut elo_sum = 0u64;
+    let mut elo_cnt = 0u32;
+    let mut players: std::collections::HashMap<String, (u32, f32, u64, u32)> =
+        std::collections::HashMap::new();
+
+    for hit in hits {
+        ply_sum += hit.matched_ply as u64;
+        let ae = hit.avg_elo();
+        if ae > 0 {
+            elo_sum += u64::from(ae);
+            elo_cnt += 1;
+        }
+        let sc = match (hit.result.trim(), hit.structure_side) {
+            ("1-0", Color::White) | ("0-1", Color::Black) => {
+                wins += 1;
+                Some(1.0f32)
+            }
+            ("1/2-1/2", _) => {
+                draws += 1;
+                Some(0.5f32)
+            }
+            ("0-1", Color::White) | ("1-0", Color::Black) => {
+                losses += 1;
+                Some(0.0f32)
+            }
+            _ => None,
+        };
+        if let Some(score) = sc {
+            let holder = match hit.structure_side {
+                Color::White => hit.white.trim(),
+                Color::Black => hit.black.trim(),
+            };
+            if !holder.is_empty() && holder != "?" {
+                let e = players.entry(holder.to_string()).or_insert((0, 0.0, 0, 0));
+                e.0 += 1;
+                e.1 += score;
+                let he = hit.structure_elo();
+                if he > 0 {
+                    e.2 += u64::from(he);
+                    e.3 += 1;
+                }
+            }
+        }
+    }
+
+    let mut top_specialists: Vec<SpecialistStat> = players
+        .into_iter()
+        .filter(|(_, (g, _, _, _))| *g >= 2)
+        .map(|(player, (games, sum, es, ec))| SpecialistStat {
+            player,
+            games,
+            score_pct: (sum / games as f32) * 100.0,
+            avg_elo: if ec > 0 { (es / u64::from(ec)) as u32 } else { 0 },
+        })
+        .collect();
+    top_specialists.sort_by(|a, b| {
+        b.score_pct
+            .partial_cmp(&a.score_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.games.cmp(&a.games))
+    });
+    top_specialists.truncate(5);
+
+    let mut top_next_moves = Vec::new();
+    if let Some(library) = lib
+        && max_move_samples > 0
+    {
+        let mut mv_map: std::collections::HashMap<String, (u32, f32)> =
+            std::collections::HashMap::new();
+        for hit in hits.iter().take(max_move_samples) {
+            let Ok(game) = library.load(hit.game_index) else {
+                continue;
+            };
+            let ml = game.mainline();
+            let Some(&next_idx) = ml.get(hit.matched_ply) else {
+                continue;
+            };
+            let Some(san) = game.nodes.get(next_idx).and_then(|n| n.mv.as_ref()).map(|m| m.san.as_str()) else {
+                continue;
+            };
+            if san.is_empty() {
+                continue;
+            }
+            let sc = match (hit.result.trim(), hit.structure_side) {
+                ("1-0", Color::White) | ("0-1", Color::Black) => 1.0f32,
+                ("1/2-1/2", _) => 0.5f32,
+                ("0-1", Color::White) | ("1-0", Color::Black) => 0.0f32,
+                _ => 0.5f32,
+            };
+            let e = mv_map.entry(san.to_string()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += sc;
+        }
+        top_next_moves = mv_map
+            .into_iter()
+            .map(|(san, (count, sum))| NextMoveStat {
+                san,
+                count,
+                score_pct: (sum / count as f32) * 100.0,
+            })
+            .collect();
+        top_next_moves.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.san.cmp(&b.san)));
+        top_next_moves.truncate(6);
+    }
+
+    SearchHitSummary {
+        total: hits.len(),
+        structure_wins: wins,
+        draws,
+        structure_losses: losses,
+        avg_ply: ply_sum as f32 / hits.len() as f32,
+        avg_elo: (elo_cnt > 0).then(|| (elo_sum / u64::from(elo_cnt)) as u32),
+        top_specialists,
+        top_next_moves,
     }
 }
 
@@ -5685,6 +6089,9 @@ where
                 )
             });
 
+            let need_streak = u32::from(compiled.min_consecutive_plies.max(1));
+            let mut streak = 0u32;
+            let mut streak_start_ply = 0u32;
             let mut inspect_ply = |ply: u32, pos: &Chess| -> bool {
                 if ply < compiled.min_ply {
                     return true;
@@ -5693,11 +6100,19 @@ where
                     if let Some(orient) = compiled.matches_position_oriented(pos)
                         && compiled.accepts_result_for_orientation(meta.result, orient)
                     {
-                        let flipped =
-                            orient.includes_flipped() && orient == MatchOrientation::Flipped;
-                        match_found = Some((ply as usize, flipped));
-                        return false;
+                        if streak == 0 {
+                            streak_start_ply = ply;
+                        }
+                        streak += 1;
+                        if streak >= need_streak {
+                            let flipped =
+                                orient.includes_flipped() && orient == MatchOrientation::Flipped;
+                            match_found = Some((streak_start_ply as usize, flipped));
+                            return false;
+                        }
+                        return true;
                     }
+                    streak = 0;
                     return true;
                 }
                 let board = pos.board();
@@ -6537,6 +6952,11 @@ mod tests {
             extra_clauses: q.extra_clauses.clone(),
             side_to_move: SideToMoveFilter::White,
             ignore_color_flip: true,
+            overrides_preset: None,
+            require_bishop_pair: None,
+            opposite_colored_bishops: false,
+            queenless: false,
+            min_consecutive_plies: 1,
         };
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6590,6 +7010,11 @@ mod tests {
             extra_clauses: Vec::new(),
             side_to_move: SideToMoveFilter::Any,
             ignore_color_flip: true,
+            overrides_preset: None,
+            require_bishop_pair: None,
+            opposite_colored_bishops: false,
+            queenless: false,
+            min_consecutive_plies: 1,
         };
         let found = find_custom_override(
             std::slice::from_ref(&ov),
@@ -6600,6 +7025,102 @@ mod tests {
             Some(StructurePreset::NajdorfQueensideB5.label())
         );
         assert!(find_custom_override(&[ov], StructurePreset::najdorf_classical_compat()).is_none());
+    }
+
+    #[test]
+    fn not_piece_constraint_matching_mirror_and_json_round_trip() {
+        let pos_with_knights =
+            pos_from_fen("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1");
+        let pos_moved_knights =
+            pos_from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w KQkq - 0 1");
+
+        let mut squares = [SquareConstraint::Any; 64];
+        squares[Square::G8.to_u32() as usize] =
+            SquareConstraint::NotPiece(Piece::new(Color::Black, Role::Knight));
+        squares[Square::B1.to_u32() as usize] =
+            SquareConstraint::NotPiece(Piece::new(Color::White, Role::Knight));
+        let q = PositionQuery {
+            squares,
+            ignore_color_flip: false,
+            ..PositionQuery::default()
+        };
+        let compiled = CompiledPattern::from_query(&q);
+        assert!(!compiled.matches_position(&pos_with_knights));
+        assert!(compiled.matches_position(&pos_moved_knights));
+
+        // Color-flipped single constraint: "no Black knight on g8" mirrored also accepts
+        // "no White knight on g1" (even if Black knight is still on g8).
+        let mut squares_single = [SquareConstraint::Any; 64];
+        squares_single[Square::G8.to_u32() as usize] =
+            SquareConstraint::NotPiece(Piece::new(Color::Black, Role::Knight));
+        let q_single = PositionQuery {
+            squares: squares_single,
+            ignore_color_flip: true,
+            ..PositionQuery::default()
+        };
+        let cs = CompiledPattern::from_query(&q_single);
+        let both_home = pos_from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        assert!(!cs.matches_position(&both_home));
+        let black_g8_moved_white_g1_home =
+            pos_from_fen("rnbqkb1r/pppppppp/5n2/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        assert!(cs.matches_position(&black_g8_moved_white_g1_home));
+        let white_g1_moved_black_g8_home =
+            pos_from_fen("rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b KQkq - 0 1");
+        assert!(cs.matches_position(&white_g1_moved_black_g8_home));
+
+        // Non-flipped strictly requires Black's knight off g8.
+        let q_strict = PositionQuery {
+            squares: squares_single,
+            ignore_color_flip: false,
+            ..PositionQuery::default()
+        };
+        let c_strict = CompiledPattern::from_query(&q_strict);
+        assert!(c_strict.matches_position(&black_g8_moved_white_g1_home));
+        assert!(!c_strict.matches_position(&white_g1_moved_black_g8_home));
+
+        // JSON serialization / deserialization round-trip including `!BN` / `!WN`.
+        let preset = CustomStructurePreset {
+            name: "Classic Grünfeld Exchange".to_string(),
+            squares,
+            extra_clauses: Vec::new(),
+            side_to_move: SideToMoveFilter::Any,
+            ignore_color_flip: true,
+            overrides_preset: Some(StructurePreset::GrunfeldCenter),
+            require_bishop_pair: Some(Color::White),
+            opposite_colored_bishops: false,
+            queenless: true,
+            min_consecutive_plies: 3,
+        };
+        let json_str = export_single_preset_json(&preset).unwrap();
+        assert!(json_str.contains("\"!BN\""));
+        assert!(json_str.contains("\"!WN\""));
+        assert!(json_str.contains("\"GrunfeldCenter\""));
+        let parsed = load_custom_presets_json(&json_str).unwrap();
+        assert_eq!(parsed, vec![preset.clone()]);
+        assert_eq!(
+            resolved_override_preset(&parsed[0]),
+            Some(StructurePreset::GrunfeldCenter)
+        );
+        assert_eq!(
+            find_custom_override(&parsed, StructurePreset::GrunfeldCenter)
+                .map(|p| p.name.as_str()),
+            Some("Classic Grünfeld Exchange")
+        );
+    }
+
+    #[test]
+    fn structure_preset_id_round_trips_all_variants() {
+        let mut seen = HashSet::new();
+        for preset in StructurePreset::ALL {
+            let id = preset.id();
+            assert!(seen.insert(id), "duplicate preset id {id}");
+            assert_eq!(StructurePreset::from_id(id), Some(preset));
+            assert_eq!(
+                StructurePreset::from_id(&id.to_ascii_lowercase()),
+                Some(preset)
+            );
+        }
+        assert_eq!(StructurePreset::from_id("does_not_exist"), None);
     }
 
     #[test]
@@ -6996,6 +7517,123 @@ mod tests {
         let hits_mar = search_library(&lib, &q_mar, 50, |_, _, _| {}, &cancel);
         let hit_indices_mar: Vec<usize> = hits_mar.iter().map(|h| h.game_index).collect();
         assert_eq!(hit_indices_mar, vec![3, 4]);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn dynamic_constraints_consecutive_plies_and_hit_stats() {
+        let pos_from_fen = |s: &str| -> Chess {
+            s.parse::<crate::chess::Fen>()
+                .unwrap()
+                .into_position(crate::chess::CastlingMode::Standard)
+                .unwrap()
+        };
+        // Position with White bishop pair, Black knights only, no queens.
+        let pos_bp_qless = pos_from_fen("4k3/8/8/8/8/2n1n3/2BB4/4K3 w - - 0 1");
+        let mut q = PositionQuery::default();
+        q.ignore_color_flip = false;
+        q.require_bishop_pair = Some(Color::White);
+        q.queenless = true;
+        assert!(q.compile().matches_position(&pos_bp_qless));
+
+        q.require_bishop_pair = Some(Color::Black);
+        assert!(!q.compile().matches_position(&pos_bp_qless));
+
+        // Opposite-colored bishops check (c1 is dark: file=2,rank=0 -> even;
+        // e6 is light: file=4,rank=5 -> odd).
+        let pos_ocb = pos_from_fen("4k3/8/4b3/8/8/8/8/2B1K3 w - - 0 1");
+        let mut q_ocb = PositionQuery::default();
+        q_ocb.opposite_colored_bishops = true;
+        q_ocb.queenless = true;
+        assert!(q_ocb.compile().matches_position(&pos_ocb));
+
+        let pos_scb = pos_from_fen("4k3/8/3b4/8/8/8/8/2B1K3 w - - 0 1");
+        assert!(!q_ocb.compile().matches_position(&pos_scb));
+
+        // Consecutive-ply streak: game 1 stays queenless 4+ plies; game 2 only 1 ply (ends right after Qxe7+ Bxe7).
+        let pgn = "\
+[Event \"Test\"]\n\
+[White \"Carlsen, Magnus\"]\n\
+[Black \"Nepomniachtchi, Ian\"]\n\
+[WhiteElo \"2830\"]\n\
+[BlackElo \"2790\"]\n\
+[Result \"1-0\"]\n\n\
+1. e4 e5 2. Qh5 Nc6 3. Bc4 g6 4. Qf3 1-0\n\n\
+[Event \"Test\"]\n\
+[White \"Carlsen, Magnus\"]\n\
+[Black \"Ding, Liren\"]\n\
+[WhiteElo \"2830\"]\n\
+[BlackElo \"2780\"]\n\
+[Result \"1/2-1/2\"]\n\n\
+1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6 4. Nf3 Nxe4 5. Qe2 Qe7 6. d3 Nf6 7. Qxe7+ Bxe7 8. Be2 O-O 9. O-O 1/2-1/2\n\n\
+[Event \"Test\"]\n\
+[White \"Firouzja, Alireza\"]\n\
+[Black \"Gukesh, D\"]\n\
+[WhiteElo \"2760\"]\n\
+[BlackElo \"2780\"]\n\
+[Result \"0-1\"]\n\n\
+1. e4 e5 2. Nf3 Nf6 3. Nxe5 d6 4. Nf3 Nxe4 5. Qe2 Qe7 6. d3 Nf6 7. Qxe7+ Bxe7 0-1\n";
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "brett-dynamic-search-{}-{nanos}.pgn",
+            std::process::id()
+        ));
+        fs::write(&path, pgn).unwrap();
+        let lib = crate::library::open_library(&path).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let mut q_streak = PositionQuery::default();
+        q_streak.queenless = true;
+        q_streak.min_ply = 1;
+        q_streak.min_consecutive_plies = 3;
+        let hits_3 = search_library(lib.as_ref(), &q_streak, 50, |_, _, _| {}, &cancel);
+        assert_eq!(hits_3.iter().map(|h| h.game_index).collect::<Vec<_>>(), vec![1]);
+
+        q_streak.min_consecutive_plies = 1;
+        let hits_all_qless = search_library(lib.as_ref(), &q_streak, 50, |_, _, _| {}, &cancel);
+        assert_eq!(
+            hits_all_qless.iter().map(|h| h.game_index).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let stats = compute_hit_stats(&hits_all_qless, Some(lib.as_ref()), 20);
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.draws, 1);
+        assert_eq!(stats.structure_losses, 1);
+        assert!(stats.avg_elo.is_some());
+        assert!(!stats.top_next_moves.is_empty());
+
+        // Also test top_specialists (>= 2 games) on a broad query hitting games 0 and 1 (Carlsen twice).
+        let mut q_any = PositionQuery::default();
+        q_any.min_ply = 1;
+        q_any.max_ply = 6;
+        q_any.metadata.player_white = "Carlsen".to_string();
+        let carlsen_hits = search_library(lib.as_ref(), &q_any, 50, |_, _, _| {}, &cancel);
+        let c_stats = compute_hit_stats(&carlsen_hits, Some(lib.as_ref()), 20);
+        assert_eq!(c_stats.structure_wins, 1);
+        assert_eq!(c_stats.draws, 1);
+        assert_eq!(c_stats.top_specialists.first().map(|s| s.games), Some(2));
+
+        // JSON round-trip with dynamic fields preserved.
+        let preset = CustomStructurePreset {
+            name: "Queenless Bishop Pair".to_string(),
+            squares: [SquareConstraint::Any; 64],
+            extra_clauses: Vec::new(),
+            side_to_move: SideToMoveFilter::Any,
+            ignore_color_flip: true,
+            overrides_preset: None,
+            require_bishop_pair: Some(Color::White),
+            opposite_colored_bishops: true,
+            queenless: true,
+            min_consecutive_plies: 4,
+        };
+        let raw_json = export_single_preset_json(&preset).unwrap();
+        let parsed = load_custom_presets_json(&raw_json).unwrap();
+        assert_eq!(parsed, vec![preset]);
 
         let _ = fs::remove_file(path);
     }

@@ -3528,23 +3528,130 @@ fn merge_one_header(headers: &mut Vec<(String, String)>, key: &str, value: &str)
 /// Merge headers and move tree from `incoming` into `base`, keeping the
 /// richest value per tag, preserving `Brett:*` section tags, and preferring
 /// the game with variations/annotations/longer mainline.
-fn merge_headers(base: &mut Game, incoming: &Game) {
+/// Enrich `base` in-place from a duplicate `incoming` game:
+/// - Fills missing headers (`WhiteFideId`, `BlackFideId`, `TimeControl`, `ECO`,
+///   `Opening`, `WhiteTitle`, `BlackTitle`, `Event`, `Site`, `Round`, Elos, etc.)
+/// - Backfills missing `[%clk]`, `[%eval]`, comments, and NAGs along the shared
+///   mainline prefix.
+/// - Extends `base`'s mainline when `incoming` continues further along the exact
+///   same move sequence (e.g. incomplete live broadcast later finished).
+///
+/// Returns `true` when `base` received any new metadata or move data.
+pub fn merge_game_enrichment(base: &mut Game, incoming: &Game) -> bool {
+    let mut changed = false;
+    let prev_hdrs = base.headers.clone();
     for (key, value) in &incoming.headers {
         merge_one_header(&mut base.headers, key, value);
     }
+    if base.headers != prev_hdrs {
+        changed = true;
+    }
+
+    // Walk shared mainline prefix and backfill clocks, evals, comments, NAGs.
+    let mut a_cur = 0usize;
+    let mut b_cur = 0usize;
+    loop {
+        let a_next = base
+            .nodes
+            .get(a_cur)
+            .and_then(|n| n.children.first())
+            .copied();
+        let b_next = incoming
+            .nodes
+            .get(b_cur)
+            .and_then(|n| n.children.first())
+            .copied();
+        match (a_next, b_next) {
+            (Some(an), Some(bn)) => {
+                let a_uci = base.nodes[an].mv.as_ref().map(|m| m.uci.as_str());
+                let b_uci = incoming.nodes[bn].mv.as_ref().map(|m| m.uci.as_str());
+                if a_uci != b_uci {
+                    break;
+                }
+                let bn_ref = &incoming.nodes[bn];
+                let an_mut = &mut base.nodes[an];
+                if an_mut.clock.is_none() && bn_ref.clock.is_some() {
+                    an_mut.clock = bn_ref.clock;
+                    changed = true;
+                }
+                if an_mut.eval.is_none() && bn_ref.eval.is_some() {
+                    an_mut.eval = bn_ref.eval.clone();
+                    changed = true;
+                }
+                if an_mut.comment.trim().is_empty() && !bn_ref.comment.trim().is_empty() {
+                    an_mut.comment = bn_ref.comment.clone();
+                    changed = true;
+                }
+                for &nag in &bn_ref.nags {
+                    if !an_mut.nags.contains(&nag) {
+                        an_mut.nags.push(nag);
+                        changed = true;
+                    }
+                }
+                a_cur = an;
+                b_cur = bn;
+            }
+            (None, Some(mut bn)) => {
+                // Incoming continues the exact same mainline further — append it.
+                loop {
+                    let mut cloned = incoming.nodes[bn].clone();
+                    cloned.parent = Some(a_cur);
+                    cloned.children.clear();
+                    let new_idx = base.nodes.len();
+                    base.nodes.push(cloned);
+                    base.nodes[a_cur].children.push(new_idx);
+                    a_cur = new_idx;
+                    changed = true;
+                    let Some(next) = incoming.nodes[bn].children.first().copied() else {
+                        break;
+                    };
+                    bn = next;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
     if tree_richness(incoming) > tree_richness(base) {
         let headers = std::mem::take(&mut base.headers);
         let errors = std::mem::take(&mut base.errors);
-        *base = incoming.clone();
-        // Restore protected base headers (especially existing `Brett:*` Source tags) first,
-        // then overlay incoming richer non-Brett headers.
-        let incoming_headers = std::mem::take(&mut base.headers);
+        let mut richer = incoming.clone();
+        // Copy any clocks/comments/evals that only `base` had along the mainline.
+        let mut r_cur = 0usize;
+        let mut o_cur = 0usize;
+        while let (Some(&rn), Some(&on)) = (
+            richer.nodes.get(r_cur).and_then(|n| n.children.first()),
+            base.nodes.get(o_cur).and_then(|n| n.children.first()),
+        ) {
+            if richer.nodes[rn].mv.as_ref().map(|m| m.uci.as_str())
+                != base.nodes[on].mv.as_ref().map(|m| m.uci.as_str())
+            {
+                break;
+            }
+            if richer.nodes[rn].clock.is_none() && base.nodes[on].clock.is_some() {
+                richer.nodes[rn].clock = base.nodes[on].clock;
+            }
+            if richer.nodes[rn].eval.is_none() && base.nodes[on].eval.is_some() {
+                richer.nodes[rn].eval = base.nodes[on].eval.clone();
+            }
+            if richer.nodes[rn].comment.trim().is_empty() && !base.nodes[on].comment.trim().is_empty()
+            {
+                richer.nodes[rn].comment = base.nodes[on].comment.clone();
+            }
+            r_cur = rn;
+            o_cur = on;
+        }
+        let incoming_headers = std::mem::take(&mut richer.headers);
+        *base = richer;
         base.headers = headers;
         for (key, value) in &incoming_headers {
             merge_one_header(&mut base.headers, key, value);
         }
         base.errors.extend(errors);
+        changed = true;
     }
+    changed
 }
 
 /// Deduplicate games arriving from several sources.
@@ -3645,7 +3752,7 @@ pub fn deduplicate_and_merge_games(sources: Vec<(SourceTag, Vec<Game>)>) -> Vec<
 
             if let Some(idx) = matched_idx {
                 let entry = &mut out[idx];
-                merge_headers(&mut entry.game, &game);
+                let _ = merge_game_enrichment(&mut entry.game, &game);
                 if let Some(oid) = online_id {
                     online_id_buckets.entry(oid).or_insert(idx);
                 }
@@ -8481,6 +8588,42 @@ mod tests {
         assert_eq!(merged.first_year, 2022);
         assert_eq!(merged.last_year, 2026);
         assert_eq!(merged.game_indices, vec![10, 12, 15]);
+    }
+
+    #[test]
+    fn merge_game_enrichment_backfills_headers_clocks_evals_comments_and_extension() {
+        let mut base = crate::domain::parse_pgn(
+            b"[Event \"Club Match\"]\n\
+              [White \"Alpha, Alice\"]\n\
+              [Black \"Beta, Bob\"]\n\
+              [Result \"1-0\"]\n\n\
+              1. e4 e5 2. Nf3 1-0\n",
+        )
+        .unwrap()
+        .remove(0);
+        let incoming = crate::domain::parse_pgn(
+            b"[Event \"Club Match\"]\n\
+              [White \"Alpha, Alice\"]\n\
+              [Black \"Beta, Bob\"]\n\
+              [WhiteFideId \"1234567\"]\n\
+              [BlackFideId \"7654321\"]\n\
+              [Result \"1-0\"]\n\n\
+              1. e4 {[%clk 1:30:00][%eval 0.25] Main choice} e5! 2. Nf3 Nc6 3. Bb5 1-0\n",
+        )
+        .unwrap()
+        .remove(0);
+        let changed = merge_game_enrichment(&mut base, &incoming);
+        assert!(changed);
+        assert_eq!(base.header("WhiteFideId"), Some("1234567"));
+        assert_eq!(base.header("BlackFideId"), Some("7654321"));
+        assert!(base.has_clocks());
+        let e4_node = base.nodes[0].children[0];
+        assert!(base.nodes[e4_node].comment.contains("Main choice"));
+        assert!(base.nodes[e4_node].eval.is_some());
+        let e5_node = base.nodes[e4_node].children[0];
+        assert!(!base.nodes[e5_node].nags.is_empty());
+        // Extended mainline should now reach 3. Bb5 (5 plies).
+        assert_eq!(base.mainline_len(), 5);
     }
 }
 

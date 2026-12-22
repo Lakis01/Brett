@@ -584,6 +584,7 @@ impl EngineSlotConfig {
         EngineOptions {
             threads: self.threads.clamp(1, 256),
             hash_mb: self.hash_mb.clamp(1, 131_072),
+            syzygy_path: None,
         }
     }
 
@@ -610,6 +611,8 @@ pub struct EnginePrefs {
     pub heuristic_supersede: bool,
     /// Configured local engine slots (arbitrarily many).
     pub engines: Vec<EngineSlotConfig>,
+    /// Optional local Syzygy tablebase directory passed to UCI engines.
+    pub syzygy_path: Option<PathBuf>,
 }
 
 impl Default for EnginePrefs {
@@ -627,6 +630,7 @@ impl Default for EnginePrefs {
                 hash_mb: 16,
                 enabled: true,
             }],
+            syzygy_path: None,
         }
     }
 }
@@ -653,6 +657,7 @@ impl EnginePrefs {
             cache_engine_analysis,
             heuristic_supersede,
             engines,
+            syzygy_path: None,
         }
     }
 
@@ -665,13 +670,16 @@ impl EnginePrefs {
     }
 
     pub fn options(&self) -> EngineOptions {
-        self.engines.first().map_or(
+        let mut opts = self.engines.first().map_or(
             EngineOptions {
                 threads: self.threads.clamp(1, 256),
                 hash_mb: self.hash_mb.clamp(1, 131_072),
+                syzygy_path: None,
             },
             EngineSlotConfig::options,
-        )
+        );
+        opts.syzygy_path = self.syzygy_path.clone();
+        opts
     }
 
     /// Parse a config file. Unknown or malformed fields fall back to defaults;
@@ -762,6 +770,13 @@ impl EnginePrefs {
             });
         }
 
+        let syzygy_path = value
+            .get("syzygy_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+
         Self {
             path,
             threads,
@@ -769,6 +784,7 @@ impl EnginePrefs {
             cache_engine_analysis,
             heuristic_supersede,
             engines,
+            syzygy_path,
         }
     }
 
@@ -794,6 +810,7 @@ impl EnginePrefs {
             "cache_engine_analysis": self.cache_engine_analysis,
             "heuristic_supersede": self.heuristic_supersede,
             "engines": engines_json,
+            "syzygy_path": self.syzygy_path.as_ref().map(|path| path.display().to_string()),
         }))
         .unwrap_or_default()
     }

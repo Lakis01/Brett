@@ -2225,16 +2225,17 @@ mod tests {
         let options = EngineOptions {
             threads: 2,
             hash_mb: 64,
+            syzygy_path: None,
         };
-        let key = ReviewKey::new(game, config, 0, "/usr/bin/stockfish", options);
+        let key = ReviewKey::new(game, config, 0, "/usr/bin/stockfish", options.clone());
 
         assert_eq!(
             key,
-            ReviewKey::new(game, config, 0, "/usr/bin/stockfish", options)
+            ReviewKey::new(game, config, 0, "/usr/bin/stockfish", options.clone())
         );
         assert_ne!(
             key,
-            ReviewKey::new(game, config, 2, "/usr/bin/stockfish", options)
+            ReviewKey::new(game, config, 2, "/usr/bin/stockfish", options.clone())
         );
         assert_ne!(
             key,
@@ -2245,12 +2246,12 @@ mod tests {
                 },
                 0,
                 "/usr/bin/stockfish",
-                options
+                options.clone()
             )
         );
         assert_ne!(
             key,
-            ReviewKey::new(game, config, 0, "/opt/stockfish", options)
+            ReviewKey::new(game, config, 0, "/opt/stockfish", options.clone())
         );
         assert_ne!(
             key,
@@ -2261,7 +2262,8 @@ mod tests {
                 "/usr/bin/stockfish",
                 EngineOptions {
                     threads: 4,
-                    hash_mb: 64
+                    hash_mb: 64,
+                    syzygy_path: None,
                 }
             )
         );
@@ -2274,7 +2276,8 @@ mod tests {
                 "/usr/bin/stockfish",
                 EngineOptions {
                     threads: 2,
-                    hash_mb: 128
+                    hash_mb: 128,
+                    syzygy_path: None,
                 }
             )
         );
@@ -2282,10 +2285,10 @@ mod tests {
         let other = crate::domain::parse_pgn(b"[Event \"Other\"]\n\n1. d4 d5 *\n").unwrap();
         assert_ne!(
             key,
-            ReviewKey::new(&other[0], config, 0, "/usr/bin/stockfish", options)
+            ReviewKey::new(&other[0], config, 0, "/usr/bin/stockfish", options.clone())
         );
         assert_eq!(
-            ReviewKey::new(game, config, usize::MAX, "/usr/bin/stockfish", options),
+            ReviewKey::new(game, config, usize::MAX, "/usr/bin/stockfish", options.clone()),
             ReviewKey::new(
                 game,
                 config,

@@ -604,3 +604,68 @@ fn review_report_builds_svg_graph_typst_bundle_and_keeps_source_game_untouched()
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn print_studio_presets_write_typst_and_svg_bundles() {
+    let dir = std::env::temp_dir().join(format!(
+        "brett-print-studio-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = crate::print::PrintMeta {
+        source: "Brett Studio Test".to_string(),
+        owner: "Tester".to_string(),
+        date: "2026-12-22".to_string(),
+    };
+
+    // 1. Prep Dossier
+    let dossier = crate::print::PrepDossierDoc {
+        meta: meta.clone(),
+        title: "Prep Dossier — Alpha".to_string(),
+        subtitle: "White vs Sicilian".to_string(),
+        bullets: vec![("Games".to_string(), "42".to_string())],
+        table_headers: vec!["Line".to_string(), "P(hit)".to_string()],
+        table_rows: vec![vec!["1. e4 c5 2. Nf3".to_string(), "18.5%".to_string()]],
+        diagrams: vec![crate::print::StudioDiagram {
+            title: "Battleground 1".to_string(),
+            subtitle: "1. e4 c5".to_string(),
+            solution: "Opp sample 12g".to_string(),
+            svg: crate::print::render_board_svg(&crate::chess::Chess::default()),
+        }],
+    };
+    let d_typ = dir.join("dossier.typ");
+    let d_bundle = crate::print::typst::write_prep_dossier_bundle(&d_typ, &dossier).unwrap();
+    assert!(d_bundle.source.exists());
+    assert_eq!(d_bundle.diagrams.len(), 1);
+    assert!(std::fs::read_to_string(&d_bundle.source).unwrap().contains("Prep Dossier"));
+
+    // 2. Tactical Worksheet
+    let card = crate::srs_drills::DrillCard::new(
+        "d1".to_string(),
+        crate::srs_drills::DrillSource::MyGamesBlunder,
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3".to_string(),
+        vec!["f1b5".to_string()],
+        crate::chess::Color::White,
+        "Test Blunder".to_string(),
+    );
+    let ws = crate::print::build_tactical_worksheet("Worksheet", "1 item", &[card], meta.clone());
+    let w_typ = dir.join("worksheet.typ");
+    let w_bundle = crate::print::typst::write_tactical_worksheet_bundle(&w_typ, &ws).unwrap();
+    assert!(w_bundle.source.exists());
+    assert_eq!(w_bundle.diagrams.len(), 1);
+    assert!(std::fs::read_to_string(&w_bundle.source).unwrap().contains("Answer Key"));
+
+    // 3. Structure Handout
+    let handout = crate::print::build_structure_handout(crate::search::StructureFamily::Carlsbad, meta);
+    let h_typ = dir.join("handout.typ");
+    let h_bundle = crate::print::typst::write_structure_handout_bundle(&h_typ, &handout).unwrap();
+    assert!(h_bundle.source.exists());
+    assert!(!h_bundle.diagrams.is_empty());
+    assert!(std::fs::read_to_string(&h_bundle.source).unwrap().contains("Carlsbad"));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -4,8 +4,10 @@
 //! starting a window. The binary is a thin wrapper around [`app::App`].
 
 pub mod account_finder;
+pub mod aliases;
 pub mod analysis_cache;
 pub mod app;
+pub mod batch_sweep;
 pub mod book;
 pub mod cbh;
 pub mod cbv;
@@ -33,6 +35,7 @@ pub mod pgn;
 pub mod photos;
 pub mod players;
 pub mod position;
+pub mod prep_intel;
 pub mod print;
 pub mod puzzles;
 pub mod recent;
@@ -44,7 +47,9 @@ pub mod search;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod srs_drills;
 pub mod structure_plans;
+pub mod tablebase;
 #[doc(hidden)]
 pub mod test_data;
 pub mod titles;

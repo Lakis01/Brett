@@ -5967,7 +5967,12 @@ pub fn build_broadcast_tree_for_season(
     season: LeagueSeason,
 ) -> Vec<LeagueTreeNode> {
     let target_start = season.effective_start_year();
-    let mut live_or_upcoming = Vec::new();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut live_tours = Vec::new();
+    let mut upcoming_tours = Vec::new();
     let mut completed = Vec::new();
     for tour in tours {
         if let Some(target_y) = target_start
@@ -5977,11 +5982,29 @@ pub fn build_broadcast_tree_for_season(
             continue;
         }
         let is_live = tour.rounds.iter().any(|r| r.ongoing);
-        let subtitle = match (&tour.location, &tour.info) {
+        let next_upcoming = tour
+            .rounds
+            .iter()
+            .filter(|r| !r.ongoing && !r.finished)
+            .find(|r| r.starts_at_ms.is_some() || r.starts_after_previous);
+        let upcoming_hint = next_upcoming.and_then(|r| {
+            crate::live::format_expected_start_compact(
+                r.starts_at_ms,
+                r.starts_after_previous,
+                now_ms,
+            )
+            .map(|when| format!("⏱ {when}"))
+        });
+        let base_subtitle = match (&tour.location, &tour.info) {
             (Some(loc), Some(info)) => format!("{loc} · {info}"),
             (Some(loc), None) => loc.clone(),
             (None, Some(info)) => info.clone(),
             (None, None) => String::new(),
+        };
+        let subtitle = match (base_subtitle.is_empty(), upcoming_hint) {
+            (true, Some(hint)) => hint,
+            (false, Some(hint)) if !is_live => format!("{hint} · {base_subtitle}"),
+            _ => base_subtitle,
         };
         let label = if target_start.is_none() {
             tour.name.clone()
@@ -6000,19 +6023,30 @@ pub fn build_broadcast_tree_for_season(
             },
         };
         if is_live {
-            live_or_upcoming.push(leaf);
+            live_tours.push(leaf);
+        } else if next_upcoming.is_some() {
+            upcoming_tours.push(leaf);
         } else {
             completed.push(leaf);
         }
     }
     let mut out = Vec::new();
-    if !live_or_upcoming.is_empty() {
+    if !live_tours.is_empty() {
         out.push(LeagueTreeNode {
             id: "bc:live".to_string(),
             label: "Live now".to_string(),
             priority: 5,
             children: Vec::new(),
-            leaves: live_or_upcoming,
+            leaves: live_tours,
+        });
+    }
+    if !upcoming_tours.is_empty() {
+        out.push(LeagueTreeNode {
+            id: "bc:upcoming".to_string(),
+            label: "Upcoming".to_string(),
+            priority: 7,
+            children: Vec::new(),
+            leaves: upcoming_tours,
         });
     }
     if !completed.is_empty() {

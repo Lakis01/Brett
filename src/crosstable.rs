@@ -62,6 +62,12 @@ pub struct RoundRobinTable {
     pub points: Vec<f32>,
     /// Sonneborn-Berger scores.
     pub sb: Vec<f32>,
+    /// Buchholz scores (sum of opponents' total points).
+    pub buchholz: Vec<f32>,
+    /// Tournament performance ratings.
+    pub tpr: Vec<Option<u32>>,
+    /// Live FIDE rating delta estimates (0.1 Elo precision).
+    pub elo_delta: Vec<Option<f32>>,
 }
 
 /// One ranked Swiss row.
@@ -73,8 +79,10 @@ pub struct SwissRow {
     pub draws: u32,
     pub losses: u32,
     pub points: f32,
+    pub buchholz: f32,
     pub sb: f32,
     pub tpr: Option<u32>,
+    pub elo_delta: Option<f32>,
 }
 
 /// Swiss standings, sorted by points -> SB -> direct encounter -> elo.
@@ -199,6 +207,23 @@ fn category_for(avg: Option<u32>) -> Option<u32> {
     }
 }
 
+/// Compute FIDE rating delta (`K = 10` for ≥ 2400, else `K = 20`) from
+/// `(opponent_elo, score)` pairs, rounded to 0.1 Elo.
+#[must_use]
+pub fn fide_elo_delta(player_elo: u32, games: &[(u32, f32)]) -> f32 {
+    if games.is_empty() {
+        return 0.0;
+    }
+    let k = if player_elo >= 2400 { 10.0_f64 } else { 20.0_f64 };
+    let mut delta = 0.0_f64;
+    for &(opp_elo, score) in games {
+        let diff = (f64::from(opp_elo) - f64::from(player_elo)).clamp(-400.0, 400.0);
+        let expected = 1.0 / (1.0 + 10.0_f64.powf(diff / 400.0));
+        delta += k * (f64::from(score) - expected);
+    }
+    ((delta * 10.0).round() / 10.0) as f32
+}
+
 /// Performance rating via inverted logistic curve, clamped at the ends.
 fn performance_rating(avg_opp: f64, score: f64, played: usize) -> Option<u32> {
     if played == 0 {
@@ -239,6 +264,9 @@ pub fn build_crosstable(
             matrix: Vec::new(),
             points: Vec::new(),
             sb: Vec::new(),
+            buchholz: Vec::new(),
+            tpr: Vec::new(),
+            elo_delta: Vec::new(),
         }),
     };
 
@@ -328,15 +356,41 @@ fn build_round_robin(
 
     let totals: Vec<f32> = halves.iter().map(|h| *h as f32 / 2.0).collect();
     let mut sb = vec![0.0f32; n];
-    for (i, sb_i) in sb.iter_mut().enumerate() {
+    let mut buchholz = vec![0.0f32; n];
+    let mut tpr_vec: Vec<Option<u32>> = vec![None; n];
+    let mut delta_vec: Vec<Option<f32>> = vec![None; n];
+    for i in 0..n {
         let mut s = 0.0;
-        for (j, total_j) in totals.iter().enumerate() {
+        let mut bh = 0.0;
+        let mut opp_pairs: Vec<(u32, f32)> = Vec::new();
+        let mut opp_elos: Vec<u32> = Vec::new();
+        for j in 0..n {
             if i == j {
                 continue;
             }
-            s += vs.get(&(i, j)).copied().unwrap_or(0.0) * *total_j;
+            let played = matrix[i][j].len();
+            if played > 0 {
+                bh += totals[j] * played as f32;
+                if let Some(oe) = elo_map.get(&names[j]).copied().flatten() {
+                    for cell in &matrix[i][j] {
+                        opp_elos.push(oe);
+                        opp_pairs.push((oe, f32::from(cell.half_points) / 2.0));
+                    }
+                }
+            }
+            s += vs.get(&(i, j)).copied().unwrap_or(0.0) * totals[j];
         }
-        *sb_i = s;
+        sb[i] = s;
+        buchholz[i] = bh;
+        if !opp_elos.is_empty() {
+            let avg = opp_elos.iter().map(|e| f64::from(*e)).sum::<f64>() / opp_elos.len() as f64;
+            tpr_vec[i] = performance_rating(avg, f64::from(totals[i]), opp_elos.len());
+        }
+        if let Some(pe) = elo_map.get(&names[i]).copied().flatten()
+            && !opp_pairs.is_empty()
+        {
+            delta_vec[i] = Some(fide_elo_delta(pe, &opp_pairs));
+        }
     }
 
     let elo_of = |i: usize| -> u32 { elo_map.get(&names[i]).copied().flatten().unwrap_or(0) };
@@ -362,6 +416,9 @@ fn build_round_robin(
     let permute = |v: &[f32]| order.iter().map(|&i| v[i]).collect::<Vec<_>>();
     let points = permute(&totals);
     let sb_sorted = permute(&sb);
+    let buchholz_sorted = permute(&buchholz);
+    let tpr_sorted = order.iter().map(|&i| tpr_vec[i]).collect::<Vec<_>>();
+    let delta_sorted = order.iter().map(|&i| delta_vec[i]).collect::<Vec<_>>();
     let players = order.iter().map(|&i| names[i].clone()).collect::<Vec<_>>();
     let elos = order
         .iter()
@@ -379,6 +436,9 @@ fn build_round_robin(
         matrix: m2,
         points,
         sb: sb_sorted,
+        buchholz: buchholz_sorted,
+        tpr: tpr_sorted,
+        elo_delta: delta_sorted,
     }
 }
 
@@ -439,16 +499,28 @@ fn build_swiss(games: &[TournamentGame], elo_map: &HashMap<String, Option<u32>>)
         .iter()
         .map(|(p, a)| {
             let points = a.halves as f32 / 2.0;
+            let buchholz = a
+                .scored
+                .iter()
+                .map(|(opp, _)| totals.get(opp).copied().unwrap_or(0.0))
+                .sum();
             let sb = a
                 .scored
                 .iter()
                 .map(|(opp, h)| f32::from(*h) / 2.0 * totals.get(opp).copied().unwrap_or(0.0))
                 .sum();
-            let opp_elos: Vec<u32> = a
+            let opp_pairs: Vec<(u32, f32)> = a
                 .scored
                 .iter()
-                .filter_map(|(opp, _)| elo_map.get(opp).copied().flatten())
+                .filter_map(|(opp, h)| {
+                    elo_map
+                        .get(opp)
+                        .copied()
+                        .flatten()
+                        .map(|oe| (oe, f32::from(*h) / 2.0))
+                })
                 .collect();
+            let opp_elos: Vec<u32> = opp_pairs.iter().map(|(e, _)| *e).collect();
             let tpr = if opp_elos.is_empty() {
                 None
             } else {
@@ -456,15 +528,21 @@ fn build_swiss(games: &[TournamentGame], elo_map: &HashMap<String, Option<u32>>)
                     opp_elos.iter().map(|e| f64::from(*e)).sum::<f64>() / opp_elos.len() as f64;
                 performance_rating(avg, f64::from(points), a.scored.len())
             };
+            let my_elo = elo_map.get(p).copied().flatten();
+            let elo_delta = my_elo
+                .filter(|_| !opp_pairs.is_empty())
+                .map(|pe| fide_elo_delta(pe, &opp_pairs));
             SwissRow {
                 player: p.clone(),
-                elo: elo_map.get(p).copied().flatten(),
+                elo: my_elo,
                 wins: a.wins,
                 draws: a.draws,
                 losses: a.losses,
                 points,
+                buchholz,
                 sb,
                 tpr,
+                elo_delta,
             }
         })
         .collect();
@@ -489,6 +567,116 @@ fn build_swiss(games: &[TournamentGame], elo_map: &HashMap<String, Option<u32>>)
             .then_with(|| a.player.cmp(&b.player))
     });
     SwissTable { rows }
+}
+
+/// Convert a slice of parsed [`crate::domain::Game`]s (e.g. live broadcast
+/// round games or league rosters) directly into a [`Crosstable`].
+#[must_use]
+pub fn build_crosstable_from_games(event: &str, games: &[crate::domain::Game]) -> Crosstable {
+    let tg: Vec<TournamentGame> = games
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| TournamentGame {
+            game_index: idx,
+            white: g.white().to_string(),
+            black: g.black().to_string(),
+            white_title: g.header("WhiteTitle").map(str::to_string),
+            black_title: g.header("BlackTitle").map(str::to_string),
+            white_elo: g
+                .header("WhiteElo")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&e| e > 0),
+            black_elo: g
+                .header("BlackElo")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&e| e > 0),
+            result: g.result().to_string(),
+            round: g.header("Round").unwrap_or("").to_string(),
+            date: g.date().to_string(),
+        })
+        .collect();
+    build_crosstable(event, "", None, &tg)
+}
+
+/// Return uniform ranked standings rows for Swiss, Round-Robin, or Match tables.
+#[must_use]
+pub fn standings_rows(table: &Crosstable) -> Vec<SwissRow> {
+    match &table.kind {
+        CrosstableKind::Swiss(sw) => sw.rows.clone(),
+        CrosstableKind::RoundRobin(rr) => rr
+            .players
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut w = 0u32;
+                let mut d = 0u32;
+                let mut l = 0u32;
+                for j in 0..rr.players.len() {
+                    if i == j {
+                        continue;
+                    }
+                    for cell in &rr.matrix[i][j] {
+                        match cell.half_points {
+                            2 => w += 1,
+                            1 => d += 1,
+                            _ => l += 1,
+                        }
+                    }
+                }
+                SwissRow {
+                    player: name.clone(),
+                    elo: rr.elos.get(i).copied().flatten(),
+                    wins: w,
+                    draws: d,
+                    losses: l,
+                    points: rr.points.get(i).copied().unwrap_or(0.0),
+                    buchholz: rr.buchholz.get(i).copied().unwrap_or(0.0),
+                    sb: rr.sb.get(i).copied().unwrap_or(0.0),
+                    tpr: rr.tpr.get(i).copied().flatten(),
+                    elo_delta: rr.elo_delta.get(i).copied().flatten(),
+                }
+            })
+            .collect(),
+        CrosstableKind::Match(mt) => {
+            let mut rows = Vec::new();
+            for p in &mt.players {
+                let mut w = 0u32;
+                let mut d = 0u32;
+                let mut l = 0u32;
+                for e in &mt.entries {
+                    let is_w = &e.white == p;
+                    let is_b = &e.black == p;
+                    if !is_w && !is_b {
+                        continue;
+                    }
+                    match (e.result.trim(), is_w) {
+                        ("1-0", true) | ("0-1", false) => w += 1,
+                        ("1/2-1/2", _) => d += 1,
+                        ("0-1", true) | ("1-0", false) => l += 1,
+                        _ => {}
+                    }
+                }
+                rows.push(SwissRow {
+                    player: p.clone(),
+                    elo: None,
+                    wins: w,
+                    draws: d,
+                    losses: l,
+                    points: w as f32 + d as f32 * 0.5,
+                    buchholz: 0.0,
+                    sb: 0.0,
+                    tpr: None,
+                    elo_delta: None,
+                });
+            }
+            rows.sort_by(|a, b| {
+                b.points
+                    .partial_cmp(&a.points)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            rows
+        }
+    }
 }
 
 #[cfg(test)]
@@ -686,5 +874,48 @@ mod tests {
             ],
         );
         assert!(rr_sparse.partial_table_notice().is_some());
+    }
+
+    #[test]
+    fn fide_elo_delta_buchholz_and_standings_rows_work() {
+        // K=10 for >= 2400: even score vs equal opponent gives 0.0; win gives +5.0.
+        assert!((fide_elo_delta(2500, &[(2500, 1.0)]) - 5.0).abs() < 0.15);
+        assert!((fide_elo_delta(2500, &[(2500, 0.5)]) - 0.0).abs() < 0.05);
+        // K=20 for < 2400: win vs equal opponent gives +10.0.
+        assert!((fide_elo_delta(2200, &[(2200, 1.0)]) - 10.0).abs() < 0.15);
+
+        let mut g1 = crate::domain::Game::default();
+        g1.set_header("White", "Alpha".into());
+        g1.set_header("Black", "Beta".into());
+        g1.set_header("WhiteElo", "2450".into());
+        g1.set_header("BlackElo", "2450".into());
+        g1.set_header("Result", "1-0".into());
+        g1.set_header("Round", "1".into());
+
+        let mut g2 = crate::domain::Game::default();
+        g2.set_header("White", "Gamma".into());
+        g2.set_header("Black", "Alpha".into());
+        g2.set_header("WhiteElo", "2450".into());
+        g2.set_header("BlackElo", "2450".into());
+        g2.set_header("Result", "0-1".into());
+        g2.set_header("Round", "2".into());
+
+        let mut g3 = crate::domain::Game::default();
+        g3.set_header("White", "Beta".into());
+        g3.set_header("Black", "Gamma".into());
+        g3.set_header("WhiteElo", "2450".into());
+        g3.set_header("BlackElo", "2450".into());
+        g3.set_header("Result", "1-0".into());
+        g3.set_header("Round", "3".into());
+
+        let table = build_crosstable_from_games("Open Test", &[g1, g2, g3]);
+        let rows = standings_rows(&table);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].player, "Alpha");
+        assert!((rows[0].points - 2.0).abs() < 0.01);
+        assert!(rows[0].buchholz > 0.0);
+        assert!(rows[0].elo_delta.is_some_and(|d| d > 9.0));
+        assert_eq!(rows[1].player, "Beta");
+        assert_eq!(rows[2].player, "Gamma");
     }
 }

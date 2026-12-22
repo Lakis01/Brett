@@ -29,11 +29,13 @@ pub fn default_engine_path() -> PathBuf {
 }
 
 /// Common UCI engine resources applied when the engine advertises the options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineOptions {
     pub threads: u32,
     /// Transposition-table size in megabytes.
     pub hash_mb: u32,
+    /// Optional local Syzygy endgame tablebase folder passed via `SyzygyPath`.
+    pub syzygy_path: Option<PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -41,6 +43,7 @@ impl Default for EngineOptions {
         Self {
             threads: 1,
             hash_mb: 16,
+            syzygy_path: None,
         }
     }
 }
@@ -176,9 +179,19 @@ impl EngineHandle {
             })
             .context("spawning engine reader thread")?;
 
+        let worker_options = options.clone();
         thread::Builder::new()
             .name("brett-engine-worker".to_string())
-            .spawn(move || run_worker(child, stdin, commands_rx, lines_rx, events_tx, options))
+            .spawn(move || {
+                run_worker(
+                    child,
+                    stdin,
+                    commands_rx,
+                    lines_rx,
+                    events_tx,
+                    worker_options,
+                )
+            })
             .context("spawning engine worker thread")?;
 
         Ok(Self {
@@ -195,7 +208,7 @@ impl EngineHandle {
     }
 
     pub fn options(&self) -> EngineOptions {
-        self.options
+        self.options.clone()
     }
 
     /// Queue a search. Any search currently running is stopped first.
@@ -387,6 +400,17 @@ fn handle_line(
             let _ = write_line(
                 stdin,
                 &format!("setoption name Hash value {}", options.hash_mb.max(1)),
+            );
+        }
+        if let Some(syzygy) = options
+            .syzygy_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            && state.advertised_options.contains("SyzygyPath")
+        {
+            let _ = write_line(
+                stdin,
+                &format!("setoption name SyzygyPath value {}", syzygy.display()),
             );
         }
         let _ = write_line(stdin, "isready");
@@ -637,6 +661,7 @@ done
             EngineOptions {
                 threads: 3,
                 hash_mb: 64,
+                syzygy_path: None,
             },
         )
         .unwrap();

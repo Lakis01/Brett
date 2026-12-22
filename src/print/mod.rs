@@ -18,6 +18,127 @@ pub mod typst;
 #[cfg(test)]
 mod tests;
 
+/// Render a standalone SVG diagram for any chess position.
+#[must_use]
+pub fn render_board_svg(pos: &Chess) -> String {
+    board::board_svg(pos)
+}
+
+/// One diagram entry for a Prep Dossier, Tactical Worksheet, or Structure Handout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioDiagram {
+    pub title: String,
+    pub subtitle: String,
+    pub solution: String,
+    pub svg: String,
+}
+
+/// Printable opponent or team-match scouting dossier.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrepDossierDoc {
+    pub meta: PrintMeta,
+    pub title: String,
+    pub subtitle: String,
+    pub bullets: Vec<(String, String)>,
+    pub table_headers: Vec<String>,
+    pub table_rows: Vec<Vec<String>>,
+    pub diagrams: Vec<StudioDiagram>,
+}
+
+/// Two-page tactical worksheet (page 1: puzzles, page 2: answer key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TacticalWorksheetDoc {
+    pub meta: PrintMeta,
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<StudioDiagram>,
+}
+
+/// Strategic pawn-structure handout with SVG diagrams and White/Black plans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructureHandoutDoc {
+    pub meta: PrintMeta,
+    pub family_name: String,
+    pub plans: Vec<StudioDiagram>,
+}
+
+/// Build a printable [`StructureHandoutDoc`] for any [`crate::search::StructureFamily`].
+#[must_use]
+pub fn build_structure_handout(
+    family: crate::search::StructureFamily,
+    meta: PrintMeta,
+) -> StructureHandoutDoc {
+    let mut plans = Vec::new();
+    for plan in crate::structure_plans::plans_for_family(family) {
+        let Ok(fen) = plan.setup_fen.parse::<Fen>() else {
+            continue;
+        };
+        let Ok(pos) = fen.into_position(crate::chess::CastlingMode::Standard) else {
+            continue;
+        };
+        let side = if plan.side == Color::White {
+            "White"
+        } else {
+            "Black"
+        };
+        plans.push(StudioDiagram {
+            title: format!("{side} Plan {}: {}", plan.plan_number, plan.title),
+            subtitle: if plan.animated_moves.is_empty() {
+                String::new()
+            } else {
+                format!("Moves: {}", plan.animated_moves.join(" "))
+            },
+            solution: plan.summary.to_string(),
+            svg: board::board_svg(&pos),
+        });
+    }
+    StructureHandoutDoc {
+        meta,
+        family_name: family.label().to_string(),
+        plans,
+    }
+}
+
+/// Build a printable [`TacticalWorksheetDoc`] from a slice of [`crate::srs_drills::DrillCard`]s.
+#[must_use]
+pub fn build_tactical_worksheet(
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    cards: &[crate::srs_drills::DrillCard],
+    meta: PrintMeta,
+) -> TacticalWorksheetDoc {
+    let mut items = Vec::new();
+    for card in cards {
+        let Ok(fen) = card.fen.parse::<Fen>() else {
+            continue;
+        };
+        let Ok(pos) = fen.into_position(crate::chess::CastlingMode::Standard) else {
+            continue;
+        };
+        let turn = if card.solver_color == Color::White {
+            "White to play"
+        } else {
+            "Black to play"
+        };
+        let swing = card
+            .eval_swing_cp
+            .map(|c| format!(" ({:.1})", c as f32 / 100.0))
+            .unwrap_or_default();
+        items.push(StudioDiagram {
+            title: card.context_label.clone(),
+            subtitle: turn.to_string(),
+            solution: format!("{}{swing}", card.solution_uci.join(" ")),
+            svg: board::board_svg(&pos),
+        });
+    }
+    TacticalWorksheetDoc {
+        meta,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        items,
+    }
+}
+
 /// The orthodox starting position, used to decide whether a game needs an
 /// explicit start FEN in its printed heading.
 const STANDARD_START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
