@@ -1,0 +1,48 @@
+name: Feature request / Roadmap suggestion
+description: Suggest a new feature, workflow improvement, or roadmap item
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping shape Brett! Before submitting, you can glance at the current **[ROADMAP.md](https://github.com/Lakis01/Brett/blob/main/ROADMAP.md)** and [open feature requests](https://github.com/Lakis01/Brett/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement) to see what is already planned.
+
+        **No coding required** — practical ideas from tournament and club players are especially welcome!
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature / Area
+      options:
+        - General / UI / Touchscreen
+        - Databases (.2cbh / .cbh / .si4 / .pgn)
+        - Position Search & Structure Plans
+        - Opponent Preparation / Smart Predictor
+        - Opening Tree & Reference Sources
+        - Engine Analysis, Tablebases & Game Review
+        - Repertoire & Spaced-Repetition Drills
+        - Live Games & Broadcasts (Lichess / Chess.com)
+        - League Portal & TWIC PGN Import
+        - Print Studio (Typst / PDF)
+        - Windows / macOS / Packaging
+        - Other
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do today, and what feels missing or awkward?
+      placeholder: "When preparing for a weekend tournament round..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed feature or behavior
+      description: Describe how you'd like it to work.
+      placeholder: "It would be really helpful if Brett could..."
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: References, screenshots, or willingness to test (optional)
+      description: Links to similar tools/features, mockups, or whether you'd like to test a build if implemented.

@@ -126,6 +126,7 @@ struct PlayerBadge {
     clock: Option<Clock>,
     clock_ticking: bool,
     initial_clock_centis: Option<u64>,
+    tc_note: Option<String>,
     color: Color,
 }
 
@@ -457,6 +458,8 @@ struct LiveClockState {
     active_turn: Option<Color>,
     anchored_at: Instant,
     ongoing: bool,
+    parsed_tc: Option<crate::live::ParsedTimeControl>,
+    time_control_label: Option<String>,
 }
 
 /// Update live clock state without resetting `anchored_at` when a poll returns
@@ -485,6 +488,8 @@ fn update_live_clock_state(
     } else {
         raw_b
     };
+    let prev_tc = prev.and_then(|p| p.parsed_tc.clone());
+    let prev_tc_label = prev.and_then(|p| p.time_control_label.clone());
     if let Some(prev) = prev
         && prev.game_key == game_key
         && prev.mainline_plies == mainline_plies
@@ -506,6 +511,8 @@ fn update_live_clock_state(
             active_turn,
             anchored_at: prev.anchored_at,
             ongoing,
+            parsed_tc: prev_tc,
+            time_control_label: prev_tc_label,
         };
     }
     LiveClockState {
@@ -520,8 +527,21 @@ fn update_live_clock_state(
         active_turn,
         anchored_at: now,
         ongoing,
+        parsed_tc: prev_tc,
+        time_control_label: prev_tc_label,
     }
 }
+
+#[derive(Clone, Debug, Default)]
+enum LivePlayerStatsState {
+    #[default]
+    Idle,
+    Loading(String),
+    Ready(Box<crate::live::LivePlayerStats>),
+    Error(String),
+}
+
+type LivePlayerStatsMsg = (String, String, Result<crate::live::LivePlayerStats, String>);
 
 #[derive(Clone, Debug)]
 struct LiveRematchWatch {
@@ -2427,6 +2447,13 @@ pub struct App {
     live_rematch_rx: Option<mpsc::Receiver<Option<crate::live::LiveGameEntry>>>,
     live_watching_target: Option<crate::live::LiveRefreshTarget>,
     live_watching_meta: Option<(crate::live::LivePlayerInfo, crate::live::LivePlayerInfo)>,
+    live_watching_tour_id: Option<String>,
+    live_watching_source: Option<crate::live::LiveSource>,
+    live_auto_open_game_id: Option<String>,
+    live_player_stats_key: Option<String>,
+    live_player_stats_state: LivePlayerStatsState,
+    live_player_stats_rx: Option<mpsc::Receiver<LivePlayerStatsMsg>>,
+    live_player_stats_cache: HashMap<String, crate::live::LivePlayerStats>,
     live_last_refresh: Option<Instant>,
     live_avatar_cache: HashMap<String, egui::TextureHandle>,
     live_avatar_rx: Option<mpsc::Receiver<LiveAvatarMsg>>,
@@ -3377,6 +3404,13 @@ impl App {
             live_rematch_rx: None,
             live_watching_target: None,
             live_watching_meta: None,
+            live_watching_tour_id: None,
+            live_watching_source: None,
+            live_auto_open_game_id: None,
+            live_player_stats_key: None,
+            live_player_stats_state: LivePlayerStatsState::Idle,
+            live_player_stats_rx: None,
+            live_player_stats_cache: HashMap::new(),
             live_last_refresh: None,
             live_avatar_cache: HashMap::new(),
             live_avatar_rx: None,
@@ -12947,6 +12981,540 @@ impl App {
         self.select_player(index);
     }
 
+    /// Open a player profile from a live game strip or live standings and fetch
+    /// corresponding Lichess broadcast tournament statistics or user profile stats.
+    fn open_live_player_profile(&mut self, name: &str, color: Option<Color>) {
+        let index = self.players.ensure_player(name);
+        let player_key = self
+            .players
+            .get(index)
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| players::player_key(name).unwrap_or_else(|| name.to_lowercase()));
+        let matched_live = self.live_watching_meta.as_ref().and_then(|(w, b)| match color {
+            Some(Color::White) => Some(w.clone()),
+            Some(Color::Black) => Some(b.clone()),
+            None => {
+                if players::player_key(&w.name).as_deref() == Some(player_key.as_str())
+                    || w.name.eq_ignore_ascii_case(name)
+                {
+                    Some(w.clone())
+                } else if players::player_key(&b.name).as_deref() == Some(player_key.as_str())
+                    || b.name.eq_ignore_ascii_case(name)
+                {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            }
+        });
+        if let Some(live_info) = matched_live.as_ref()
+            && let Some(summary) = self.players.get_mut(index)
+        {
+            if summary.title.is_none() {
+                summary.title = live_info.title;
+            }
+            if summary.country.is_none()
+                && let Some(cc) = live_info.country_code.as_deref()
+            {
+                summary.country = country::normalize(cc);
+            }
+            if summary.fide_id.is_none()
+                && let Some(fid) = live_info.fide_id.filter(|&id| id > 0)
+            {
+                summary.fide_id = Some(fid.to_string());
+            }
+        }
+        self.select_player(index);
+
+        let tour_id = self
+            .live_watching_tour_id
+            .clone()
+            .or_else(|| self.live_selected_tour.clone());
+        let tour_name = if !self.live_watching_tour_name.trim().is_empty() {
+            self.live_watching_tour_name.clone()
+        } else if let Some(tid) = tour_id.as_deref() {
+            self.live_broadcasts
+                .iter()
+                .find(|b| b.tour_id == tid)
+                .map(|b| b.tour_name.clone())
+                .unwrap_or_else(|| "Broadcast".to_string())
+        } else {
+            "Broadcast".to_string()
+        };
+        let source = self.live_watching_source.or_else(|| {
+            (self.live_sub_source == LiveSubSource::LichessBroadcasts && tour_id.is_some())
+                .then_some(crate::live::LiveSource::LichessBroadcast)
+        });
+        let raw_name = matched_live
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                self.current.as_ref().and_then(|g| match color {
+                    Some(Color::White) => Some(g.white().to_string()),
+                    Some(Color::Black) => Some(g.black().to_string()),
+                    None => None,
+                })
+            })
+            .unwrap_or_else(|| name.to_string());
+        let fide_id = matched_live.as_ref().and_then(|m| m.fide_id).or_else(|| {
+            self.players
+                .get(index)
+                .and_then(|p| p.fide_id.as_deref())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&id| id > 0)
+        });
+
+        let Some(src) = source else {
+            return;
+        };
+        match src {
+            crate::live::LiveSource::LichessBroadcast => {
+                let Some(tid) = tour_id.filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                let cache_key = format!("bc:{tid}:{player_key}");
+                self.live_player_stats_key = Some(player_key.clone());
+                if let Some(cached) = self.live_player_stats_cache.get(&cache_key).cloned() {
+                    self.apply_live_player_stats_to_summary(&player_key, &cached);
+                    self.live_player_stats_state = LivePlayerStatsState::Ready(Box::new(cached));
+                    self.live_player_stats_rx = None;
+                    return;
+                }
+                self.live_player_stats_state = LivePlayerStatsState::Loading(raw_name.clone());
+                let (tx, rx) = mpsc::channel();
+                self.live_player_stats_rx = Some(rx);
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let res = crate::live::fetch_lichess_broadcast_player_stats(
+                        &tid,
+                        &tour_name,
+                        &raw_name,
+                        fide_id,
+                    )
+                    .map(crate::live::LivePlayerStats::Broadcast)
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send((player_key, cache_key, res));
+                    ctx.request_repaint();
+                });
+            }
+            crate::live::LiveSource::LichessServer => {
+                let uname = raw_name.trim().to_string();
+                if uname.is_empty() || uname.eq_ignore_ascii_case("Featured opponent") {
+                    return;
+                }
+                let cache_key = format!("lu:{}", uname.to_ascii_lowercase());
+                self.live_player_stats_key = Some(player_key.clone());
+                if let Some(cached) = self.live_player_stats_cache.get(&cache_key).cloned() {
+                    self.apply_live_player_stats_to_summary(&player_key, &cached);
+                    self.live_player_stats_state = LivePlayerStatsState::Ready(Box::new(cached));
+                    self.live_player_stats_rx = None;
+                    return;
+                }
+                self.live_player_stats_state = LivePlayerStatsState::Loading(uname.clone());
+                let (tx, rx) = mpsc::channel();
+                self.live_player_stats_rx = Some(rx);
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let res = crate::live::fetch_lichess_user_stats(&uname)
+                        .map(crate::live::LivePlayerStats::LichessUser)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send((player_key, cache_key, res));
+                    ctx.request_repaint();
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_live_player_stats_to_summary(
+        &mut self,
+        player_key: &str,
+        stats: &crate::live::LivePlayerStats,
+    ) {
+        let Some(idx) = self.players.find_key(player_key) else {
+            return;
+        };
+        let Some(summary) = self.players.get_mut(idx) else {
+            return;
+        };
+        match stats {
+            crate::live::LivePlayerStats::Broadcast(s) => {
+                if summary.title.is_none() {
+                    summary.title = s.title;
+                }
+                if summary.country.is_none()
+                    && let Some(fed) = s.fed.as_deref()
+                {
+                    summary.country = country::normalize(fed);
+                }
+                if summary.fide_id.is_none()
+                    && let Some(fid) = s.fide_id.filter(|&id| id > 0)
+                {
+                    summary.fide_id = Some(fid.to_string());
+                }
+                if summary.birth_year.is_none() {
+                    summary.birth_year = s.birth_year;
+                }
+                if s.fide_standard.is_some() {
+                    summary.fide_standard = s.fide_standard;
+                }
+                if s.fide_rapid.is_some() {
+                    summary.fide_rapid = s.fide_rapid;
+                }
+                if s.fide_blitz.is_some() {
+                    summary.fide_blitz = s.fide_blitz;
+                }
+            }
+            crate::live::LivePlayerStats::LichessUser(u) => {
+                if summary.title.is_none() {
+                    summary.title = u.title;
+                }
+                if summary.country.is_none()
+                    && let Some(cc) = u.country_code.as_deref()
+                {
+                    summary.country = country::normalize(cc);
+                }
+                if summary.fide_standard.is_none() {
+                    summary.fide_standard = u.fide_rating;
+                }
+            }
+        }
+    }
+
+    fn live_player_stats_section(&mut self, ui: &mut Ui, player: &PlayerSummary) {
+        if self.live_player_stats_key.as_deref() != Some(player.key.as_str()) {
+            return;
+        }
+        let mut open_broadcast_game: Option<(String, String, String)> = None;
+        let state = self.live_player_stats_state.clone();
+        match state {
+            LivePlayerStatsState::Idle => return,
+            LivePlayerStatsState::Loading(who) => {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Loading Lichess statistics for {who}…"))
+                            .small()
+                            .weak(),
+                    );
+                });
+            }
+            LivePlayerStatsState::Error(err) => {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Lichess stats unavailable: {err}"))
+                        .small()
+                        .weak(),
+                );
+            }
+            LivePlayerStatsState::Ready(stats) => match *stats {
+                crate::live::LivePlayerStats::Broadcast(s) => {
+                ui.separator();
+                let link_url = format!(
+                    "https://lichess.org/broadcast/-/{}/players/{}",
+                    s.tour_id, s.player_id
+                );
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.hyperlink_to(RichText::new("Lichess ↗").small(), &link_url);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Lichess Broadcast · {}",
+                                        if s.tour_name.trim().is_empty() {
+                                            "Tournament"
+                                        } else {
+                                            s.tour_name.trim()
+                                        }
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(GOLD),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if let Some(rank) = s.rank {
+                        ui.label(
+                            RichText::new(format!("Rank #{rank}"))
+                                .small()
+                                .monospace()
+                                .strong(),
+                        );
+                    }
+                    let score_txt = if (s.score.fract()).abs() < 0.01 {
+                        format!("{:.0}/{}", s.score, s.played)
+                    } else {
+                        format!("{:.1}/{}", s.score, s.played)
+                    };
+                    ui.label(
+                        RichText::new(format!("Score {score_txt}"))
+                            .small()
+                            .monospace(),
+                    );
+                    if let Some(perf) = s.performance {
+                        let q = if s.performance_uncertain { "?" } else { "" };
+                        ui.label(
+                            RichText::new(format!("Perf {perf}{q}"))
+                                .small()
+                                .monospace(),
+                        );
+                    }
+                    if let Some(diff) = s.rating_diff {
+                        let col = if diff > 0 {
+                            Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                        } else if diff < 0 {
+                            Color32::from_rgb(0xE0, 0x6C, 0x75)
+                        } else {
+                            MUTED
+                        };
+                        ui.label(
+                            RichText::new(format!("Δ{diff:+}"))
+                                .small()
+                                .monospace()
+                                .color(col),
+                        );
+                    }
+                });
+                if s.fide_standard.is_some() || s.fide_rapid.is_some() || s.fide_blitz.is_some() {
+                    let mut fide_parts = Vec::new();
+                    if let Some(r) = s.fide_standard {
+                        fide_parts.push(format!("Std {r}"));
+                    }
+                    if let Some(r) = s.fide_rapid {
+                        fide_parts.push(format!("Rpd {r}"));
+                    }
+                    if let Some(r) = s.fide_blitz {
+                        fide_parts.push(format!("Blz {r}"));
+                    }
+                    ui.label(
+                        RichText::new(format!("FIDE: {}", fide_parts.join(" · ")))
+                            .small()
+                            .monospace()
+                            .weak(),
+                    );
+                }
+                if !s.tiebreaks.is_empty() {
+                    let tb_line: Vec<String> = s
+                        .tiebreaks
+                        .iter()
+                        .map(|tb| {
+                            if tb.points.fract().abs() < 0.01 {
+                                format!("{} {:.0}", tb.code, tb.points)
+                            } else {
+                                format!("{} {:.1}", tb.code, tb.points)
+                            }
+                        })
+                        .collect();
+                    ui.label(RichText::new(tb_line.join(" · ")).small().monospace().weak());
+                }
+                if !s.games.is_empty() {
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("live-bc-player-games", &s.tour_id, &s.player_id))
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (gi, g) in s.games.iter().enumerate() {
+                                let sq = match g.color {
+                                    Color::White => "⬜",
+                                    Color::Black => "⬛",
+                                };
+                                let pts_col = match g.points.as_str() {
+                                    "1" => Color32::from_rgb(0x7E, 0xD3, 0x8A),
+                                    "0" => Color32::from_rgb(0xE0, 0x6C, 0x75),
+                                    _ => MUTED,
+                                };
+                                let resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new(format!("R{}", gi + 1))
+                                                .small()
+                                                .monospace()
+                                                .weak(),
+                                        );
+                                        ui.label(RichText::new(sq).small());
+                                        if let Some(t) = g.opponent_title {
+                                            paint_gold_title_pill(ui, t.short());
+                                        }
+                                        if let Some(fed) = g
+                                            .opponent_fed
+                                            .as_deref()
+                                            .and_then(country::normalize)
+                                        {
+                                            let (fr, _) = ui.allocate_exact_size(
+                                                vec2(14.0, 10.0),
+                                                Sense::hover(),
+                                            );
+                                            flags::paint_flag(&ui.painter_at(fr), fed, fr);
+                                        }
+                                        let opp_label = match g.opponent_rating {
+                                            Some(r) => format!("{} ({r})", g.opponent_name),
+                                            None => g.opponent_name.clone(),
+                                        };
+                                        let btn = ui.add(
+                                            egui::Button::new(RichText::new(opp_label).small())
+                                                .frame(false)
+                                                .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if let Some(d) = g.rating_diff {
+                                                    let dc = if d > 0 {
+                                                        Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                                                    } else if d < 0 {
+                                                        Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                                    } else {
+                                                        MUTED
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!("{d:+}"))
+                                                            .small()
+                                                            .monospace()
+                                                            .color(dc),
+                                                    );
+                                                }
+                                                let pts_disp = if g.points == "1/2" {
+                                                    "½"
+                                                } else {
+                                                    g.points.as_str()
+                                                };
+                                                ui.label(
+                                                    RichText::new(pts_disp)
+                                                        .small()
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(pts_col),
+                                                );
+                                            },
+                                        );
+                                        btn
+                                    })
+                                    .inner;
+                                if resp.on_hover_text("Open this broadcast game").clicked() {
+                                    open_broadcast_game = Some((
+                                        g.round_id.clone(),
+                                        g.game_id.clone(),
+                                        s.tour_name.clone(),
+                                    ));
+                                }
+                            }
+                        });
+                }
+            }
+            crate::live::LivePlayerStats::LichessUser(u) => {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.hyperlink_to(RichText::new("Lichess ↗").small(), &u.url);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Lichess Profile · @{}", u.username))
+                                        .small()
+                                        .strong()
+                                        .color(GOLD),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                if !u.perfs.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        for p in &u.perfs {
+                            let prov = if p.provisional { "?" } else { "" };
+                            let prog_col = if p.prog > 0 {
+                                Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                            } else if p.prog < 0 {
+                                Color32::from_rgb(0xE0, 0x6C, 0x75)
+                            } else {
+                                MUTED
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.label(RichText::new(&p.label).small().weak());
+                                ui.label(
+                                    RichText::new(format!("{}{prov}", p.rating))
+                                        .small()
+                                        .monospace()
+                                        .strong(),
+                                );
+                                if p.prog != 0 {
+                                    ui.label(
+                                        RichText::new(format!("{:+}", p.prog))
+                                            .small()
+                                            .monospace()
+                                            .color(prog_col),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(format!("({})", p.games))
+                                        .small()
+                                        .monospace()
+                                        .weak(),
+                                );
+                            });
+                        }
+                    });
+                }
+                if u.total_games > 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            RichText::new(format!("{} games ·", u.total_games))
+                                .small()
+                                .weak(),
+                        );
+                        player_wdl_labels(ui, u.wins, u.draws, u.losses, true);
+                    });
+                    record_bar(ui, u.wins, u.draws, u.losses);
+                }
+                if let Some(loc) = u.location.as_deref().filter(|s| !s.is_empty()) {
+                    ui.label(RichText::new(loc).small().weak());
+                }
+                if let Some(bio) = u.bio.as_deref().filter(|s| !s.is_empty()) {
+                    let clipped: String = bio.replace('\n', " ").chars().take(180).collect();
+                    let clipped = if bio.chars().count() > 180 {
+                        format!("{clipped}…")
+                    } else {
+                        clipped
+                    };
+                    ui.add(egui::Label::new(RichText::new(clipped).small().weak()).wrap());
+                }
+            }
+            },
+        }
+        if let Some((round_id, game_id, tour_name)) = open_broadcast_game {
+            if let Some(found) = self
+                .live_entries
+                .iter()
+                .find(|e| {
+                    e.url
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|tail| tail == game_id)
+                })
+                .cloned()
+            {
+                self.open_live_game_entry(found);
+            } else {
+                self.live_auto_open_game_id = Some(game_id);
+                self.fetch_live_broadcast_round(round_id, tour_name);
+            }
+        }
+    }
+
     /// Load the Wikipedia card for a profile. Database installation and
     /// player-directory builds never trigger requests; batch enrichment is a
     /// separate explicit action in Settings.
@@ -21801,7 +22369,7 @@ impl App {
                                 let site_owned = game.header("Site").map(str::to_string);
                                 let width = ui.available_width();
                                 let row_medals = db_medals::from_game(game);
-                                let resp = game_row(
+                                let (resp, _drag_resp) = game_row(
                                     ui,
                                     false,
                                     &prefix,
@@ -21815,6 +22383,8 @@ impl App {
                                     42.0,
                                     None,
                                     player_color.map(|_| (result_badge.as_str(), outcome)),
+                                    false,
+                                    false,
                                 );
                                 paint_game_row_medals(ui, resp.rect, row_medals, player_color.is_some());
                                 if resp.clicked() {
@@ -21944,7 +22514,11 @@ impl App {
         // multi-source games (`prep_merged_games`) filtered by the session
         // filter and the facing colour. While the merged book is still
         // loading the legacy session list below is used instead.
-        let row_h = 42.0;
+        let touch_active = self.touch_ui_active();
+        let force_drag_scroll = self.touch_mode == TouchMode::On;
+        let suppress_hover =
+            ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+        let row_h = if touch_active { 50.0 } else { 42.0 };
         let merged_rows: Option<Vec<usize>> = if self.prep.is_some() && !is_filtered {
             self.prep_merged_list_positions()
         } else if self.prep.is_some() && is_filtered {
@@ -21979,74 +22553,78 @@ impl App {
             let mut merged_preview = None;
             let mut ctx_delete_prep: Option<usize> = None;
             let mut ctx_medal_prep: Option<(usize, MedalMenuAction)> = None;
-            egui::ScrollArea::vertical()
-                .id_salt("game-list")
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, merged.len(), |ui, range| {
-                    for pos in range {
-                        let Some(position) = merged.get(pos).copied() else {
-                            continue;
-                        };
-                        let Some(game) = self.prep_merged_games.get(position) else {
-                            continue;
-                        };
-                        let cat = players::classify_game_category(game);
-                        let type_color = self.game_category_color(cat);
-                        let subtitle =
-                            format!("{} · {} · {}", game.event(), game.date(), game.result());
-                        let site_owned = game.header("Site").map(str::to_string);
-                        let width = ui.available_width();
-                        let white_disp = self.display_player_name(game.white());
-                        let black_disp = self.display_player_name(game.black());
-                        let row_medals = db_medals::from_game(game);
-                        let mut response = game_row(
-                            ui,
-                            false,
-                            "",
-                            RowName::new(&white_disp, self.title_for_game(game, Color::White)),
-                            Some(RowName::new(
-                                &black_disp,
-                                self.title_for_game(game, Color::Black),
-                            )),
-                            "",
-                            &subtitle,
-                            site_owned.as_deref(),
-                            Some(game.event()),
-                            width,
-                            row_h - 2.0,
-                            Some(type_color),
-                            None,
-                        );
-                        paint_game_row_medals(ui, response.rect, row_medals, false);
-                        response = response.on_hover_text(cat.label());
-                        if response.sense.senses_drag() {
-                            response.dnd_set_drag_payload(GameRowDrag {
-                                source: GameDragSource::OwnedGame(Arc::new(game.clone())),
+            with_touch_scroll_style(ui, touch_active, |ui| {
+                touch_optimized_scroll_area("game-list", touch_active, force_drag_scroll)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, merged.len(), |ui, range| {
+                        for pos in range {
+                            let Some(position) = merged.get(pos).copied() else {
+                                continue;
+                            };
+                            let Some(game) = self.prep_merged_games.get(position) else {
+                                continue;
+                            };
+                            let cat = players::classify_game_category(game);
+                            let type_color = self.game_category_color(cat);
+                            let subtitle =
+                                format!("{} · {} · {}", game.event(), game.date(), game.result());
+                            let site_owned = game.header("Site").map(str::to_string);
+                            let width = ui.available_width();
+                            let white_disp = self.display_player_name(game.white());
+                            let black_disp = self.display_player_name(game.black());
+                            let row_medals = db_medals::from_game(game);
+                            let (mut response, drag_response) = game_row(
+                                ui,
+                                false,
+                                "",
+                                RowName::new(&white_disp, self.title_for_game(game, Color::White)),
+                                Some(RowName::new(
+                                    &black_disp,
+                                    self.title_for_game(game, Color::Black),
+                                )),
+                                "",
+                                &subtitle,
+                                site_owned.as_deref(),
+                                Some(game.event()),
+                                width,
+                                row_h - 2.0,
+                                Some(type_color),
+                                None,
+                                touch_active,
+                                touch_active,
+                            );
+                            paint_game_row_medals(ui, response.rect, row_medals, false);
+                            response = response.on_hover_text(cat.label());
+                            if drag_response.sense.senses_drag() {
+                                drag_response.dnd_set_drag_payload(GameRowDrag {
+                                    source: GameDragSource::OwnedGame(Arc::new(game.clone())),
+                                });
+                            }
+                            if !suppress_hover && response.hovered() {
+                                let id = format!("merged:{position}");
+                                if self.hover_dwell_ready(ui.ctx(), &id, false)
+                                    && !self.touch_hovered_game(&id)
+                                    && let Some(game) =
+                                        self.prep_merged_games.get(position).cloned()
+                                {
+                                    self.activate_hovered_game_browse(id, game);
+                                }
+                            }
+                            if response.clicked() {
+                                merged_preview = Some(position);
+                            }
+                            response.context_menu(|ui| {
+                                if let Some(action) = medals_context_submenu(ui, row_medals) {
+                                    ctx_medal_prep = Some((position, action));
+                                }
+                                if ui.button("Delete / hide game…").clicked() {
+                                    ctx_delete_prep = Some(position);
+                                    ui.close();
+                                }
                             });
                         }
-                        if response.hovered() {
-                            let id = format!("merged:{position}");
-                            if self.hover_dwell_ready(ui.ctx(), &id, false)
-                                && !self.touch_hovered_game(&id)
-                                && let Some(game) = self.prep_merged_games.get(position).cloned()
-                            {
-                                self.activate_hovered_game_browse(id, game);
-                            }
-                        }
-                        if response.clicked() {
-                            merged_preview = Some(position);
-                        }
-                        response.context_menu(|ui| {
-                            if let Some(action) = medals_context_submenu(ui, row_medals) {
-                                ctx_medal_prep = Some((position, action));
-                            }
-                            if ui.button("Delete / hide game…").clicked() {
-                                ctx_delete_prep = Some(position);
-                                ui.close();
-                            }
-                        });
-                    }
-                });
+                    });
+            });
             if let Some((position, action)) = ctx_medal_prep {
                 self.apply_medal_toggle_to_prep_game(position, action);
             }
@@ -22293,138 +22871,142 @@ impl App {
             .filter(|&idx| idx != self.active_db_index && !self.shelf_entry_read_only(idx))
             .map(|idx| (idx, self.shelf_entry_title(idx)))
             .collect();
-        egui::ScrollArea::vertical()
-            .id_salt("game-list")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, total_count, |ui, range| {
-                for pos in range {
-                    let Some(id) = (if use_prefiltered {
-                        rows.get(pos).copied()
-                    } else {
-                        self.session.id_at(pos)
-                    }) else {
-                        continue;
-                    };
-                    let Some(_) = self.session.slot(id) else {
-                        continue;
-                    };
-                    let headers = self.session.slot_headers(id);
-                    let header = |key: &str| {
-                        headers
-                            .and_then(|list| {
-                                list.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
-                            })
-                            .map(|(_, value)| value.as_str())
-                    };
-                    let white_name = self.session.slot_white(id);
-                    let black_name = self.session.slot_black(id);
-                    let date = header("Date").unwrap_or("????.??.??");
-                    let white_title = self.title_for_player_date(
-                        &white_name,
-                        date,
-                        title_from_tag(header("WhiteTitle")),
-                    );
-                    let black_title = self.title_for_player_date(
-                        &black_name,
-                        date,
-                        title_from_tag(header("BlackTitle")),
-                    );
-                    let cat = players::classify_headers_category(
-                        header("Event"),
-                        header("Site"),
-                        header("TimeControl"),
-                    );
-                    let type_color = self.game_category_color(cat);
-                    let raw_result = header("Result").unwrap_or("*");
-                    let my_color = self.my_games_player_color(&white_name, &black_name);
-                    let show_result_badge = self.active_db_is_my_games() || my_color.is_some();
-                    let subtitle = if show_result_badge {
-                        format!(
-                            "{} · {}",
-                            header("Event").unwrap_or("?"),
-                            header("Date").unwrap_or("????.??.??"),
-                        )
-                    } else {
-                        format!(
-                            "{} · {} · {}",
-                            header("Event").unwrap_or("?"),
-                            header("Date").unwrap_or("????.??.??"),
-                            raw_result
-                        )
-                    };
-                    let result_badge = standardize_result_badge(raw_result);
-                    let badge_outcome = my_color.and_then(|c| calc_player_outcome(raw_result, c));
-                    let site_owned = header("Site").map(str::to_string);
-                    let selected = (self.current_slot == Some(id)
-                        || self.selected_slots.contains(&id))
-                        && self.prep.is_none();
-                    let width = ui.available_width();
-                    let white_disp = self.display_player_name(&white_name);
-                    let black_disp = self.display_player_name(&black_name);
-                    let row_medals = self.session.slot_medals(id, &self.edited);
-                    let mut response = game_row(
-                        ui,
-                        selected,
-                        "",
-                        RowName::new(&white_disp, white_title),
-                        Some(RowName::new(&black_disp, black_title)),
-                        "",
-                        &subtitle,
-                        site_owned.as_deref(),
-                        header("Event"),
-                        width,
-                        row_h - 2.0,
-                        Some(type_color),
-                        show_result_badge.then_some((result_badge.as_str(), badge_outcome)),
-                    );
-                    paint_game_row_medals(ui, response.rect, row_medals, show_result_badge);
-                    response = response.on_hover_text(cat.label());
-                    if response.hovered() {
-                        let browse_id = format!("session:{id}");
-                        if self.hover_dwell_ready(ui.ctx(), &browse_id, false) {
-                            let was_same = self
-                                .hovered_game_browse
-                                .as_ref()
-                                .is_some_and(|b| b.id == browse_id);
-                            if !self.touch_hovered_game(&browse_id) {
-                                let game = self
-                                    .edited
-                                    .get(&id)
-                                    .cloned()
-                                    .or_else(|| self.session.load(id, &self.edited).ok());
-                                if let Some(game) = game {
-                                    self.activate_hovered_game_browse(browse_id, game);
+        with_touch_scroll_style(ui, touch_active, |ui| {
+            touch_optimized_scroll_area("game-list", touch_active, force_drag_scroll)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, total_count, |ui, range| {
+                    for pos in range {
+                        let Some(id) = (if use_prefiltered {
+                            rows.get(pos).copied()
+                        } else {
+                            self.session.id_at(pos)
+                        }) else {
+                            continue;
+                        };
+                        let Some(_) = self.session.slot(id) else {
+                            continue;
+                        };
+                        let headers = self.session.slot_headers(id);
+                        let header = |key: &str| {
+                            headers
+                                .and_then(|list| {
+                                    list.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
+                                })
+                                .map(|(_, value)| value.as_str())
+                        };
+                        let white_name = self.session.slot_white(id);
+                        let black_name = self.session.slot_black(id);
+                        let date = header("Date").unwrap_or("????.??.??");
+                        let white_title = self.title_for_player_date(
+                            &white_name,
+                            date,
+                            title_from_tag(header("WhiteTitle")),
+                        );
+                        let black_title = self.title_for_player_date(
+                            &black_name,
+                            date,
+                            title_from_tag(header("BlackTitle")),
+                        );
+                        let cat = players::classify_headers_category(
+                            header("Event"),
+                            header("Site"),
+                            header("TimeControl"),
+                        );
+                        let type_color = self.game_category_color(cat);
+                        let raw_result = header("Result").unwrap_or("*");
+                        let my_color = self.my_games_player_color(&white_name, &black_name);
+                        let show_result_badge = self.active_db_is_my_games() || my_color.is_some();
+                        let subtitle = if show_result_badge {
+                            format!(
+                                "{} · {}",
+                                header("Event").unwrap_or("?"),
+                                header("Date").unwrap_or("????.??.??"),
+                            )
+                        } else {
+                            format!(
+                                "{} · {} · {}",
+                                header("Event").unwrap_or("?"),
+                                header("Date").unwrap_or("????.??.??"),
+                                raw_result
+                            )
+                        };
+                        let result_badge = standardize_result_badge(raw_result);
+                        let badge_outcome =
+                            my_color.and_then(|c| calc_player_outcome(raw_result, c));
+                        let site_owned = header("Site").map(str::to_string);
+                        let selected = (self.current_slot == Some(id)
+                            || self.selected_slots.contains(&id))
+                            && self.prep.is_none();
+                        let width = ui.available_width();
+                        let white_disp = self.display_player_name(&white_name);
+                        let black_disp = self.display_player_name(&black_name);
+                        let row_medals = self.session.slot_medals(id, &self.edited);
+                        let (mut response, drag_response) = game_row(
+                            ui,
+                            selected,
+                            "",
+                            RowName::new(&white_disp, white_title),
+                            Some(RowName::new(&black_disp, black_title)),
+                            "",
+                            &subtitle,
+                            site_owned.as_deref(),
+                            header("Event"),
+                            width,
+                            row_h - 2.0,
+                            Some(type_color),
+                            show_result_badge.then_some((result_badge.as_str(), badge_outcome)),
+                            touch_active,
+                            touch_active,
+                        );
+                        paint_game_row_medals(ui, response.rect, row_medals, show_result_badge);
+                        response = response.on_hover_text(cat.label());
+                        if !suppress_hover && response.hovered() {
+                            let browse_id = format!("session:{id}");
+                            if self.hover_dwell_ready(ui.ctx(), &browse_id, false) {
+                                let was_same = self
+                                    .hovered_game_browse
+                                    .as_ref()
+                                    .is_some_and(|b| b.id == browse_id);
+                                if !self.touch_hovered_game(&browse_id) {
+                                    let game = self
+                                        .edited
+                                        .get(&id)
+                                        .cloned()
+                                        .or_else(|| self.session.load(id, &self.edited).ok());
+                                    if let Some(game) = game {
+                                        self.activate_hovered_game_browse(browse_id, game);
+                                    }
                                 }
-                            }
-                            if let Some(meta) = self.slot_search_meta.get(&id).copied()
-                                && let Some(browse) = self.hovered_game_browse.as_mut()
-                            {
-                                browse.hover_orientation = self
-                                    .search_list_perspective
-                                    .and_then(|p| p.orientation_for(meta.structure_side));
-                                let target = meta
-                                    .matched_ply
-                                    .min(browse.game.nodes.len().saturating_sub(1));
-                                if !was_same || browse.anchor_node != target {
-                                    browse.anchor_node = target;
-                                    browse.cursor_node = target;
-                                    self.hover_preview =
-                                        browse.game.nodes.get(target).map(|node| HoverPreview {
-                                            pos: node.pos.clone(),
-                                            last_move: domain::last_move_squares(node),
-                                        });
+                                if let Some(meta) = self.slot_search_meta.get(&id).copied()
+                                    && let Some(browse) = self.hovered_game_browse.as_mut()
+                                {
+                                    browse.hover_orientation = self
+                                        .search_list_perspective
+                                        .and_then(|p| p.orientation_for(meta.structure_side));
+                                    let target = meta
+                                        .matched_ply
+                                        .min(browse.game.nodes.len().saturating_sub(1));
+                                    if !was_same || browse.anchor_node != target {
+                                        browse.anchor_node = target;
+                                        browse.cursor_node = target;
+                                        self.hover_preview = browse.game.nodes.get(target).map(
+                                            |node| HoverPreview {
+                                                pos: node.pos.clone(),
+                                                last_move: domain::last_move_squares(node),
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
                     let drag_ids: Vec<usize> =
                         if self.selected_slots.contains(&id) && !self.selected_slots.is_empty() {
                             self.selected_slots.iter().copied().collect()
                         } else {
                             vec![id]
                         };
-                    if response.sense.senses_drag() {
-                        response.dnd_set_drag_payload(GameRowDrag {
+                    if drag_response.sense.senses_drag() {
+                        drag_response.dnd_set_drag_payload(GameRowDrag {
                             source: GameDragSource::SessionSlots {
                                 shelf_index: self.active_db_index,
                                 slot_ids: drag_ids.clone(),
@@ -22573,6 +23155,7 @@ impl App {
                     });
                 }
             });
+        });
         if let Some((slot_ids, action)) = ctx_medal_slots {
             self.apply_medal_toggle_to_slots(&slot_ids, action);
         }
@@ -23086,6 +23669,7 @@ impl App {
             self.start_wiki_lookup(&player);
         }
         self.wiki_summary_section(ui, &player);
+        self.live_player_stats_section(ui, &player);
         if self
             .player_clock_summary
             .as_ref()
@@ -23135,7 +23719,11 @@ impl App {
         }
         ui.separator();
 
-        let row_h = 42.0;
+        let touch_active = self.touch_ui_active();
+        let force_drag_scroll = self.touch_mode == TouchMode::On;
+        let suppress_hover =
+            ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+        let row_h = if touch_active { 50.0 } else { 42.0 };
         let merged_active = self
             .prep
             .as_ref()
@@ -23187,8 +23775,12 @@ impl App {
             ui.label(RichText::new("No games for this player.").weak());
         } else if merged_active {
             let mut merged_preview: Option<usize> = None;
-            egui::ScrollArea::vertical()
-                .id_salt(("player-games", &player.key))
+            with_touch_scroll_style(ui, touch_active, |ui| {
+                touch_optimized_scroll_area(
+                    ("player-games", &player.key),
+                    touch_active,
+                    force_drag_scroll,
+                )
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, total, |ui, range| {
                     for pos in range {
@@ -23212,7 +23804,7 @@ impl App {
                         let site_owned = game.header("Site").map(str::to_string);
                         let width = ui.available_width();
                         let row_medals = db_medals::from_game(game);
-                        let mut response = game_row(
+                        let (mut response, drag_response) = game_row(
                             ui,
                             false,
                             &format!("{} vs ", color_name(player_color)),
@@ -23229,15 +23821,17 @@ impl App {
                                 result_badge.as_str(),
                                 calc_player_outcome(game.result(), player_color),
                             )),
+                            touch_active,
+                            touch_active,
                         );
                         paint_game_row_medals(ui, response.rect, row_medals, true);
                         response = response.on_hover_text(cat.label());
-                        if response.sense.senses_drag() {
-                            response.dnd_set_drag_payload(GameRowDrag {
+                        if drag_response.sense.senses_drag() {
+                            drag_response.dnd_set_drag_payload(GameRowDrag {
                                 source: GameDragSource::OwnedGame(Arc::new(game.clone())),
                             });
                         }
-                        if response.hovered() {
+                        if !suppress_hover && response.hovered() {
                             let id = format!("player:{position}");
                             if self.hover_dwell_ready(ui.ctx(), &id, false)
                                 && !self.touch_hovered_game(&id)
@@ -23260,6 +23854,7 @@ impl App {
                         });
                     }
                 });
+            });
             if let Some(position) = merged_preview
                 && let Some(game) = self.prep_merged_games.get(position).cloned()
             {
@@ -23267,8 +23862,12 @@ impl App {
                 self.open_game_preview(game, label);
             }
         } else {
-            egui::ScrollArea::vertical()
-                .id_salt(("player-games", &player.key))
+            with_touch_scroll_style(ui, touch_active, |ui| {
+                touch_optimized_scroll_area(
+                    ("player-games", &player.key),
+                    touch_active,
+                    force_drag_scroll,
+                )
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, total, |ui, range| {
                     for &idx in &game_indices[range] {
@@ -23382,7 +23981,7 @@ impl App {
                         let row_medals = slot_id_for_row
                             .map(|sid| self.session.slot_medals(sid, &self.edited))
                             .unwrap_or(0);
-                        let mut response = game_row(
+                        let (mut response, drag_response) = game_row(
                             ui,
                             selected,
                             &format!("{color} vs "),
@@ -23396,18 +23995,20 @@ impl App {
                             row_h - 2.0,
                             Some(type_color),
                             Some((result_badge.as_str(), outcome)),
+                            touch_active,
+                            touch_active,
                         );
                         paint_game_row_medals(ui, response.rect, row_medals, true);
                         response = response.on_hover_text(type_label);
-                        if response.sense.senses_drag() {
-                            response.dnd_set_drag_payload(GameRowDrag {
+                        if drag_response.sense.senses_drag() {
+                            drag_response.dnd_set_drag_payload(GameRowDrag {
                                 source: GameDragSource::LibraryGame {
                                     library: Arc::clone(library),
                                     index: idx,
                                 },
                             });
                         }
-                        if response.hovered() {
+                        if !suppress_hover && response.hovered() {
                             let browse_id = format!("player-lib:{idx}");
                             let lib_clone = Arc::clone(library);
                             if self.hover_dwell_ready(ui.ctx(), &browse_id, false) {
@@ -23432,6 +24033,7 @@ impl App {
                         }
                     }
                 });
+            });
         }
         if let Some((pos, action)) = medal_prep_action {
             self.apply_medal_toggle_to_prep_game(pos, action);
@@ -23557,69 +24159,83 @@ impl App {
             return;
         }
 
+        let touch_active = self.touch_ui_active();
+        let force_drag_scroll = self.touch_mode == TouchMode::On;
+        let suppress_hover =
+            ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
         let you_key = top_priority_player_key(&self.effective_my_player_names());
-        let row_h = 46.0;
+        let row_h = if touch_active { 54.0 } else { 46.0 };
         let ctx = ui.ctx().clone();
         let left_panel_right = ui.max_rect().right();
         let mut select = None;
         let mut view_photo = None;
         let mut hovered_row: Option<(usize, Rect)> = None;
-        egui::ScrollArea::vertical()
-            .id_salt("player-list")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for &index in &rows[range] {
-                    let Some(player) = self.players.get(index) else {
-                        continue;
-                    };
-                    let name = player.name.clone();
-                    let key = player.key.clone();
-                    let (player_title, player_elo, player_country) =
-                        player_list_row_meta(player, self.display_title(player));
-                    let player_countries = player_list_row_countries(player, player_country);
-                    let is_you = you_key.as_deref() == Some(key.as_str());
-                    let title = if is_you {
-                        "You".to_string()
-                    } else {
-                        name.clone()
-                    };
-                    let subtitle = format!(
-                        "{}{} · score {:.0}% · {}",
-                        if is_you {
-                            format!("{name} · ")
+        with_touch_scroll_style(ui, touch_active, |ui| {
+            touch_optimized_scroll_area("player-list", touch_active, force_drag_scroll)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                    for &index in &rows[range] {
+                        let Some(player) = self.players.get(index) else {
+                            continue;
+                        };
+                        let name = player.name.clone();
+                        let key = player.key.clone();
+                        let (player_title, player_elo, player_country) =
+                            player_list_row_meta(player, self.display_title(player));
+                        let player_countries = player_list_row_countries(player, player_country);
+                        let is_you = you_key.as_deref() == Some(key.as_str());
+                        let title = if is_you {
+                            "You".to_string()
                         } else {
-                            String::new()
-                        },
-                        games_label(player.games() as usize),
-                        player.score() * 100.0,
-                        player.years_label()
-                    );
-                    let selected = self.selected_player == Some(index);
-                    let champion = champions::champion(&name, self.champion_lineage);
-                    let photo = self.photo_texture(&ctx, &name);
-                    let width = ui.available_width();
-                    let (response, photo_clicked) = player_row(
-                        ui,
-                        selected,
-                        &title,
-                        player_title,
-                        &player_countries,
-                        player_elo,
-                        &subtitle,
-                        width,
-                        photo.as_ref(),
-                        champion,
-                    );
-                    if response.hovered() && !response.clicked() && !photo_clicked {
-                        hovered_row = Some((index, response.rect));
+                            name.clone()
+                        };
+                        let subtitle = format!(
+                            "{}{} · score {:.0}% · {}",
+                            if is_you {
+                                format!("{name} · ")
+                            } else {
+                                String::new()
+                            },
+                            games_label(player.games() as usize),
+                            player.score() * 100.0,
+                            player.years_label()
+                        );
+                        let selected = self.selected_player == Some(index);
+                        let champion = champions::champion(&name, self.champion_lineage);
+                        let photo = self.photo_texture(&ctx, &name);
+                        let width = ui.available_width();
+                        let (response, photo_clicked) = player_row(
+                            ui,
+                            selected,
+                            &title,
+                            player_title,
+                            &player_countries,
+                            player_elo,
+                            &subtitle,
+                            width,
+                            row_h - 2.0,
+                            photo.as_ref(),
+                            champion,
+                        );
+                        if !suppress_hover
+                            && response.hovered()
+                            && !response.clicked()
+                            && !photo_clicked
+                        {
+                            hovered_row = Some((index, response.rect));
+                        }
+                        if photo_clicked {
+                            view_photo = Some(name);
+                        } else if response.clicked() {
+                            select = Some(index);
+                        }
                     }
-                    if photo_clicked {
-                        view_photo = Some(name);
-                    } else if response.clicked() {
-                        select = Some(index);
-                    }
-                }
-            });
+                });
+        });
+        if suppress_hover {
+            self.player_hover_pending = None;
+            self.player_hover_active = None;
+        }
         if let Some((idx, row_rect)) = hovered_row {
             let delay_ms = self.hover_preview_delay_ms.clamp(0, 2_000);
             let already_active = self.player_hover_active.is_some_and(|(a, _)| a == idx);
@@ -27347,6 +27963,32 @@ impl App {
                     )
                 };
                 ui.label(RichText::new(pill_text).small().strong().color(pill_color));
+                if let Some(tc_lbl) = self
+                    .live_clock_state
+                    .as_ref()
+                    .and_then(|s| s.time_control_label.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
+                    let tc_tip = self
+                        .live_clock_state
+                        .as_ref()
+                        .and_then(|s| s.parsed_tc.as_ref())
+                        .and_then(|ptc| {
+                            let move_num = full_moves(depth_of(&game, node)) as u32;
+                            ptc.next_bonus_after_move(move_num).map(|(m, bonus_s)| {
+                                let bonus_m = bonus_s / 60;
+                                format!("Time control: {tc_lbl} · +{bonus_m}' added after move {m}")
+                            })
+                        })
+                        .unwrap_or_else(|| format!("Time control: {tc_lbl}"));
+                    ui.label(
+                        RichText::new(format!("⏱ {tc_lbl}"))
+                            .small()
+                            .monospace()
+                            .color(GOLD),
+                    )
+                    .on_hover_text(tc_tip);
+                }
                 if !is_live_pos
                     && live_ongoing
                     && let Some(tip) = live_tip
@@ -30855,13 +31497,26 @@ impl App {
                             // Virtualize: only lay out the rows actually on screen. With
                             // thousands of games this is the difference between ~60 fps
                             // and a multi-second freeze on every move click.
-                            egui::ScrollArea::vertical()
-                                .id_salt("prep-recent-games")
+                            let touch_active = self.touch_ui_active();
+                            let force_drag_scroll = self.touch_mode == TouchMode::On;
+                            let suppress_hover =
+                                ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+                            let recent_row_h = if touch_active { 48.0 } else { 40.0 };
+                            with_touch_scroll_style(ui, touch_active, |ui| {
+                                touch_optimized_scroll_area(
+                                    "prep-recent-games",
+                                    touch_active,
+                                    force_drag_scroll,
+                                )
                                 .min_scrolled_height(self.prep_recent_games_height)
                                 .max_height(self.prep_recent_games_height)
                                 .auto_shrink([false, false])
-                                .show_rows(ui, 40.0, shown, |ui, row_range| {
-                                    let mut recent_medal_action: Option<(Option<usize>, usize, MedalMenuAction)> = None;
+                                .show_rows(ui, recent_row_h, shown, |ui, row_range| {
+                                    let mut recent_medal_action: Option<(
+                                        Option<usize>,
+                                        usize,
+                                        MedalMenuAction,
+                                    )> = None;
                                     for row_index in row_range {
                                         let Some(row) = recent_rows.get(row_index) else {
                                             continue;
@@ -30870,12 +31525,13 @@ impl App {
                                             self.prep_merged_games
                                                 .get(merged)
                                                 .map_or(0, db_medals::from_game)
-                                        } else if let Some(sid) = self.session.source_slot(row.index) {
+                                        } else if let Some(sid) = self.session.source_slot(row.index)
+                                        {
                                             self.session.slot_medals(sid, &self.edited)
                                         } else {
                                             0
                                         };
-                                        let mut row_response = game_row(
+                                        let (mut row_response, _drag_response) = game_row(
                                             ui,
                                             false,
                                             "",
@@ -30886,14 +31542,20 @@ impl App {
                                             row.site.as_deref(),
                                             row.event.as_deref(),
                                             width,
-                                            40.0,
+                                            recent_row_h,
                                             Some(row.type_color),
                                             Some((&row.result_badge, row.player_outcome)),
+                                            touch_active,
+                                            touch_active,
                                         );
-                                        paint_game_row_medals(ui, row_response.rect, row_medals, true);
-                                        row_response =
-                                            row_response.on_hover_text(row.type_label);
-                                        if row_response.hovered() {
+                                        paint_game_row_medals(
+                                            ui,
+                                            row_response.rect,
+                                            row_medals,
+                                            true,
+                                        );
+                                        row_response = row_response.on_hover_text(row.type_label);
+                                        if !suppress_hover && row_response.hovered() {
                                             let browse_id = if let Some(merged) = row.merged_index {
                                                 format!("recent-merged:{merged}")
                                             } else {
@@ -30910,7 +31572,9 @@ impl App {
                                                         .and_then(|lib| lib.load(row.index).ok())
                                                 };
                                                 if let Some(game) = game {
-                                                    self.activate_hovered_game_browse(browse_id, game);
+                                                    self.activate_hovered_game_browse(
+                                                        browse_id, game,
+                                                    );
                                                 }
                                             }
                                         }
@@ -30936,6 +31600,7 @@ impl App {
                                         }
                                     }
                                 });
+                            });
                             if !recent_all && recent_rows.len() > recent_limit {
                                 ui.label(
                                     RichText::new(format!(
@@ -32093,6 +32758,9 @@ impl App {
         self.live_rematch_rx = None;
         self.live_watching_target = None;
         self.live_watching_meta = None;
+        self.live_watching_tour_id = None;
+        self.live_watching_source = None;
+        self.live_auto_open_game_id = None;
         self.live_clock_state = None;
         self.live_last_refresh = None;
     }
@@ -32242,6 +32910,16 @@ impl App {
                 .or_else(|| crate::live::parse_initial_time_centis(&game));
             let active_turn = game.nodes.get(tip).map(|n| n.pos.turn());
             self.live_watching_target = resolved.refresh_target.clone();
+            self.live_watching_source = Some(resolved.source);
+            self.live_watching_tour_id = resolved
+                .tour_id
+                .clone()
+                .or_else(|| crate::live::extract_broadcast_tour_id_from_url(&resolved.url))
+                .or_else(|| {
+                    (resolved.source == crate::live::LiveSource::LichessBroadcast)
+                        .then(|| self.live_selected_tour.clone())
+                        .flatten()
+                });
             if !resolved.event.trim().is_empty() && resolved.event.trim() != "?" {
                 self.live_watching_tour_name = resolved.event.clone();
             }
@@ -32272,7 +32950,17 @@ impl App {
                 players::player_key(game.white()).unwrap_or_else(|| game.white().to_lowercase()),
                 players::player_key(game.black()).unwrap_or_else(|| game.black().to_lowercase())
             );
-            self.live_clock_state = Some(update_live_clock_state(
+            let prefer_mins_tc = resolved.source == crate::live::LiveSource::LichessBroadcast;
+            let raw_tc = if !resolved.time_control.trim().is_empty() {
+                resolved.time_control.trim()
+            } else {
+                game.header("TimeControl").unwrap_or("").trim()
+            };
+            let parsed_tc = crate::live::parse_time_control(raw_tc, prefer_mins_tc);
+            let tc_label = (!raw_tc.is_empty()).then(|| {
+                crate::live::format_time_control_display(raw_tc, prefer_mins_tc)
+            }).filter(|s| !s.is_empty());
+            let mut clk_state = update_live_clock_state(
                 None,
                 gkey,
                 init_centis,
@@ -32283,7 +32971,10 @@ impl App {
                 active_turn,
                 resolved.ongoing,
                 Instant::now(),
-            ));
+            );
+            clk_state.parsed_tc = parsed_tc;
+            clk_state.time_control_label = tc_label;
+            self.live_clock_state = Some(clk_state);
             self.load_ephemeral_live_game(game, tip);
             if self.live_auto_refresh
                 && is_lichess_server_game
@@ -32364,6 +33055,27 @@ impl App {
                 }
             }
             self.live_preview_rx = Some(rx);
+        }
+
+        if let Some(rx) = self.live_player_stats_rx.take() {
+            match rx.try_recv() {
+                Ok((pkey, cache_key, Ok(stats))) => {
+                    self.apply_live_player_stats_to_summary(&pkey, &stats);
+                    self.live_player_stats_cache.insert(cache_key, stats.clone());
+                    if self.live_player_stats_key.as_deref() == Some(pkey.as_str()) {
+                        self.live_player_stats_state = LivePlayerStatsState::Ready(Box::new(stats));
+                    }
+                }
+                Ok((pkey, _cache_key, Err(err))) => {
+                    if self.live_player_stats_key.as_deref() == Some(pkey.as_str()) {
+                        self.live_player_stats_state = LivePlayerStatsState::Error(err);
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.live_player_stats_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
         }
 
         if let Some(rx) = self.live_tour_rounds_rx.take() {
@@ -32608,15 +33320,27 @@ impl App {
                         .flat_map(|e| e.white.avatar_url.iter().chain(e.black.avatar_url.iter()))
                         .cloned()
                         .collect();
-                    let first_to_open =
-                        if let Some(expected_rid) = self.live_auto_open_round_id.take() {
-                            entries
-                                .iter()
-                                .find(|e| e.pgn_round_id.as_deref() == Some(expected_rid.as_str()))
-                                .cloned()
-                        } else {
-                            None
-                        };
+                    let first_to_open = if let Some(target_gid) = self.live_auto_open_game_id.take()
+                    {
+                        entries
+                            .iter()
+                            .find(|e| {
+                                e.url
+                                    .trim_end_matches('/')
+                                    .rsplit('/')
+                                    .next()
+                                    .is_some_and(|tail| tail == target_gid)
+                                    || e.id == target_gid
+                            })
+                            .cloned()
+                    } else if let Some(expected_rid) = self.live_auto_open_round_id.take() {
+                        entries
+                            .iter()
+                            .find(|e| e.pgn_round_id.as_deref() == Some(expected_rid.as_str()))
+                            .cloned()
+                    } else {
+                        None
+                    };
                     self.live_entries = entries;
                     self.check_live_watchlist_notifications();
                     for u in avatar_urls {
@@ -32934,11 +33658,19 @@ impl App {
                 .max()
                 .unwrap_or(0);
             let board_col_w = if max_board >= 100 { 32.0 } else { 24.0 };
-            egui::ScrollArea::vertical()
-                    .id_salt("live-hub-games-scroll")
-                    .max_height(list_h.max(160.0))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+            let touch_active = this.touch_ui_active();
+            let force_drag_scroll = this.touch_mode == TouchMode::On;
+            let suppress_hover =
+                ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+            with_touch_scroll_style(ui, touch_active, |ui| {
+                touch_optimized_scroll_area(
+                    "live-hub-games-scroll",
+                    touch_active,
+                    force_drag_scroll,
+                )
+                .max_height(list_h.max(160.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                         if this.live_entries.is_empty() {
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -33178,10 +33910,21 @@ impl App {
                                         Layout::right_to_left(Align::Center),
                                         |rui| {
                                             let row_tc = display.time_control.trim();
+                                            let prefer_mins = this.live_sub_source
+                                                == LiveSubSource::LichessBroadcasts;
+                                            let row_tc_fmt = crate::live::format_time_control_display(
+                                                row_tc,
+                                                prefer_mins,
+                                            );
                                             let omit_tc = round_tc_summary.is_some_and(|sum| {
-                                                !row_tc.is_empty() && sum.eq_ignore_ascii_case(row_tc)
+                                                !row_tc_fmt.is_empty()
+                                                    && sum.eq_ignore_ascii_case(&row_tc_fmt)
                                             });
-                                            let effective_tc = if omit_tc { "" } else { row_tc };
+                                            let effective_tc = if omit_tc {
+                                                ""
+                                            } else {
+                                                row_tc_fmt.as_str()
+                                            };
                                             let meta_txt = if this.live_sub_source
                                                 == LiveSubSource::LichessServerTv
                                             {
@@ -33228,7 +33971,7 @@ impl App {
                                     "{} · {} — Hover preview · Click watch · Double-click jump to board",
                                     display.event, display.status_text
                                 ));
-                                if row_resp.hovered() {
+                                if !suppress_hover && row_resp.hovered() {
                                     let browse_id = format!("live-hover:{}", display.id);
                                     let game_opt = display.game.as_ref().map(|g| {
                                         let mut tip = 0usize;
@@ -33269,6 +34012,7 @@ impl App {
                             ui.add_space(2.0);
                         }
                     });
+            });
         };
 
         if self.live_sub_source == LiveSubSource::LichessBroadcasts
@@ -33313,8 +34057,14 @@ impl App {
                         });
                         ui.add_space(3.0);
                         let list_h = (body_h - 32.0).max(160.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("live-broadcast-tours-scroll")
+                        let touch_active = self.touch_ui_active();
+                        let force_drag_scroll = self.touch_mode == TouchMode::On;
+                        with_touch_scroll_style(ui, touch_active, |ui| {
+                            touch_optimized_scroll_area(
+                                "live-broadcast-tours-scroll",
+                                touch_active,
+                                force_drag_scroll,
+                            )
                             .max_height(list_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -33424,12 +34174,17 @@ impl App {
                                             meta_parts.push(fmt.to_string());
                                         }
                                         if let Some(tc) = b
-                                            .fide_tc
+                                            .time_control
                                             .as_deref()
-                                            .or(b.time_control.as_deref())
+                                            .or(b.fide_tc.as_deref())
                                             .filter(|s| !s.is_empty())
                                         {
-                                            meta_parts.push(tc.to_string());
+                                            let tc_disp = crate::live::format_time_control_display(
+                                                tc, true,
+                                            );
+                                            if !tc_disp.is_empty() {
+                                                meta_parts.push(tc_disp);
+                                            }
                                         }
                                         if !meta_parts.is_empty() {
                                             ui.label(
@@ -33469,6 +34224,7 @@ impl App {
                                     }
                                 }
                             });
+                        });
                     },
                 );
 
@@ -33579,7 +34335,7 @@ impl App {
                             self.live_broadcasts
                                 .iter()
                                 .find(|b| b.tour_id == tid)
-                                .and_then(|b| b.fide_tc.as_deref().or(b.time_control.as_deref()))
+                                .and_then(|b| b.time_control.as_deref().or(b.fide_tc.as_deref()))
                                 .map(str::to_string)
                         });
                         let round_tc_summary = crate::live::summarize_round_time_control(
@@ -33728,14 +34484,18 @@ impl App {
                                             .or_else(|| e.game.clone())
                                     })
                                     .collect();
+                                let mut clicked_player: Option<String> = None;
                                 ui.allocate_ui(vec2(ui.available_width(), games_h), |ui| {
-                                    Self::live_standings_ui(
+                                    clicked_player = Self::live_standings_ui(
                                         ui,
                                         "Live Broadcast Standings",
                                         &games,
                                         "live-broadcast-standings",
                                     );
                                 });
+                                if let Some(pname) = clicked_player {
+                                    self.open_live_player_profile(&pname, None);
+                                }
                             }
                         }
                     },
@@ -45792,11 +46552,12 @@ impl App {
         resp
     }
 
-    fn live_standings_ui(ui: &mut Ui, title: &str, games: &[Game], id_salt: &str) {
+    fn live_standings_ui(ui: &mut Ui, title: &str, games: &[Game], id_salt: &str) -> Option<String> {
         if games.is_empty() {
             ui.label(RichText::new("No games loaded for standings yet.").small().weak());
-            return;
+            return None;
         }
+        let mut clicked_player = None;
         let table = crate::crosstable::build_crosstable_from_games(title, games);
         let rows = crate::crosstable::standings_rows(&table);
         egui::ScrollArea::vertical()
@@ -45814,7 +46575,13 @@ impl App {
                         ui.end_row();
                         for (rank, r) in rows.iter().enumerate() {
                             ui.label(RichText::new(format!("{}", rank + 1)).small().monospace());
-                            ui.label(RichText::new(&r.player).small());
+                            if ui
+                                .add(egui::Button::new(RichText::new(&r.player).small()).frame(false))
+                                .on_hover_text("Click to view player profile & Lichess statistics")
+                                .clicked()
+                            {
+                                clicked_player = Some(r.player.clone());
+                            }
                             ui.label(
                                 RichText::new(
                                     r.elo.map(|e| e.to_string()).unwrap_or_else(|| "—".into()),
@@ -45841,6 +46608,7 @@ impl App {
                         }
                     });
             });
+        clicked_player
     }
 
     fn check_live_watchlist_notifications(&mut self) {
@@ -46362,6 +47130,7 @@ impl eframe::App for App {
                             clock: None,
                             clock_ticking: false,
                             initial_clock_centis: None,
+                            tc_note: None,
                             color,
                         };
                         let (top_color, bottom_color) = (ori.other(), ori);
@@ -46387,6 +47156,7 @@ impl eframe::App for App {
                             clock: None,
                             clock_ticking: false,
                             initial_clock_centis: None,
+                            tc_note: None,
                             color,
                         };
                         let (top_color, bottom_color) = (ori.other(), ori);
@@ -46501,9 +47271,28 @@ impl eframe::App for App {
                             {
                                 pending_online_reqs.push((src, raw_name.to_string()));
                             }
+                            let raw_team = team_for(game, color).map(str::trim).filter(|s| !s.is_empty());
+                            let team_as_country = raw_team
+                                .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+                                .and_then(country::normalize);
+                            let live_meta_country = self.live_watching_meta.as_ref().and_then(|(w, b)| {
+                                let m = if players::player_key(&w.name) == players::player_key(raw_name)
+                                    || w.name.eq_ignore_ascii_case(raw_name)
+                                {
+                                    Some(w)
+                                } else if players::player_key(&b.name) == players::player_key(raw_name)
+                                    || b.name.eq_ignore_ascii_case(raw_name)
+                                {
+                                    Some(b)
+                                } else {
+                                    None
+                                };
+                                m.and_then(|info| info.country_code.as_deref())
+                                    .and_then(country::normalize)
+                            });
                             let country =
-                                player_country_with_directory(game, color, &self.players).or_else(
-                                    || {
+                                player_country_with_directory(game, color, &self.players)
+                                    .or_else(|| {
                                         (display_name != raw_name)
                                             .then(|| players::player_key(&display_name))
                                             .flatten()
@@ -46512,8 +47301,31 @@ impl eframe::App for App {
                                                     .get(self.players.find_key(&key)?)?
                                                     .country
                                             })
-                                    },
-                                );
+                                    })
+                                    .or(live_meta_country)
+                                    .or(team_as_country);
+                            let team = raw_team
+                                .filter(|t| {
+                                    !(country.is_some_and(|c| {
+                                        t.len() <= 3
+                                            && country::normalize(t)
+                                                .is_some_and(|tc| tc.code == c.code)
+                                    }))
+                                })
+                                .map(str::to_string);
+                            let tc_note = live_game_state.and_then(|st| {
+                                let lbl = st.time_control_label.as_deref()?;
+                                if let Some(ref ptc) = st.parsed_tc {
+                                    let mv_num = full_moves(depth_of(game, disp_node)) as u32;
+                                    if let Some((boundary, bonus_s)) = ptc.next_bonus_after_move(mv_num) {
+                                        let bonus_m = bonus_s / 60;
+                                        return Some(format!(
+                                            "Time control: {lbl} · +{bonus_m}' after m{boundary}"
+                                        ));
+                                    }
+                                }
+                                Some(format!("Time control: {lbl}"))
+                            });
                             let (clock, clock_ticking) = if show_clocks {
                                 if let Some(st) = live_clock_match {
                                     let base = match color {
@@ -46551,10 +47363,11 @@ impl eframe::App for App {
                                     self.rating_priority,
                                     self.show_all_ratings,
                                 ),
-                                team: team_for(game, color).map(str::to_string),
+                                team,
                                 clock,
                                 clock_ticking,
                                 initial_clock_centis: game_init_centis,
+                                tc_note,
                                 color,
                             }
                         };
@@ -46749,13 +47562,24 @@ impl eframe::App for App {
                         self.photo_viewer = Some(meta.top.name.clone());
                     }
                     if top_action.name_clicked {
-                        self.open_player_profile(&meta.top.name);
+                        if self.live_watching_ephemeral {
+                            self.open_live_player_profile(&meta.top.name, Some(meta.top.color));
+                        } else {
+                            self.open_player_profile(&meta.top.name);
+                        }
                     }
                     if bottom_action.photo_clicked {
                         self.photo_viewer = Some(meta.bottom.name.clone());
                     }
                     if bottom_action.name_clicked {
-                        self.open_player_profile(&meta.bottom.name);
+                        if self.live_watching_ephemeral {
+                            self.open_live_player_profile(
+                                &meta.bottom.name,
+                                Some(meta.bottom.color),
+                            );
+                        } else {
+                            self.open_player_profile(&meta.bottom.name);
+                        }
                     }
                     ui.add_space(4.0);
                     if touch_active {
@@ -47210,7 +48034,12 @@ fn player_strip(
         .team
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            !(player.country.is_some_and(|c| {
+                t.len() <= 3 && country::normalize(t).is_some_and(|tc| tc.code == c.code)
+            }))
+        });
     let team_avail = base_right_limit - after_flag_x - 4.0;
     let mut team_shown_inline = false;
     if let Some(team) = team_text
@@ -47395,7 +48224,7 @@ fn player_strip(
         }
         let clock_resp = ui.interact(pill_rect, response.id.with("clock"), Sense::hover());
         if let Some(clk) = player.clock {
-            let tip = match (raw_frac, player.clock_ticking) {
+            let mut tip = match (raw_frac, player.clock_ticking) {
                 (Some(f), true) => format!(
                     "{} ({:.0}% of start time) · Clock ticking",
                     clk.display(),
@@ -47405,6 +48234,10 @@ fn player_strip(
                 (None, true) => format!("{} · Clock ticking", clk.display()),
                 (None, false) => clk.display(),
             };
+            if let Some(note) = player.tc_note.as_deref().filter(|s| !s.is_empty()) {
+                tip.push('\n');
+                tip.push_str(note);
+            }
             clock_resp.on_hover_text(tip);
         }
     }
@@ -51502,10 +52335,12 @@ fn player_row(
     elo: Option<u16>,
     subtitle: &str,
     width: f32,
+    height: f32,
     photo: Option<&egui::TextureHandle>,
     champion: Option<&'static champions::Champion>,
 ) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+    let row_h = height.max(38.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
     let visuals = ui.visuals();
     let bg = if selected {
         visuals.selection.bg_fill
@@ -51517,8 +52352,11 @@ fn player_row(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, bg);
 
-    let avatar_rect =
-        egui::Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 7.0), vec2(28.0, 28.0));
+    let avatar_px = 28.0;
+    let avatar_rect = egui::Rect::from_min_size(
+        pos2(rect.left() + 6.0, rect.center().y - avatar_px * 0.5),
+        vec2(avatar_px, avatar_px),
+    );
     let mut photo_clicked = false;
     if let Some(texture) = photo {
         painter.rect_filled(avatar_rect, 4.0, Color32::from_rgb(0x2C, 0x30, 0x34));
@@ -51607,18 +52445,20 @@ fn player_row(
     };
     job.wrap.max_width = (rect.width() - (text_left - rect.left()) - flags_reserved).max(60.0);
     job.wrap.max_rows = 1;
+    let title_y = rect.top() + (rect.height() - 34.0).max(6.0) * 0.35;
+    let sub_y = title_y + 19.0;
     let title_galley = painter.layout_job(job);
     if let Some(champion) = champion {
         crown_hover(
             ui,
             &title_galley,
-            pos2(text_left, rect.top() + 5.0),
+            pos2(text_left, title_y),
             response.id.with("crown"),
             champion,
         );
     }
     painter.galley(
-        pos2(text_left, rect.top() + 5.0),
+        pos2(text_left, title_y),
         title_galley,
         visuals.strong_text_color(),
     );
@@ -51632,7 +52472,7 @@ fn player_row(
             };
             cursor_x -= flag_w;
             let flag_rect = Rect::from_min_size(
-                pos2(cursor_x, rect.top() + 5.0),
+                pos2(cursor_x, title_y + 1.0),
                 vec2(flag_w, flags::LIST_SIZE.y),
             );
             flags::paint_flag(&painter, country, flag_rect);
@@ -51646,7 +52486,7 @@ fn player_row(
         }
     }
     painter.text(
-        pos2(text_left, rect.top() + 24.0),
+        pos2(text_left, sub_y),
         Align2::LEFT_TOP,
         subtitle,
         FontId::proportional(11.5),
@@ -51691,15 +52531,62 @@ fn keep_deeper(best: &mut Option<BoardEval>, candidate: BoardEval) {
     }
 }
 
-const GAME_ROW_GRIP_WIDTH: f32 = 20.0;
+const GAME_ROW_GRIP_WIDTH: f32 = 24.0;
+
+/// Build a vertical `ScrollArea` tuned for touchscreen drag-scrolling when touch
+/// is detected or explicitly enabled (`TouchMode::On`).
+fn touch_optimized_scroll_area(
+    id_salt: impl egui::AsIdSalt,
+    touch_active: bool,
+    force_drag_scroll: bool,
+) -> egui::ScrollArea {
+    let drag = if force_drag_scroll || touch_active {
+        egui::scroll_area::DragScroll::Always
+    } else {
+        egui::scroll_area::DragScroll::OnTouch
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .scroll_source(egui::scroll_area::ScrollSource {
+            scroll_bar: true,
+            mouse_wheel: true,
+            drag,
+        })
+}
+
+/// Widen scrollbars and raise minimum thumb length inside touch-friendly list
+/// containers so long Games/Players lists are easy to scrub with a finger.
+fn with_touch_scroll_style<R>(
+    ui: &mut Ui,
+    touch_active: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    if !touch_active {
+        return add_contents(ui);
+    }
+    ui.scope(|ui| {
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.floating = false;
+        scroll.bar_width = 14.0;
+        scroll.handle_min_length = 44.0;
+        scroll.bar_inner_margin = 4.0;
+        scroll.dormant_handle_opacity = 0.65;
+        scroll.active_handle_opacity = 0.85;
+        scroll.interact_handle_opacity = 1.0;
+        scroll.dormant_background_opacity = 0.14;
+        add_contents(ui)
+    })
+    .inner
+}
 
 /// Drag-to-reorder is available across the full row for mouse and trackpad
-/// input. During touch input, only a touch starting in the left reorder grip
-/// (`GAME_ROW_GRIP_WIDTH`) enables drag-and-drop, so a finger swipe anywhere
-/// on the row body scrolls smoothly without starting a game drag.
-fn row_is_draggable_at(ui: &Ui, row_rect: Rect) -> bool {
+/// input. During touch input (or when `force_touch_grip` is true), only a
+/// press starting in the left reorder grip (`GAME_ROW_GRIP_WIDTH`) enables
+/// drag-and-drop, so a finger swipe anywhere on the row body scrolls smoothly
+/// without starting a game drag.
+fn row_is_draggable_at(ui: &Ui, row_rect: Rect, force_touch_grip: bool) -> bool {
     ui.input(|input| {
-        if !input.any_touches() {
+        if !force_touch_grip && !input.any_touches() {
             return true;
         }
         let grip = Rect::from_min_max(
@@ -51815,14 +52702,35 @@ fn game_row(
     height: f32,
     text_color: Option<Color32>,
     badge: Option<(&str, Option<f32>)>,
-) -> egui::Response {
+    touch_active: bool,
+    force_touch_grip: bool,
+) -> (egui::Response, egui::Response) {
+    let split_grip = touch_active || force_touch_grip;
     let planned_rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
-    let sense = if row_is_draggable_at(ui, planned_rect) {
+    let sense = if split_grip {
+        // Keep the full row body click-only in touch mode so ScrollArea's
+        // background drag handler always wins vertical swipes without a
+        // 1-frame WidgetRects lag; the left grip handles drag-reordering.
+        Sense::click()
+    } else if row_is_draggable_at(ui, planned_rect, false) {
         Sense::click_and_drag()
     } else {
         Sense::click()
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    let grip_response = split_grip.then(|| {
+        let grip_rect = Rect::from_min_max(
+            rect.min,
+            pos2(
+                (rect.left() + GAME_ROW_GRIP_WIDTH).min(rect.right()),
+                rect.bottom(),
+            ),
+        );
+        ui.interact(grip_rect, response.id.with("reorder-grip"), Sense::drag())
+    });
+    let grip_active = grip_response
+        .as_ref()
+        .is_some_and(|g| g.hovered() || g.dragged());
     let visuals = ui.visuals();
     let bg = if selected {
         visuals.selection.bg_fill
@@ -51833,13 +52741,18 @@ fn game_row(
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, bg);
-    if response.hovered() || response.dragged() {
+    if split_grip || response.hovered() || response.dragged() {
+        let grip_color = if grip_active {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color()
+        };
         painter.text(
-            pos2(rect.left() + 3.5, rect.center().y),
+            pos2(rect.left() + if split_grip { 9.0 } else { 3.5 }, rect.center().y),
             Align2::CENTER_CENTER,
             "⋮",
-            FontId::proportional(11.0),
-            visuals.weak_text_color(),
+            FontId::proportional(if split_grip { 15.0 } else { 11.0 }),
+            grip_color,
         );
     }
 
@@ -51863,8 +52776,9 @@ fn game_row(
     // not appear in game lists; venue flags live on the subtitle line.
     let right_pad = if badge.is_some() { 48.0 } else { 16.0 };
     let max_x = rect.right() - right_pad;
-    let line_y = rect.top() + 5.0;
-    let mut x = rect.left() + 8.0;
+    let line_y = rect.top() + (rect.height() - 32.0).max(6.0) * 0.4;
+    let sub_y = line_y + 18.0;
+    let mut x = rect.left() + if split_grip { GAME_ROW_GRIP_WIDTH } else { 8.0 };
     let mut stopped = false;
     if !prefix.is_empty() {
         let parts = vec![(prefix.to_string(), name_format.clone())];
@@ -51940,7 +52854,10 @@ fn game_row(
         );
     }
     // Subtitle: [venue flag] {event} · {date} · {result}
-    let subtitle_pos = rect.left_top() + vec2(8.0, 23.0);
+    let subtitle_pos = pos2(
+        rect.left() + if split_grip { GAME_ROW_GRIP_WIDTH } else { 8.0 },
+        sub_y,
+    );
     let venue_rect = Rect::from_min_size(subtitle_pos, flags::LIST_SIZE);
     let venue_w = paint_venue_flag(&painter, site, event, venue_rect);
     if let Some(country) = country::from_site_or_event(site, event) {
@@ -51997,7 +52914,8 @@ fn game_row(
             badge_fg,
         );
     }
-    response
+    let drag_resp = grip_response.unwrap_or_else(|| response.clone());
+    (response, drag_resp)
 }
 
 fn fen_string(pos: &crate::chess::Chess) -> String {
@@ -54925,9 +55843,9 @@ mod tests {
 
     #[test]
     fn game_rows_are_click_only_while_a_touch_is_active() {
-        fn row_sense(events: Vec<egui::Event>) -> egui::Sense {
+        fn row_senses(events: Vec<egui::Event>, touch_mode: bool) -> (egui::Sense, egui::Sense) {
             let ctx = egui::Context::default();
-            let mut sense = None;
+            let mut senses = None;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -54937,7 +55855,7 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| {
-                let response = game_row(
+                let (row_resp, drag_resp) = game_row(
                     ui,
                     false,
                     "",
@@ -54951,42 +55869,280 @@ mod tests {
                     40.0,
                     None,
                     None,
+                    touch_mode,
+                    touch_mode,
                 );
-                sense = Some(response.sense);
+                senses = Some((row_resp.sense, drag_resp.sense));
             });
             output.drop_without_applying_deltas();
-            sense.unwrap()
+            senses.unwrap()
         }
 
-        let touch = row_sense(vec![egui::Event::Touch {
-            device_id: egui::TouchDeviceId(0),
-            id: egui::TouchId(0),
-            phase: egui::TouchPhase::Start,
-            pos: egui::Pos2::new(40.0, 40.0),
-            force: None,
-        }]);
-        assert!(touch.senses_click());
+        let (touch_row, touch_drag) = row_senses(
+            vec![egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(0),
+                phase: egui::TouchPhase::Start,
+                pos: egui::Pos2::new(40.0, 40.0),
+                force: None,
+            }],
+            false,
+        );
+        assert!(touch_row.senses_click());
         assert!(
-            !touch.senses_drag(),
+            !touch_row.senses_drag(),
             "a finger held on a game row body must scroll, not start a drag"
         );
+        assert!(!touch_drag.senses_drag());
 
-        let touch_grip = row_sense(vec![egui::Event::Touch {
-            device_id: egui::TouchDeviceId(0),
-            id: egui::TouchId(0),
-            phase: egui::TouchPhase::Start,
-            pos: egui::Pos2::new(6.0, 20.0),
-            force: None,
-        }]);
-        assert!(touch_grip.senses_click());
+        let (split_row, split_grip) = row_senses(
+            vec![egui::Event::PointerMoved(egui::Pos2::new(80.0, 20.0))],
+            true,
+        );
+        assert!(split_row.senses_click());
         assert!(
-            touch_grip.senses_drag(),
-            "a finger starting in the left reorder grip must be able to drag-reorder"
+            !split_row.senses_drag(),
+            "touch mode must keep the row body click-only on every frame (no 1-frame lag)"
+        );
+        assert!(
+            split_grip.senses_drag(),
+            "touch mode must always keep the dedicated left reorder grip draggable"
         );
 
-        let mouse = row_sense(vec![egui::Event::PointerMoved(egui::Pos2::new(40.0, 40.0))]);
-        assert!(mouse.senses_click());
-        assert!(mouse.senses_drag(), "mouse rows must stay draggable");
+        let (mouse_row, mouse_drag) = row_senses(
+            vec![egui::Event::PointerMoved(egui::Pos2::new(40.0, 40.0))],
+            false,
+        );
+        assert!(mouse_row.senses_click());
+        assert!(mouse_row.senses_drag(), "mouse rows must stay draggable");
+        assert!(mouse_drag.senses_drag());
+    }
+
+    #[test]
+    fn touch_scroll_area_scrolls_game_rows_without_blocking() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 160.0));
+        let run = |events: Vec<egui::Event>| -> (f32, bool) {
+            let mut offset_y = 0.0;
+            let mut any_clicked = false;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                with_touch_scroll_style(ui, true, |ui| {
+                    let out = touch_optimized_scroll_area("test-touch-games", true, true)
+                        .max_height(140.0)
+                        .show_rows(ui, 50.0, 20, |ui, range| {
+                            for idx in range {
+                                let (resp, _drag) = game_row(
+                                    ui,
+                                    false,
+                                    "",
+                                    RowName::new(&format!("White {idx}"), None),
+                                    Some(RowName::new(&format!("Black {idx}"), None)),
+                                    "",
+                                    "Event · 2026",
+                                    None,
+                                    None,
+                                    280.0,
+                                    48.0,
+                                    None,
+                                    None,
+                                    true,
+                                    true,
+                                );
+                                if resp.clicked() {
+                                    any_clicked = true;
+                                }
+                            }
+                        });
+                    offset_y = out.state.clamped_offset().y;
+                });
+            });
+            output.drop_without_applying_deltas();
+            (offset_y, any_clicked)
+        };
+
+        // Frames 1–2: let ScrollArea compute content_is_too_large and register
+        // its background `Sense::DRAG` widget into WidgetRects.
+        assert_eq!(run(vec![]), (0.0, false));
+        assert_eq!(run(vec![]), (0.0, false));
+        // Frame 3: pointer down on row body (x=120, well outside left grip).
+        let _ = run(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 100.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(120.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        // Frame 4: drag upward by 60 px to scroll down.
+        let (scrolled, clicked_during_drag) =
+            run(vec![egui::Event::PointerMoved(egui::pos2(120.0, 40.0))]);
+        assert!(
+            scrolled > 20.0,
+            "expected touch drag on row body to scroll game list, got offset {scrolled}"
+        );
+        assert!(
+            !clicked_during_drag,
+            "drag scrolling must not trigger row click"
+        );
+        // Frame 5: release after drag must not fire click.
+        let (_, clicked_on_release) = run(vec![egui::Event::PointerButton {
+            pos: egui::pos2(120.0, 40.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            !clicked_on_release,
+            "releasing a scroll drag must not fire row click"
+        );
+
+        // Clean tap (press + release without dragging) must still fire click.
+        let _ = run(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 70.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(120.0, 70.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, clicked_on_tap) = run(vec![egui::Event::PointerButton {
+            pos: egui::pos2(120.0, 70.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(clicked_on_tap, "clean tap on game row must fire click");
+    }
+
+    #[test]
+    fn touch_scroll_area_scrolls_player_rows_without_blocking() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 160.0));
+        let run = |events: Vec<egui::Event>| -> (f32, bool) {
+            let mut offset_y = 0.0;
+            let mut any_clicked = false;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                with_touch_scroll_style(ui, true, |ui| {
+                    let out = touch_optimized_scroll_area("test-touch-players", true, true)
+                        .max_height(140.0)
+                        .show_rows(ui, 54.0, 20, |ui, range| {
+                            for idx in range {
+                                let (resp, _photo_clicked) = player_row(
+                                    ui,
+                                    false,
+                                    &format!("Player {idx}"),
+                                    Some("GM"),
+                                    &[],
+                                    Some(2600),
+                                    "12 games · score 60% · 2020–2026",
+                                    280.0,
+                                    52.0,
+                                    None,
+                                    None,
+                                );
+                                if resp.clicked() {
+                                    any_clicked = true;
+                                }
+                            }
+                        });
+                    offset_y = out.state.clamped_offset().y;
+                });
+            });
+            output.drop_without_applying_deltas();
+            (offset_y, any_clicked)
+        };
+
+        assert_eq!(run(vec![]), (0.0, false));
+        assert_eq!(run(vec![]), (0.0, false));
+        let _ = run(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 100.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(120.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (scrolled, _) = run(vec![egui::Event::PointerMoved(egui::pos2(120.0, 40.0))]);
+        assert!(
+            scrolled > 20.0,
+            "expected touch drag on player row to scroll list, got offset {scrolled}"
+        );
+        let (_, clicked_on_release) = run(vec![egui::Event::PointerButton {
+            pos: egui::pos2(120.0, 40.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            !clicked_on_release,
+            "releasing a scroll drag must not fire player click"
+        );
+        let _ = run(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 70.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(120.0, 70.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, clicked_on_tap) = run(vec![egui::Event::PointerButton {
+            pos: egui::pos2(120.0, 70.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(clicked_on_tap, "clean tap on player row must fire click");
+    }
+
+    #[test]
+    fn player_strip_suppresses_redundant_country_code_team_and_flags_exist() {
+        let par = country::normalize("PAR").expect("PAR country");
+        let bul = country::normalize("BUL").expect("BUL country");
+        assert!(flags::has_visual_flag(par));
+        assert!(flags::has_visual_flag(bul));
+
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let par_badge = PlayerBadge {
+                name: "Bachmann, Axel".to_string(),
+                title: Some("GM".to_string()),
+                country: Some(par),
+                fide_id: Some("3700488".to_string()),
+                rating: Some("2587".to_string()),
+                team: Some("PAR".to_string()),
+                clock: None,
+                clock_ticking: false,
+                initial_clock_centis: None,
+                tc_note: Some("Time control: 45' + 30''".to_string()),
+                color: Color::White,
+            };
+            let _ = player_strip(ui, 480.0, &par_badge, true, None, PhotoSize::Small, None, None);
+        });
+        for shape in output.shapes {
+            if let egui::Shape::Text(t) = shape.shape {
+                texts.push(t.galley.job.text.clone());
+            }
+        }
+        output.textures_delta.clear();
+        assert!(
+            !texts.iter().any(|t| t.contains("· PAR")),
+            "redundant '· PAR' must be suppressed after Paraguay flag, got: {texts:?}"
+        );
     }
 
     #[test]
@@ -55553,6 +56709,13 @@ mod tests {
             live_rematch_rx: None,
             live_watching_target: None,
             live_watching_meta: None,
+            live_watching_tour_id: None,
+            live_watching_source: None,
+            live_auto_open_game_id: None,
+            live_player_stats_key: None,
+            live_player_stats_state: LivePlayerStatsState::Idle,
+            live_player_stats_rx: None,
+            live_player_stats_cache: HashMap::new(),
             live_last_refresh: None,
             live_avatar_cache: HashMap::new(),
             live_avatar_rx: None,
@@ -59710,6 +60873,7 @@ mod tests {
                 clock: None,
                 clock_ticking: false,
                 initial_clock_centis: None,
+                tc_note: None,
                 color: Color::White,
             };
             let action = player_strip(
@@ -59743,6 +60907,7 @@ mod tests {
                 clock: None,
                 clock_ticking: false,
                 initial_clock_centis: None,
+                tc_note: None,
                 color: Color::White,
             };
             let _ = player_strip(ui, 560.0, &badge, true, None, PhotoSize::Small, None, None);

@@ -4,6 +4,15 @@
   <img src="assets/brett.webp" alt="Brett logo" width="180">
 </p>
 
+<p align="center">
+  <a href="ROADMAP.md">Roadmap</a> ·
+  <a href="https://github.com/Lakis01/Brett/issues/new?template=feature_request.yml">Suggest a Feature</a> ·
+  <a href="https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml">Report a Bug</a> ·
+  <a href="#dependencies">Dependencies</a> ·
+  <a href="https://github.com/Lakis01/Brett/releases">Releases</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
+
 Brett is a free, open-source pure-Rust chess preparation and database suite.
 It is built for opening preparation, multi-source opponent scouting,
 database management, game review, and deep position analysis.
@@ -21,31 +30,18 @@ Wikipedia/Wikidata metadata.
 - **ICCF Correspondence Reference Base:** Strongly recommended for opening preparation and engine verification (~88k high-level ICCF games, 2350+ Elo). Brett offers a one-click download on first launch, or grab it manually from [Lakis01/brett-correspondence_reference_base](https://github.com/Lakis01/brett-correspondence_reference_base) (includes both Git CLI and non-technical ZIP instructions and default folders; see also [ICCF database notice](#iccf-database-notice)).
 - **Personal Lichess API Token (~1 min):** Strongly recommended to unlock the full Lichess Opening Explorer (**Lichess** & **Both** tabs in **Tree**), faster account imports, and higher-limit cloud eval lookups (no scopes/permissions needed). Follow the **[1-Minute Lichess API Token Recipe](#lichess-api-token-setup)** below.
 
-## What Needs Working On (Roadmap & How You Can Help)
+## Roadmap & How You Can Help
 
-Brett is actively developed and **needs real-world testing, debugging, and chess-domain contributions**. You do **not** need to write code to make a major impact!
+See **[ROADMAP.md](ROADMAP.md)** for the full release history, completed milestones, and planned work.
 
-- **Compiled Bug Reports & Improvement Ideas (No Coding Required):**
-  If you hit bugs, rough edges, or have ideas for improvement, simply send them in **compiled form** — unstructured, free-flowing text or a bullet list of everything you noticed in one place is completely fine. Non-technical tournament and club players can help immensely just by testing Brett and reporting what feels broken or awkward:
-  - [Submit a Bug Report](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml) (includes quick **OS** & **Brett version** fields, or use **Help → About Brett → Copy system info**)
-  - [Send Compiled Feedback & Ideas](https://github.com/Lakis01/Brett/issues/new?template=feedback_and_ideas.yml)
-- **Position Search — Handcrafting Structural Filters (High Impact for Chess Players):**
-  Brett's clean-room 64-square bitboard **Position Search** (**Game → Position search…**) is **extremely fast even across a 10M+ game database** (such as Mega Database), backed by `.brettstruct` sidecar indexing. However, useful positional filters must be **handcrafted in the Board Pattern editor** using `AND` / `OR` / `NONE` conjunctions. Only a handful are handcrafted so far (most notably **Stonewall** and **Maróczy Bind** with and without kingside fianchetto, plus Botvinnik, Hanging Pawns classic, and Carlsbad) — handcrafting them takes real chess understanding and effort, and AI cannot do it reliably yet.
-  - **1-Click Export & Sharing:** Craft or refine a pattern in **Board Pattern**, then click **Copy JSON** or **Export JSON…** (or **Export all…** under **Custom Presets** in **Plans & Structures**) and [Share your Position Filter here](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) — no coding or Git required!
-- **League Portal PGN Imports:**
-  Automated importing from regional and national league portals that publish PGNs needs a lot of work. Testing across different federation/league sites and reporting failing URLs or malformed imports is very welcome.
-- **Live Games & Broadcasts (Lichess & Chess.com):**
-  Following live games and tournament broadcasts from Lichess and Chess.com needs further work, stress-testing, and feedback.
-- **Game Review Heuristics:**
-  Game Review needs substantial work. Making accurate calls on *brilliant / strong / normal* moves with a purely classical (non-neural-net) heuristic is genuinely hard; right now it relies primarily on evaluation gradient (spotting the only winning or drawing move), which means trivial moves such as simple recaptures after queen trades can still be flagged as brilliant/strong.
-- **Mathematics & Statistics — Bayesian / Dirichlet Opponent Predictor:**
-  If you have a background in mathematics or statistics, contributions to the **Bayesian / Dirichlet** move-likelihood model in **Preparation mode** (`src/players.rs`, `src/evaluation.rs`) would be hugely valuable. Many prior, decay, and mixture parameters are currently guided mostly by intuition — getting this calibration right could make Brett's opponent preparation extraordinarily useful.
-- **Repertoire Workflow (Build & Spaced-Repetition Study):**
-  The Repertoire workflow — uploading/importing your opening repertoire and studying it including SM-2+ spaced repetition — also needs real-world testing, edge-case checks, and workflow feedback.
-- **UI & UX Polish:**
-  Improvements to the user interface and workflow clarity are always welcome. Ultimately, how clean and intuitive the UI feels will largely decide whether Brett catches on.
-- **Windows & macOS Testing:**
-  Experimental prebuilt Windows (`.zip`) and macOS (`.dmg`) builds are published on [GitHub Releases](https://github.com/Lakis01/Brett/releases). We are actively looking for Windows and macOS testers — please try the builds and report platform-specific dialog, rendering, directory, or crash issues in [Windows Support (#8)](https://github.com/Lakis01/Brett/issues/8) and [macOS Support (#10)](https://github.com/Lakis01/Brett/issues/10)!
+Brett is actively developed and **welcomes non-technical players, testers, and contributors**:
+
+- **[Suggest a Feature](https://github.com/Lakis01/Brett/issues/new?template=feature_request.yml)** — propose a new feature or roadmap item directly
+- **[Send Compiled Feedback & Ideas](https://github.com/Lakis01/Brett/issues/new?template=feedback_and_ideas.yml)** — unstructured notes or bullet lists of bugs and ideas in one place are completely fine
+- **[Share a Handcrafted Position Search Filter (JSON)](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml)** — craft patterns in **Board Pattern**, click **Copy JSON** / **Export JSON…**, and share with no coding or Git required
+- **[Report a Bug](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml)** — include details or paste from **Help → About Brett → Copy system info**
+- **Mathematics & Statistics:** Help calibrate the empirical-Bayes / Dirichlet opponent predictor in `src/players.rs` and `src/evaluation.rs`
+- **Windows & macOS Testing:** Try the experimental prebuilt `.zip` and `.dmg` builds on [GitHub Releases](https://github.com/Lakis01/Brett/releases) and report findings in [Windows Support (#8)](https://github.com/Lakis01/Brett/issues/8) and [macOS Support (#10)](https://github.com/Lakis01/Brett/issues/10)
 
 ## Screenshots
 
@@ -84,14 +80,13 @@ Brett's bitboard **Position Search** (`Plans & Structures`, `Endgames`, and the 
 
 ## Quick start (Linux)
 
+Prebuilt packages (Linux `.AppImage`, `.deb`, `.flatpak`, `.tar.gz`, experimental Windows `.zip`, and macOS `.dmg`) are available on [GitHub Releases](https://github.com/Lakis01/Brett/releases). To build from source:
+
 ```sh
 cargo run --release
 ```
 
-You need Rust 1.97 or newer (the chess and PGN crates require it), a C
-toolchain and the X11/Wayland development packages required by `eframe`.
-Stockfish is optional: Brett looks for `$BRETT_ENGINE`, then
-`/usr/bin/stockfish`, and any UCI engine can be selected in the Engine tab.
+Pass `--no-default-features` to omit the embedded `chesstal` diagram-recognition model (~4.5 MB).
 
 The first launch opens an empty workspace with an **Open** prompt. Use
 **File → Open database…** or drop a `.pgn`, `.si4`, `.si3`, `.cbh`, or `.2cbh`
@@ -99,6 +94,70 @@ onto the window. You can also pass a database path on the command line:
 `cargo run --release -- /path/to/database.pgn`. Personal settings, caches, and
 secrets live outside the repository; see [CONTRIBUTING.md](CONTRIBUTING.md) and
 [Data safety](#data-safety).
+
+## Dependencies
+
+### Build prerequisites
+
+- [Rust](https://www.rust-lang.org/tools/install) `1.97` or newer (`edition = "2024"`)
+- A C compiler (for bundled SQLite and platform crates) and `pkg-config`
+
+### Linux system packages
+
+**Arch Linux / CachyOS**
+
+```sh
+sudo pacman -S --needed \
+    rust pkgconf gcc fontconfig hicolor-icon-theme wayland libxkbcommon libx11
+```
+
+**Debian / Ubuntu**
+
+```sh
+sudo apt update
+sudo apt install --no-install-recommends \
+    build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+    libasound2-dev libfontconfig1-dev libssl-dev
+```
+
+**Fedora**
+
+```sh
+sudo dnf install \
+    gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel \
+    alsa-lib-devel fontconfig-devel openssl-devel
+```
+
+### Optional runtime dependencies
+
+- **[Stockfish](https://stockfishchess.org/)** or any UCI chess engine (auto-detected via `$BRETT_ENGINE` or `/usr/bin/stockfish`)
+- **[Leela Chess Zero (`lc0`)](https://lczero.org/)** — optional neural UCI engine (auto-detected with centipawn scaling)
+- **[Typst CLI](https://typst.app/)** — compiles `.typ` exports from **Print Studio** directly into PDFs
+- **`libnotify` (`notify-send`)** — optional desktop notifications on Linux for Live Watchlist alerts
+- **XDG Desktop Portal** (GTK, GNOME, or KDE) — required for native file dialogs via [rfd](https://crates.io/crates/rfd)
+- **[ICCF Correspondence Reference Base](https://github.com/Lakis01/brett-correspondence_reference_base)** — optional one-click download (~25 MB; non-commercial license)
+
+### Core Rust dependencies (permissive licenses)
+
+| Crate | Purpose | License |
+| --- | --- | --- |
+| [`eframe`](https://crates.io/crates/eframe) / [`egui`](https://crates.io/crates/egui) | Native immediate-mode desktop UI (Wayland & X11, glow) | MIT OR Apache-2.0 |
+| [`cozy-chess`](https://crates.io/crates/cozy-chess) | Chess rules, legal move generation, SAN/FEN | MIT |
+| [`cbvault-format`](https://crates.io/crates/cbvault-format) | ChessBase `.cbv` container unpacking | MIT |
+| [`chesstal`](https://crates.io/crates/chesstal) *(optional, default on)* | Offline 2D diagram/screenshot position recognition (`image-import` feature) | MIT |
+| [`rusqlite`](https://crates.io/crates/rusqlite) *(bundled)* | Persistent local SQLite `analysis.db` cache | MIT |
+| [`memmap2`](https://crates.io/crates/memmap2) | Memory-mapped position indexes & optional photo packs | MIT OR Apache-2.0 |
+| [`rayon`](https://crates.io/crates/rayon) | Data-parallel bitboard position search & indexing | MIT OR Apache-2.0 |
+| [`ureq`](https://crates.io/crates/ureq) | HTTP client for Lichess, Chess.com, ChessABC, `chessdb.cn`, TWIC, Wikipedia | MIT OR Apache-2.0 |
+| [`image`](https://crates.io/crates/image) | PNG, WebP, JPEG, and GIF decoding/encoding (pieces, flags, portraits) | MIT OR Apache-2.0 |
+| [`rfd`](https://crates.io/crates/rfd) | Native OS file open/save dialogs | MIT |
+| [`serde_json`](https://crates.io/crates/serde_json) | Settings, API payloads, and Position Search filter JSON export/import | MIT OR Apache-2.0 |
+| [`flate2`](https://crates.io/crates/flate2) / [`tar`](https://crates.io/crates/tar) | Archive handling for ICCF downloads and TWIC zips | MIT OR Apache-2.0 |
+| [`sha2`](https://crates.io/crates/sha2) | SHA-256 verification for reference database downloads | MIT OR Apache-2.0 |
+| [`deunicode`](https://crates.io/crates/deunicode) | Transliteration for fuzzy player matching & deduplication | BSD-3-Clause |
+| [`anyhow`](https://crates.io/crates/anyhow) / [`tracing`](https://crates.io/crates/tracing) | Error context & structured diagnostics | MIT OR Apache-2.0 |
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full asset and format-reference notices.
 
 ## Platform support
 
@@ -613,7 +672,14 @@ never writes to the source database.
 | `src/book.rs` & `src/book/` | Native Polyglot (`.bin`), ChessBase (`.ctg`), Arena (`.abk`), Shredder (`.bkt`) readers |
 | `src/cbv.rs` | ChessBase `.cbv` container extraction into a classic CBH library |
 | `src/search.rs` & `src/structure_plans.rs` | Clean-room 64-square bitboard position search, 51 middlegame structure presets, custom overrides with JSON export/import, and 92 animated strategic plans across 16 structure families |
-| `src/repertoire.rs` | Opening Repertoire Builder & SM-2+ spaced-repetition trainer |
+| `src/repertoire.rs` & `src/srs_drills.rs` | Opening Repertoire Builder, SM-2+ & FSRS spaced-repetition drills |
+| `src/puzzles.rs` | Interactive Lichess puzzles workspace |
+| `src/prep_intel.rs` | Repertoire intersection ("Battlegrounds") & pre-round prep intelligence |
+| `src/tablebase.rs` | Live 7-piece Lichess Syzygy API probing, Practice vs Tablebase & local `SyzygyPath` |
+| `src/batch_sweep.rs` | Multi-game batch engine analysis sweep |
+| `src/crosstable.rs` | Match, Round-Robin, Swiss crosstables & live standings (Buchholz, SB, TPR, ΔElo) |
+| `src/aliases.rs` | Unified player alias resolution |
+| `src/file_dialog.rs` | Non-blocking threaded native OS file dialogs (`rfd`) |
 | `src/recent.rs` | In-memory recent-game trees and move-trend statistics |
 | `src/wiki.rs`, `src/country.rs`, `src/flags.rs`, `src/titles.rs`, `src/fide.rs` | Wikipedia/Wikidata enrichment, historical 1800–present federations & 4:3 flags, title timelines, live FIDE ratings |
 | `src/photos.rs` | Optional BPF1 player-photo pack reader, alias/custom WebP portrait resolver |
@@ -629,89 +695,12 @@ never writes to the source database.
 
 ## Roadmap
 
-- **M1 — database index (done).** Header-only first pass, lazy per-game trees,
-  and byte-offset loading.
-- **M2a — position index and opening tree (done).** Zobrist keys, on-disk
-  sorted/mmap store, W/D/L, Elo and date aggregates, clickable tree.
-- **Native SCID (done).** SCID4/SCID3 reader, namebase, tags, variations,
-  comments, NAGs, custom FEN, null moves, position indexing, and a native
-  SCID4 writer with rollback-safe export.
-- **Preparation stage (done).** Player directory, player books, prediction,
-  Prepare as White/Black, online imports, annotation editing, PGN panel.
-- **UCI engine (done).** Any UCI executable, persistent Threads/Hash settings,
-  MultiPV analysis, asynchronous worker, clickable principal variations,
-  Stockfish default.
-- **Clock display (done).** PGN `[%clk]` parsing, hidden by default, shown
-  after each move, in the game header, and beside the players at the board.
-- **Castling by dragging the king (done).** King-to-destination and
-  king-to-rook gestures both work.
-- **PGN metadata (done).** Editable common tags, fixed tag names, delete/add,
-  Elo/DWZ ratings, and player strips above and below the board.
-- **Game Review (done).** Per-position Stockfish pass with progress/cancel,
-  centipawn-loss grades, forced-move handling, accuracy summary, evaluation
-  graph, clickable move list, and optional NAG write-back.
-- **Moves-panel interaction polish (done).** PGN fields hide when absent or
-  empty, **Show empty** reveals the standard metadata, Board is written as
-  `round.board`, branches open a keyboard chooser, engine/cloud lines use real
-  move numbers, and open-game move hover is an opt-in setting.
-- **Preparation view v2 (done).** Normal tree statistics at every turn,
-  opponent move history, a configurable clickable recent-games window, and a
-  read-only game preview that preserves preparation state.
-- **Predictor v2 and reference distribution (done).** Posterior uncertainty,
-  unobserved-move residual mass, a separately cached rating-matched reference
-  index, visible fallback, held-out metrics, and calibration output.
-- **Classic CBH support (done).** Native read-only support for the older
-  multi-file format, including modes 0/4/5/10, variations, comments, NAGs,
-  drawing tokens, custom starts, and Chess960. See
-  [docs/CBH.md](docs/CBH.md) and the component audit in
-  [docs/PROVENANCE.md](docs/PROVENANCE.md).
-- **Tree workspace (done).** The **Tree** tab stacks the local database tree,
-  Lichess Masters/All, ChessABC, native opening books, and Lichess top games.
-  The online opponent scout remains available there; source defaults live in
-  Settings. The **Cloud Engine** in Engine combines chessdb.cn, Lichess, and the
-  local analysis cache. The **Preparation** tab appears only during an active
-  preparation session, and **Game review** lives at the top of Engine.
-- **UI and release polish (done).** Cloud Engine columns, average-eval sorting,
-  top-eight/More moves, Cloud-only guards, multi-section right panel, My player
-  names and auto-orientation, persistent FEN strip and full-move counter,
-  inline WhiteElo/BlackElo fields, compact PGN tags, title badges, multiple
-  ratings, ICCF notice, and secret-safe contribution rules.
-- **Permissive dependency path (done).** Replaced the GPL-licensed `shakmaty`
-  and `pgn-reader` crates with MIT-licensed `cozy-chess` 0.3.4 behind a
-  Brett-owned chess facade, a Brett-owned streaming PGN parser, and a
-  Brett-owned Polyglot Zobrist hash; see
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
-  [docs/GPL_OPTIONS.md](docs/GPL_OPTIONS.md).
-- **M2b — Mega-scale ingest.** External sorting, an on-disk header table, and
-  incremental updates for multi-million-game databases.
-- **Database editing and export (done).** Drag rows to reorder the current
-  list, drag games between internal database views, and drag a database onto
-  another to merge it. **File → Save database** writes the session in its
-  current format; **Save database as…** chooses PGN, SCID4, classic CBH, or
-  2CBH. A new database asks for a format, and 2CBH is writable: the first
-  writer preserves moves, variations, and metadata but not comments, NAGs,
-  clocks, or evaluations. Saves preserve headers, comments, clocks, NAGs, and
-  variations for the other formats; exports estimated at 100 MB or more ask
-  for confirmation first. The last database folder is remembered for Open and
-  Save As, and closing a modified database asks whether to save, discard, or
-  cancel.
-- **Opening-tree files and reference sources (done).** A separate PGN, SCID,
-  or classic CBH database can be indexed in **Tree** and saved as the
-  default. Settings configure the preparation reference base; online account
-  scouting remains a game-focused action. Native Polyglot `.bin`, ChessBase
-  `.ctg`, Arena `.abk`, and Shredder `.bkt` books are supported.
+The full roadmap — including **planned features**, **upcoming work**, **release history**, **completed milestones**, and **how to suggest features** — lives in **[ROADMAP.md](ROADMAP.md)**.
 
-- **Unified My Games database & startup online sync (done).** Configure a personal My Games database in any writable format (`.2cbh` by default, `.si4`, `.cbh`, `.pgn`) with expandable subsections (`Classical`, `Rapid`, `Blitz`, and `Online → Lichess / Chess.com` across multiple accounts), multi-section checkbox filtering, direct drag-and-drop / file merging into any subsection, and automatic startup online sync.
-- **Automatic TWIC downloader (done).** Fetch weekly issues (`https://theweekinchess.com/twic`) by explicit list/ranges (e.g. `645, 653, 664-672`), presets (`Latest`, `Since last fetched`, `Last 4`, `Last 12`), or date intervals, as well as the searchable/filterable tournament archive (`https://theweekinchess.com/a-year-of-pgn-game-files`), merging directly into the active DB, My Games, or a new database.
-- **Partial & exact bitboard position search & Structure Plans (actively evolving — non-technical contributions welcome!).** Clean-room MIT 64-square pattern matcher (**Game → Position search…**) that stays fast even across 10M+ game databases, with piece/empty/`Any` brushes, Boolean `OR`/`AND`/`NONE` conjunctions, 51 structural presets (including **Hanging Pawns** & **IQP** differentiations by opponent `e`/`c`-pawn and kingside fianchetto, **Maróczy**, **Najdorf**, **Panov**, **Semi-Slav**, **Grünfeld**, **Botvinnik**, **Stonewall**, **Carlsbad**, **Hedgehog**, **Badewanne**), persistent custom overrides (`custom_structures.json`), 1-click **Export JSON…** / **Copy JSON** / **Import JSON…** filter sharing, color-flipped mirroring, 92 original animated strategic plans with detailed master-level explanations across all 16 structure families, resumable 1,000-hit interval / Search-All scanning, **Structure Elo / Opponent Elo** sorting, an interactive searchable **ECO range & opening-description browser**, Rayon scanning, hover preview at the matched ply, and direct game navigation.
-
-> [!NOTE]
-> **Position search filters and strategic plan illustrations need community handcrafting.** Handcrafting accurate `OR` / `AND` / `NONE` board patterns (like the handcrafted **Stonewall** and **Maróczy Bind** presets) takes real chess effort that AI cannot do reliably yet. If you tune a filter in **Board Pattern**, click **Copy JSON** or **Export JSON…** and share it via our [Position Filter issue form](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) — no coding needed! See also [CONTRIBUTING.md](CONTRIBUTING.md#contributing-position-search-filters--structure-presets).
-- **Repertoire Builder & SM-2+ Train mode (done).** Clean-room MIT **Repertoire** workspace (`Build` with Zobrist transposition grouping and **"Jump to biggest gap"** against your Reference/Tree DB, plus `Train (SRS)` interactive move recall drills rated `1 Again`–`4 Easy`).
-- **Wikipedia, historical federations (1800–present) & Players identity grouping (done).** Resolves `Jr`/`Sr` suffixes and spelling variants (`Steinitz, William`), displays multi-era flags (`AUE`, `AUH`, `BOH`, `DEI`, `PRU`, `RUE`, `TCH`, `URS`, `YUG`, `GDR`, `FRG`, `SCG`), groups linked online accounts under **You** with shared custom portraits, and autoflips the board on game hover.
-- **Moves, Annotations & Clock analytics (done).** Clean `Operate`-mode unified move/NAG pills, collapsible variations, toggleable **Annotations** panel (hidden by default via **Annotate** / `A`), Game Review with Lichess Cloud Eval reuse and NAG write-back, and per-player clock pacing analytics in player profiles.
-- **Planned / upcoming.**
-  - Mega-scale (1M+ games) external-sort position indexer and continued predictor calibration.
+- **[Suggest a Feature](https://github.com/Lakis01/Brett/issues/new?template=feature_request.yml)**
+- **[Send Compiled Feedback & Ideas](https://github.com/Lakis01/Brett/issues/new?template=feedback_and_ideas.yml)**
+- **[Share a Handcrafted Position Search Filter (JSON)](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml)**
+- **[Report a Bug](https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml)**
 
 ## Data safety
 

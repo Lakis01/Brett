@@ -46,6 +46,7 @@ pub struct LivePlayerInfo {
     pub real_name: Option<String>,
     pub title: Option<PlayerTitle>,
     pub rating: Option<u32>,
+    pub fide_id: Option<u64>,
     pub country_code: Option<String>,
     pub flair: Option<String>,
     pub avatar_url: Option<String>,
@@ -114,6 +115,7 @@ pub struct LiveGameEntry {
     pub source: LiveSource,
     pub event: String,
     pub url: String,
+    pub tour_id: Option<String>,
     pub white: LivePlayerInfo,
     pub black: LivePlayerInfo,
     pub time_control: String,
@@ -141,6 +143,10 @@ pub struct BroadcastGameOverlay {
     pub black_title: Option<PlayerTitle>,
     pub white_rating: Option<u32>,
     pub black_rating: Option<u32>,
+    pub white_fide_id: Option<u64>,
+    pub black_fide_id: Option<u64>,
+    pub white_avatar_url: Option<String>,
+    pub black_avatar_url: Option<String>,
     pub think_time_secs: Option<u64>,
     pub ongoing: bool,
     pub finished: bool,
@@ -258,33 +264,538 @@ fn time_control_base_component(tc: &str) -> &str {
         .trim()
 }
 
+/// One stage in a classical or multi-stage time control (e.g. `40/90'` or `30'`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeControlStage {
+    /// Number of moves required in this stage (`None` for sudden-death / final stage).
+    pub moves: Option<u32>,
+    /// Time allocated for this stage in seconds.
+    pub time_secs: u64,
+}
+
+/// Structured time control supporting single-stage and multi-stage (move 40/60) formats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedTimeControl {
+    pub stages: Vec<TimeControlStage>,
+    /// Increment per move in seconds, when specified and non-zero (or `Some(0)` if explicit).
+    pub increment_secs: Option<u64>,
+}
+
+fn format_duration_compact(secs: u64) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}'", secs / 60)
+    } else if secs >= 60 {
+        format!("{}'{:02}''", secs / 60, secs % 60)
+    } else {
+        format!("{secs}''")
+    }
+}
+
+impl ParsedTimeControl {
+    #[must_use]
+    pub fn initial_centis(&self) -> Option<u64> {
+        self.stages
+            .first()
+            .map(|s| s.time_secs.saturating_mul(100))
+            .filter(|&c| c > 0)
+    }
+
+    #[must_use]
+    pub fn increment_centis(&self) -> Option<u64> {
+        self.increment_secs.map(|s| s.saturating_mul(100))
+    }
+
+    /// Format compactly using prime/double-prime notation, e.g. `45' + 30''`,
+    /// `90' + 30''`, `40/90' + 30' + 30''`, `5'`, `3' + 2''`.
+    #[must_use]
+    pub fn format_compact(&self) -> String {
+        let mut parts: Vec<String> = self
+            .stages
+            .iter()
+            .map(|st| {
+                let dur = format_duration_compact(st.time_secs);
+                match st.moves {
+                    Some(m) => format!("{m}/{dur}"),
+                    None => dur,
+                }
+            })
+            .collect();
+        if let Some(inc) = self.increment_secs
+            && inc > 0
+        {
+            parts.push(format!("{inc}''"));
+        }
+        parts.join(" + ")
+    }
+
+    /// Return `(target_move_boundary, bonus_secs)` for the next upcoming stage bonus
+    /// after `current_full_move` (e.g. move 40 or move 60).
+    #[must_use]
+    pub fn next_bonus_after_move(&self, current_full_move: u32) -> Option<(u32, u64)> {
+        if self.stages.len() < 2 {
+            return None;
+        }
+        let mut boundary = 0u32;
+        for pair in self.stages.windows(2) {
+            let moves = pair[0].moves?;
+            boundary = boundary.saturating_add(moves);
+            if current_full_move <= boundary {
+                return Some((boundary, pair[1].time_secs));
+            }
+        }
+        None
+    }
+}
+
+fn leading_u64(s: &str) -> Option<(u64, &str)> {
+    let s = s.trim_start();
+    let len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if len == 0 {
+        return None;
+    }
+    let val = s[..len].parse::<u64>().ok()?;
+    Some((val, &s[len..]))
+}
+
+fn parse_unit_prefix(rest: &str) -> (TimeUnit, &str) {
+    let trimmed = rest.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    for (pat, unit) in [
+        ("minutes", TimeUnit::Minutes),
+        ("minute", TimeUnit::Minutes),
+        ("mins", TimeUnit::Minutes),
+        ("min", TimeUnit::Minutes),
+        ("seconds", TimeUnit::Seconds),
+        ("second", TimeUnit::Seconds),
+        ("secs", TimeUnit::Seconds),
+        ("sec", TimeUnit::Seconds),
+        ("''", TimeUnit::Seconds),
+        ("'", TimeUnit::Minutes),
+        ("\"", TimeUnit::Seconds),
+    ] {
+        if lower.starts_with(pat) {
+            return (unit, &trimmed[pat.len()..]);
+        }
+    }
+    // Single-letter 'm' / 's' only when not starting a longer word like "moves"
+    if let Some(first) = lower.as_bytes().first().copied() {
+        let next = lower.as_bytes().get(1).copied();
+        let word_end = next.is_none_or(|b| !b.is_ascii_alphabetic());
+        if word_end {
+            if first == b'm' {
+                return (TimeUnit::Minutes, &trimmed[1..]);
+            }
+            if first == b's' {
+                return (TimeUnit::Seconds, &trimmed[1..]);
+            }
+        }
+    }
+    (TimeUnit::Unspecified, trimmed)
+}
+
+fn parse_hm_or_unit_secs(text: &str, default_unit: TimeUnit) -> Option<(u64, TimeUnit)> {
+    let t = text.trim();
+    let (v1, rest) = leading_u64(t)?;
+    let rest_trim = rest.trim_start();
+    let lower = rest_trim.to_ascii_lowercase();
+    // Handle `1h30` / `1h 30m` / `1 hr 30 min`
+    for h_pat in ["hours", "hour", "hrs", "hr", "h"] {
+        if let Some(after_h) = lower.strip_prefix(h_pat)
+            && after_h
+                .as_bytes()
+                .first()
+                .is_none_or(|b| !b.is_ascii_alphabetic())
+        {
+            let mins = leading_u64(after_h).map_or(0, |(m, _)| m);
+            return Some((
+                v1.saturating_mul(3600).saturating_add(mins.saturating_mul(60)),
+                TimeUnit::Minutes,
+            ));
+        }
+    }
+    let (unit, _) = parse_unit_prefix(rest_trim);
+    let effective = if unit == TimeUnit::Unspecified {
+        default_unit
+    } else {
+        unit
+    };
+    let secs = match effective {
+        TimeUnit::Minutes => v1.saturating_mul(60),
+        TimeUnit::Seconds | TimeUnit::Unspecified => v1,
+    };
+    Some((secs, unit))
+}
+
+fn parse_moves_in_clause(s: &str) -> Option<(u32, u64, &str)> {
+    // e.g. "40 moves in 90 min ..."
+    let (moves, rest) = leading_u64(s)?;
+    let rest = rest.trim_start();
+    let lower = rest.to_ascii_lowercase();
+    let after_moves = lower
+        .strip_prefix("moves")
+        .or_else(|| lower.strip_prefix("move"))
+        .map(|a| &rest[rest.len() - a.len()..])?
+        .trim_start();
+    let lower2 = after_moves.to_ascii_lowercase();
+    let after_in = lower2
+        .strip_prefix("in")
+        .map(|a| &after_moves[after_moves.len() - a.len()..])?
+        .trim_start();
+    let (time_val, after_num) = leading_u64(after_in)?;
+    let (unit, rem) = parse_unit_prefix(after_num);
+    let secs = match unit {
+        TimeUnit::Seconds => time_val,
+        TimeUnit::Minutes | TimeUnit::Unspecified => time_val.saturating_mul(60),
+    };
+    Some((moves as u32, secs, rem))
+}
+
+fn parse_pgn_colon_tc(raw: &str) -> Option<ParsedTimeControl> {
+    if !raw.contains(':') {
+        return None;
+    }
+    let mut stages = Vec::new();
+    let mut increment_secs: Option<u64> = None;
+    for part in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        if part == "-" || part == "?" {
+            continue;
+        }
+        let (moves, body) = if let Some((left, right)) = part.split_once('/') {
+            let m = left.trim().parse::<u32>().ok()?;
+            (Some(m), right.trim())
+        } else {
+            (None, part)
+        };
+        let (base_str, inc_str) = body
+            .split_once('+')
+            .map_or((body, None), |(b, i)| (b.trim(), Some(i.trim())));
+        let base_val = base_str.parse::<u64>().ok()?;
+        if base_val == 0 {
+            return None;
+        }
+        stages.push(TimeControlStage {
+            moves,
+            time_secs: base_val,
+        });
+        if let Some(inc_s) = inc_str
+            && let Ok(inc) = inc_s.parse::<u64>()
+        {
+            increment_secs = Some(inc);
+        }
+    }
+    (!stages.is_empty()).then_some(ParsedTimeControl {
+        stages,
+        increment_secs,
+    })
+}
+
+fn parse_prose_fb_tc(raw: &str) -> Option<ParsedTimeControl> {
+    // e.g. "40 moves in 90 min f.b. 30 minutes with 30 seconds added per move"
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("moves in") && !lower.contains("move in") {
+        return None;
+    }
+    let mut rest = raw.trim();
+    let mut stages = Vec::new();
+    let mut increment_secs = None;
+    while let Some((m, secs, after)) = parse_moves_in_clause(rest) {
+        stages.push(TimeControlStage {
+            moves: Some(m),
+            time_secs: secs,
+        });
+        rest = after.trim_start();
+        let rl = rest.to_ascii_lowercase();
+        for sep in ["f.b.", "followed by", "then", "+"] {
+            if let Some(a) = rl.strip_prefix(sep) {
+                rest = rest[rest.len() - a.len()..].trim_start();
+                break;
+            }
+        }
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    // Remaining sudden-death stage + optional increment
+    if let Some((val, after_num)) = leading_u64(rest) {
+        let (unit, rem) = parse_unit_prefix(after_num);
+        if unit != TimeUnit::Seconds && val > 0 {
+            stages.push(TimeControlStage {
+                moves: None,
+                time_secs: val.saturating_mul(60),
+            });
+            rest = rem.trim_start();
+        }
+    }
+    let rl = rest.to_ascii_lowercase();
+    for marker in ["with", "+", ","] {
+        if let Some(idx) = rl.find(marker) {
+            let tail = &rest[idx + marker.len()..];
+            if let Some((val, after_num)) = leading_u64(tail) {
+                let (unit, _) = parse_unit_prefix(after_num);
+                if unit == TimeUnit::Seconds || marker == "+" {
+                    increment_secs = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+    Some(ParsedTimeControl {
+        stages,
+        increment_secs,
+    })
+}
+
+fn parse_uscf_g_tc(raw: &str) -> Option<ParsedTimeControl> {
+    // e.g. "G/90;+30", "G/90;30", "G/90+30", "G/90"
+    let t = raw.trim();
+    let after = t
+        .strip_prefix("G/")
+        .or_else(|| t.strip_prefix("g/"))?
+        .trim_start();
+    let (base_mins, rem) = leading_u64(after)?;
+    if base_mins == 0 {
+        return None;
+    }
+    let (_, rem) = parse_unit_prefix(rem);
+    let rem = rem.trim_start();
+    let inc = if let Some(after_sep) = rem
+        .strip_prefix(";+")
+        .or_else(|| rem.strip_prefix(';'))
+        .or_else(|| rem.strip_prefix('+'))
+    {
+        leading_u64(after_sep).map(|(v, _)| v)
+    } else {
+        None
+    };
+    Some(ParsedTimeControl {
+        stages: vec![TimeControlStage {
+            moves: None,
+            time_secs: base_mins.saturating_mul(60),
+        }],
+        increment_secs: inc,
+    })
+}
+
+/// Parse a time control string from Lichess broadcasts or PGN headers into a
+/// structured [`ParsedTimeControl`].
+///
+/// When `prefer_minutes_for_bare` is `true` (broadcast metadata / human UI),
+/// bare numeric bases below 300 (like `"90+30"` or `"15+10"`) are interpreted as
+/// minutes. When `false` (raw PGN `[TimeControl]`), standard PGN seconds are
+/// assumed unless clearly shorthand classical (e.g. `90+30`, `60+30`, `45+30`).
+#[must_use]
+pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<ParsedTimeControl> {
+    let tc = raw.trim();
+    if tc.is_empty() || tc == "-" || tc == "?" || tc == "*" {
+        return None;
+    }
+    if let Some(parsed) = parse_pgn_colon_tc(tc) {
+        return Some(parsed);
+    }
+    if let Some(parsed) = parse_uscf_g_tc(tc) {
+        return Some(parsed);
+    }
+    if let Some(parsed) = parse_prose_fb_tc(tc) {
+        return Some(parsed);
+    }
+
+    // Plus-separated stages/increment, e.g.:
+    // - "90 min / 40 moves + 30 min + 30 sec / move"
+    // - "90'/40 + 30' + 30\""
+    // - "40/90' + 30' + 30\""
+    // - "90min/40moves+30min/end+30sec increment per move starting from move 1"
+    // - "45 min + 30 sec / move"
+    // - "2700+30"
+    // - "90 + 30"
+    let parts: Vec<&str> = tc.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+
+    let mut stages = Vec::new();
+    let mut increment_secs: Option<u64> = None;
+
+    for (idx, part) in parts.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        let is_bare_single = idx == 0 && parts.len() <= 2 && !part.contains('/');
+        let has_unit_word = lower.contains("min")
+            || lower.contains("sec")
+            || lower.contains('\'')
+            || lower.contains('"')
+            || lower.contains("hour")
+            || lower.contains("hr");
+        let has_short_m = lower.bytes().any(|b| b == b'm')
+            && !lower.contains("move")
+            && leading_u64(part).is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Minutes);
+        let has_short_s = leading_u64(part)
+            .is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Seconds);
+
+        if let Some((left, right)) = part.split_once('/') {
+            let left_t = left.trim();
+            let right_t = right.trim();
+            let left_l = left_t.to_ascii_lowercase();
+            let right_l = right_t.to_ascii_lowercase();
+            if left_l.contains("sec") || left_t.contains('"') || right_l.starts_with("move")
+                && !left_l.contains("min")
+                && !left_t.contains('\'')
+                && !has_short_m
+            {
+                // e.g. "30 sec / move"
+                if let Some((val, _)) = leading_u64(left_t) {
+                    increment_secs = Some(val);
+                    continue;
+                }
+            }
+            if right_l == "end" || right_l.starts_with("end ") || right_l.starts_with("game") {
+                // e.g. "30min/end"
+                if let Some((secs, _)) = parse_hm_or_unit_secs(left_t, TimeUnit::Minutes)
+                    && secs > 0
+                {
+                    stages.push(TimeControlStage {
+                        moves: None,
+                        time_secs: secs,
+                    });
+                    continue;
+                }
+            }
+            if left_l.contains("min") || left_t.contains('\'') || {
+                leading_u64(left_t).is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Minutes)
+            } {
+                // e.g. "90 min / 40 moves" or "90'/40"
+                let (time_secs, _) = parse_hm_or_unit_secs(left_t, TimeUnit::Minutes)?;
+                let moves = leading_u64(right_t).map(|(m, _)| m as u32);
+                if time_secs > 0 {
+                    stages.push(TimeControlStage { moves, time_secs });
+                    continue;
+                }
+            } else if right_l.starts_with("move") || right_t.eq_ignore_ascii_case("move") {
+                // e.g. "30s/move"
+                if let Some((val, _)) = leading_u64(left_t) {
+                    increment_secs = Some(val);
+                    continue;
+                }
+            } else {
+                // e.g. "40/90'" or "40/90" or "40/5400"
+                let moves = leading_u64(left_t).map(|(m, _)| m as u32)?;
+                let (raw_val, after_num) = leading_u64(right_t)?;
+                let (unit, _) = parse_unit_prefix(after_num);
+                let time_secs = match unit {
+                    TimeUnit::Minutes => raw_val.saturating_mul(60),
+                    TimeUnit::Seconds => raw_val,
+                    TimeUnit::Unspecified if raw_val >= 300 => raw_val,
+                    TimeUnit::Unspecified => raw_val.saturating_mul(60),
+                };
+                if time_secs > 0 {
+                    stages.push(TimeControlStage {
+                        moves: Some(moves),
+                        time_secs,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        if idx == 0 {
+            let (base_val, after_num) = leading_u64(part)?;
+            if base_val == 0 {
+                return None;
+            }
+            let (unit, _) = parse_unit_prefix(after_num);
+            if unit == TimeUnit::Seconds {
+                stages.push(TimeControlStage {
+                    moves: None,
+                    time_secs: base_val,
+                });
+            } else if unit == TimeUnit::Minutes || has_unit_word || has_short_m {
+                let secs = parse_hm_or_unit_secs(part, TimeUnit::Minutes)?.0;
+                stages.push(TimeControlStage {
+                    moves: None,
+                    time_secs: secs,
+                });
+            } else if base_val >= 300 {
+                stages.push(TimeControlStage {
+                    moves: None,
+                    time_secs: base_val,
+                });
+            } else if prefer_minutes_for_bare {
+                stages.push(TimeControlStage {
+                    moves: None,
+                    time_secs: base_val.saturating_mul(60),
+                });
+            } else if is_bare_single {
+                let inc_val = parts
+                    .get(1)
+                    .and_then(|inc_s| leading_u64(inc_s))
+                    .map_or(0, |(v, _)| v);
+                if (45..180).contains(&base_val) && inc_val >= 15 {
+                    stages.push(TimeControlStage {
+                        moves: None,
+                        time_secs: base_val.saturating_mul(60),
+                    });
+                } else {
+                    stages.push(TimeControlStage {
+                        moves: None,
+                        time_secs: base_val,
+                    });
+                }
+            } else {
+                stages.push(TimeControlStage {
+                    moves: None,
+                    time_secs: base_val.saturating_mul(60),
+                });
+            }
+        } else {
+            let (val, after_num) = leading_u64(part)?;
+            let (unit, _) = parse_unit_prefix(after_num);
+            if unit == TimeUnit::Minutes || (has_unit_word && !lower.contains("sec") && !part.contains('"')) || has_short_m {
+                if val > 0 {
+                    let secs = parse_hm_or_unit_secs(part, TimeUnit::Minutes)?.0;
+                    stages.push(TimeControlStage {
+                        moves: None,
+                        time_secs: secs,
+                    });
+                }
+            } else if unit == TimeUnit::Seconds || has_short_s || lower.contains("sec") || part.contains('"') || idx == parts.len() - 1 {
+                increment_secs = Some(val);
+            }
+        }
+    }
+
+    (!stages.is_empty()).then_some(ParsedTimeControl {
+        stages,
+        increment_secs,
+    })
+}
+
+/// Format a raw time control string cleanly for display (`45' + 30''`, `90' + 30''`,
+/// `40/90' + 30' + 30''`, etc.).
+#[must_use]
+pub fn format_time_control_display(raw: &str, prefer_minutes_for_bare: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "?" || trimmed == "-" {
+        return String::new();
+    }
+    if let Some(parsed) = parse_time_control(trimmed, prefer_minutes_for_bare) {
+        return parsed.format_compact();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "standard" => "Classical".to_string(),
+        "rapid" => "Rapid".to_string(),
+        "blitz" => "Blitz".to_string(),
+        "bullet" => "Bullet".to_string(),
+        "ultrabullet" => "UltraBullet".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Parse Lichess broadcast human-readable time control into initial and increment
 /// centiseconds. Bare base values under 300 are shorthand minutes; larger values
 /// are treated as PGN seconds.
 #[must_use]
 pub fn parse_broadcast_tc_centis(tc: &str) -> Option<(u64, Option<u64>)> {
-    let first_stage = first_time_control_stage(tc);
-    let stages: Vec<&str> = first_stage.split('+').map(str::trim).collect();
-    let base_component = stages.first().copied()?;
-    let (base, unit) = time_control_number_and_unit(base_component)?;
-    if base == 0 {
-        return None;
-    }
-    let initial_centis = match unit {
-        TimeUnit::Minutes => base.saturating_mul(6000),
-        TimeUnit::Seconds => base.saturating_mul(100),
-        TimeUnit::Unspecified if base >= 300 => base.saturating_mul(100),
-        TimeUnit::Unspecified => base.saturating_mul(6000),
-    };
-    let all_plus_parts: Vec<&str> = tc.trim().split('+').map(str::trim).collect();
-    let increment_centis = all_plus_parts
-        .iter()
-        .skip(1)
-        .filter_map(|stage| time_control_number_and_unit(stage))
-        .filter(|(_, unit)| *unit != TimeUnit::Minutes)
-        .next_back()
-        .map(|(value, _)| value.saturating_mul(100));
-    Some((initial_centis, increment_centis))
+    let parsed = parse_time_control(tc, true)?;
+    let init = parsed.initial_centis()?;
+    Some((init, parsed.increment_centis()))
 }
 
 fn max_mainline_clock(game: &Game, max_plies: Option<usize>) -> Option<u64> {
@@ -388,14 +899,26 @@ pub fn apply_live_metadata_to_game(game: &mut Game, entry: &LiveGameEntry) {
         game.set_header("BlackElo", r.to_string());
     }
     if let Some(cc) = &entry.white.country_code
-        && game.header("WhiteTeam").unwrap_or("").trim().is_empty()
+        && game.header("WhiteCountry").unwrap_or("").trim().is_empty()
+        && game.header("WhiteFed").unwrap_or("").trim().is_empty()
     {
-        game.set_header("WhiteTeam", cc.clone());
+        game.set_header("WhiteFed", cc.clone());
     }
     if let Some(cc) = &entry.black.country_code
-        && game.header("BlackTeam").unwrap_or("").trim().is_empty()
+        && game.header("BlackCountry").unwrap_or("").trim().is_empty()
+        && game.header("BlackFed").unwrap_or("").trim().is_empty()
     {
-        game.set_header("BlackTeam", cc.clone());
+        game.set_header("BlackFed", cc.clone());
+    }
+    if let Some(fid) = entry.white.fide_id.filter(|&id| id > 0)
+        && game.header("WhiteFideId").unwrap_or("").trim().is_empty()
+    {
+        game.set_header("WhiteFideId", fid.to_string());
+    }
+    if let Some(fid) = entry.black.fide_id.filter(|&id| id > 0)
+        && game.header("BlackFideId").unwrap_or("").trim().is_empty()
+    {
+        game.set_header("BlackFideId", fid.to_string());
     }
     if !entry.url.is_empty() && game.header("Site").unwrap_or("").trim().is_empty() {
         game.set_header("Site", entry.url.clone());
@@ -1128,13 +1651,24 @@ pub fn parse_board_number(game: &Game) -> Option<u32> {
 }
 
 /// Summarize a shared time control across a broadcast round's games.
-/// Returns `Some(tc)` when a clear majority (>= 60%) of non-empty game time
-/// controls match, or falls back to the tournament metadata time control.
+/// Returns `Some(tc)` formatted cleanly (`45' + 30''`, `40/90' + 30' + 30''`).
+/// When `fallback` (`tour.info.tc`) parses as multi-stage (e.g. move 40/60 bonus),
+/// it is preferred over single-stage PGN strings so extra time info is preserved.
 #[must_use]
 pub fn summarize_round_time_control(
     entries: &[LiveGameEntry],
     fallback: Option<&str>,
 ) -> Option<String> {
+    let fallback_clean = fallback
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "?" && *s != "-");
+    let fallback_parsed = fallback_clean.and_then(|s| parse_time_control(s, true));
+    if let Some(ref fb_tc) = fallback_parsed
+        && fb_tc.stages.len() > 1
+    {
+        return Some(fb_tc.format_compact());
+    }
+
     let mut counts: Vec<(String, usize)> = Vec::new();
     let mut total = 0usize;
     for entry in entries {
@@ -1142,14 +1676,18 @@ pub fn summarize_round_time_control(
         if tc.is_empty() || tc == "?" || tc == "-" {
             continue;
         }
+        let formatted = format_time_control_display(tc, true);
+        if formatted.is_empty() {
+            continue;
+        }
         total += 1;
         if let Some((_, count)) = counts
             .iter_mut()
-            .find(|(existing, _)| existing.eq_ignore_ascii_case(tc))
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(&formatted))
         {
             *count += 1;
         } else {
-            counts.push((tc.to_string(), 1));
+            counts.push((formatted, 1));
         }
     }
     if total > 0
@@ -1158,10 +1696,7 @@ pub fn summarize_round_time_control(
     {
         return Some(top_tc);
     }
-    fallback
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "?" && *s != "-")
-        .map(str::to_string)
+    fallback_clean.map(|s| format_time_control_display(s, true))
 }
 
 fn game_to_live_entry(
@@ -1174,15 +1709,27 @@ fn game_to_live_entry(
 ) -> LiveGameEntry {
     let board_number = parse_board_number(&game);
     let (w_clk, b_clk) = extract_latest_clocks(&game);
+    let team_country = |tag: &str| {
+        game.header(tag)
+            .map(str::trim)
+            .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            .and_then(country::normalize)
+            .map(|co| co.code.to_string())
+    };
     let white = LivePlayerInfo {
         name: game.white().to_string(),
         real_name: None,
         title: game.header("WhiteTitle").and_then(titles::normalize),
         rating: game.header("WhiteElo").and_then(|s| s.trim().parse().ok()),
+        fide_id: game
+            .header("WhiteFideId")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&id| id > 0),
         country_code: game
-            .header("WhiteTeam")
-            .or_else(|| game.header("WhiteCountry"))
-            .and_then(|c| country::normalize(c).map(|co| co.code.to_string())),
+            .header("WhiteCountry")
+            .or_else(|| game.header("WhiteFed"))
+            .and_then(|c| country::normalize(c).map(|co| co.code.to_string()))
+            .or_else(|| team_country("WhiteTeam")),
         flair: None,
         avatar_url: None,
         clock: w_clk,
@@ -1192,10 +1739,15 @@ fn game_to_live_entry(
         real_name: None,
         title: game.header("BlackTitle").and_then(titles::normalize),
         rating: game.header("BlackElo").and_then(|s| s.trim().parse().ok()),
+        fide_id: game
+            .header("BlackFideId")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&id| id > 0),
         country_code: game
-            .header("BlackTeam")
-            .or_else(|| game.header("BlackCountry"))
-            .and_then(|c| country::normalize(c).map(|co| co.code.to_string())),
+            .header("BlackCountry")
+            .or_else(|| game.header("BlackFed"))
+            .and_then(|c| country::normalize(c).map(|co| co.code.to_string()))
+            .or_else(|| team_country("BlackTeam")),
         flair: None,
         avatar_url: None,
         clock: b_clk,
@@ -1225,6 +1777,7 @@ fn game_to_live_entry(
         source,
         event,
         url: game_url,
+        tour_id: None,
         white,
         black,
         time_control: tc,
@@ -1247,12 +1800,23 @@ pub fn fetch_lichess_broadcast_round_meta(round_id: &str) -> Result<Value> {
     get_json(&url, None)
 }
 
-/// Parse live player clocks, federations, and `thinkTime` from Lichess
+/// Parse live player clocks, federations, FIDE IDs, photos, and `thinkTime` from Lichess
 /// `/api/broadcast/-/-/{round_id}` JSON.
 #[must_use]
 pub fn parse_broadcast_round_clock_overlay(json: &Value) -> Vec<BroadcastGameOverlay> {
     let Some(games) = json.get("games").and_then(Value::as_array) else {
         return Vec::new();
+    };
+    let photos = json.get("photos").and_then(Value::as_object);
+    let photo_for = |fid: Option<u64>| -> Option<String> {
+        let key = fid?.to_string();
+        let obj = photos?.get(&key)?;
+        obj.get("small")
+            .or_else(|| obj.get("medium"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
     let mut out = Vec::with_capacity(games.len());
     for g in games {
@@ -1290,6 +1854,13 @@ pub fn parse_broadcast_round_clock_overlay(json: &Value) -> Vec<BroadcastGameOve
                 .and_then(Value::as_u64)
                 .map(|r| r as u32)
         };
+        let fide_id_of = |p: Option<&Value>| -> Option<u64> {
+            p.and_then(|v| v.get("fideId"))
+                .and_then(Value::as_u64)
+                .filter(|&id| id > 0)
+        };
+        let white_fide_id = fide_id_of(p_w);
+        let black_fide_id = fide_id_of(p_b);
         let status = g.get("status").and_then(Value::as_str).unwrap_or("").trim();
         let ongoing = status == "*";
         let finished = matches!(status, "1-0" | "0-1" | "1/2-1/2" | "½-½");
@@ -1306,6 +1877,10 @@ pub fn parse_broadcast_round_clock_overlay(json: &Value) -> Vec<BroadcastGameOve
             black_title: title_of(p_b),
             white_rating: rating_of(p_w),
             black_rating: rating_of(p_b),
+            white_fide_id,
+            black_fide_id,
+            white_avatar_url: photo_for(white_fide_id),
+            black_avatar_url: photo_for(black_fide_id),
             think_time_secs,
             ongoing,
             finished,
@@ -1373,6 +1948,18 @@ pub fn apply_broadcast_round_overlays(
         if entry.black.rating.is_none() {
             entry.black.rating = ov.black_rating;
         }
+        if entry.white.fide_id.is_none() {
+            entry.white.fide_id = ov.white_fide_id;
+        }
+        if entry.black.fide_id.is_none() {
+            entry.black.fide_id = ov.black_fide_id;
+        }
+        if entry.white.avatar_url.is_none() {
+            entry.white.avatar_url = ov.white_avatar_url.clone();
+        }
+        if entry.black.avatar_url.is_none() {
+            entry.black.avatar_url = ov.black_avatar_url.clone();
+        }
         if let Some(mut game) = entry.game.take() {
             apply_live_metadata_to_game(&mut game, entry);
             entry.game = Some(game);
@@ -1418,11 +2005,24 @@ pub fn fetch_lichess_broadcast_round_games(
         })
         .collect();
     if let Ok(meta) = fetch_lichess_broadcast_round_meta(round_id) {
+        let tour_id = meta
+            .get("tour")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let overlays = parse_broadcast_round_clock_overlay(&meta);
         apply_broadcast_round_overlays(&mut entries, &overlays);
         let tour_tc = parse_broadcast_round_tour_tc(&meta);
-        let tour_parsed = tour_tc.as_deref().and_then(parse_broadcast_tc_centis);
+        let tour_tc_struct = tour_tc.as_deref().and_then(|tc| parse_time_control(tc, true));
+        let tour_parsed = tour_tc_struct
+            .as_ref()
+            .and_then(|tc| tc.initial_centis().map(|i| (i, tc.increment_centis())));
         for entry in &mut entries {
+            if entry.tour_id.is_none() {
+                entry.tour_id = tour_id.clone();
+            }
             let game_init = entry.game.as_ref().and_then(parse_initial_time_centis);
             let live_max = entry
                 .white
@@ -1452,7 +2052,8 @@ pub fn fetch_lichess_broadcast_round_games(
             };
             entry.initial_centis = initial_centis;
             entry.increment_centis = increment_centis;
-            if entry.time_control.is_empty()
+            let tour_is_multistage = tour_tc_struct.as_ref().is_some_and(|t| t.stages.len() > 1);
+            if (entry.time_control.is_empty() || tour_is_multistage)
                 && let Some(tc) = tour_tc.as_ref()
             {
                 entry.time_control = tc.clone();
@@ -1500,6 +2101,7 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
             name: name.clone(),
             title,
             rating,
+            fide_id: None,
             country_code: None,
             flair,
             avatar_url: None,
@@ -1535,6 +2137,7 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
             source: LiveSource::LichessServer,
             event: format!("Lichess TV · {channel}"),
             url: format!("https://lichess.org/{game_id}"),
+            tour_id: None,
             white,
             black,
             time_control: channel.to_string(),
@@ -1595,6 +2198,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
             name,
             title,
             rating,
+            fide_id: None,
             country_code: None,
             flair,
             avatar_url: None,
@@ -1634,6 +2238,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
         source: LiveSource::LichessServer,
         event: format!("Lichess {speed}"),
         url,
+        tour_id: None,
         white,
         black,
         time_control,
@@ -1910,6 +2515,7 @@ pub fn stream_lichess_game(
             name,
             title,
             rating,
+            fide_id: None,
             country_code: None,
             flair,
             avatar_url: None,
@@ -2007,6 +2613,7 @@ pub fn stream_lichess_game(
                             source: LiveSource::LichessServer,
                             event: format!("Lichess {speed}"),
                             url: format!("https://lichess.org/{gid}"),
+                            tour_id: None,
                             white: white.clone(),
                             black: black.clone(),
                             time_control: tc_header.clone(),
@@ -2144,6 +2751,7 @@ pub fn stream_lichess_game(
                         source: LiveSource::LichessServer,
                         event: format!("Lichess {speed}"),
                         url: format!("https://lichess.org/{gid}"),
+                        tour_id: None,
                         white: white.clone(),
                         black: black.clone(),
                         time_control: tc_header.clone(),
@@ -2192,6 +2800,7 @@ pub fn stream_lichess_game(
             source: LiveSource::LichessServer,
             event: format!("Lichess {speed}"),
             url: format!("https://lichess.org/{gid}"),
+            tour_id: None,
             white,
             black,
             time_control: tc_header,
@@ -2346,6 +2955,7 @@ pub fn parse_chesscom_profile(v: &Value) -> LivePlayerInfo {
         real_name,
         title,
         rating: None,
+        fide_id: None,
         country_code,
         flair: None,
         avatar_url,
@@ -2370,6 +2980,7 @@ pub fn parse_chesscom_streamers(v: &Value) -> Vec<LivePlayerInfo> {
                     .and_then(Value::as_str)
                     .and_then(titles::normalize),
                 rating: None,
+                fide_id: None,
                 country_code: None,
                 flair: Some("LIVE".to_string()),
                 avatar_url: s.get("avatar").and_then(Value::as_str).map(str::to_string),
@@ -2706,6 +3317,484 @@ pub fn upcoming_round_notification_due(
     };
     let delta_secs = ts.saturating_sub(now_ms) / 1000;
     delta_secs > 0 && delta_secs <= lead_secs
+}
+
+/// A tiebreak entry returned by Lichess broadcast player stats.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BroadcastTiebreak {
+    pub code: String,
+    pub description: String,
+    pub points: f64,
+}
+
+/// One game entry inside a player's Lichess broadcast tournament statistics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BroadcastPlayerGame {
+    pub round_id: String,
+    pub game_id: String,
+    pub opponent_name: String,
+    pub opponent_title: Option<PlayerTitle>,
+    pub opponent_rating: Option<u32>,
+    pub opponent_fide_id: Option<u64>,
+    pub opponent_fed: Option<String>,
+    pub color: Color,
+    pub points: String,
+    pub rating_diff: Option<i32>,
+}
+
+/// Full player statistics for a Lichess broadcast tournament.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveBroadcastPlayerStats {
+    pub tour_id: String,
+    pub tour_name: String,
+    pub player_id: String,
+    pub name: String,
+    pub title: Option<PlayerTitle>,
+    pub rating: Option<u32>,
+    pub fide_id: Option<u64>,
+    pub fed: Option<String>,
+    pub birth_year: Option<i32>,
+    pub rank: Option<u32>,
+    pub played: u32,
+    pub score: f64,
+    pub rating_diff: Option<i32>,
+    pub performance: Option<u32>,
+    pub performance_uncertain: bool,
+    pub fide_standard: Option<u16>,
+    pub fide_rapid: Option<u16>,
+    pub fide_blitz: Option<u16>,
+    pub tiebreaks: Vec<BroadcastTiebreak>,
+    pub games: Vec<BroadcastPlayerGame>,
+}
+
+/// One rating category from Lichess `/api/user/{username}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LichessPerfStat {
+    pub label: String,
+    pub rating: u32,
+    pub games: u32,
+    pub prog: i32,
+    pub provisional: bool,
+}
+
+/// Online profile statistics from Lichess `/api/user/{username}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveLichessUserStats {
+    pub username: String,
+    pub real_name: Option<String>,
+    pub title: Option<PlayerTitle>,
+    pub country_code: Option<String>,
+    pub location: Option<String>,
+    pub bio: Option<String>,
+    pub fide_rating: Option<u16>,
+    pub url: String,
+    pub total_games: u32,
+    pub wins: u32,
+    pub draws: u32,
+    pub losses: u32,
+    pub perfs: Vec<LichessPerfStat>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LivePlayerStats {
+    Broadcast(LiveBroadcastPlayerStats),
+    LichessUser(LiveLichessUserStats),
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = b >> 4;
+            let lo = b & 0x0f;
+            out.push(char::from_digit(u32::from(hi), 16).unwrap_or('0').to_ascii_uppercase());
+            out.push(char::from_digit(u32::from(lo), 16).unwrap_or('0').to_ascii_uppercase());
+        }
+    }
+    out
+}
+
+/// Extract a Lichess broadcast tournament ID from a 2-segment tour URL
+/// (`https://lichess.org/broadcast/{slug}/{tour_id}`). Round URLs with 3+
+/// segments return `None` because their final segment is a round ID.
+#[must_use]
+pub fn extract_broadcast_tour_id_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let after = trimmed.split("/broadcast/").nth(1)?;
+    let parts: Vec<&str> = after.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [tour_id] if *tour_id != "-" => Some((*tour_id).to_string()),
+        [_, tour_id] if *tour_id != "-" => Some((*tour_id).to_string()),
+        _ => None,
+    }
+}
+
+/// Parse a Lichess broadcast player JSON response (detail or list item).
+pub fn parse_lichess_broadcast_player_stats(
+    tour_id: &str,
+    tour_name: &str,
+    player_id: &str,
+    v: &Value,
+) -> Result<LiveBroadcastPlayerStats> {
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("broadcast player JSON missing `name`")?
+        .to_string();
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(titles::normalize);
+    let rating = v.get("rating").and_then(Value::as_u64).map(|r| r as u32);
+    let fide_id = v
+        .get("fideId")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0);
+    let fed = v
+        .get("fed")
+        .and_then(Value::as_str)
+        .and_then(|c| country::normalize(c).map(|co| co.code.to_string()));
+    let played = v.get("played").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let score = v.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+    let rank = v.get("rank").and_then(Value::as_u64).map(|r| r as u32);
+    let rating_diff = v
+        .get("ratingDiffs")
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.get("standard")
+                .or_else(|| m.values().next())
+                .and_then(Value::as_i64)
+        })
+        .map(|d| d as i32);
+    let perf_obj = v
+        .get("performances")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("standard").or_else(|| m.values().next()));
+    let performance = perf_obj
+        .and_then(|p| p.get("rating"))
+        .and_then(Value::as_u64)
+        .map(|r| r as u32);
+    let performance_uncertain = perf_obj
+        .and_then(|p| p.get("isUncertain"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fide_obj = v.get("fide");
+    let birth_year = fide_obj
+        .and_then(|f| f.get("year"))
+        .and_then(Value::as_i64)
+        .map(|y| y as i32);
+    let fide_ratings = fide_obj.and_then(|f| f.get("ratings"));
+    let fide_standard = fide_ratings
+        .and_then(|r| r.get("standard"))
+        .and_then(Value::as_u64)
+        .map(|r| r as u16);
+    let fide_rapid = fide_ratings
+        .and_then(|r| r.get("rapid"))
+        .and_then(Value::as_u64)
+        .map(|r| r as u16);
+    let fide_blitz = fide_ratings
+        .and_then(|r| r.get("blitz"))
+        .and_then(Value::as_u64)
+        .map(|r| r as u16);
+    let tiebreaks = v
+        .get("tiebreaks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|tb| {
+                    let code = tb.get("extendedCode").and_then(Value::as_str)?.trim().to_string();
+                    let description = tb
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&code)
+                        .to_string();
+                    let points = tb.get("points").and_then(Value::as_f64)?;
+                    Some(BroadcastTiebreak {
+                        code,
+                        description,
+                        points,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let games = v
+        .get("games")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let round_id = g.get("round").and_then(Value::as_str)?.trim().to_string();
+                    let game_id = g.get("id").and_then(Value::as_str)?.trim().to_string();
+                    let opp = g.get("opponent").unwrap_or(&Value::Null);
+                    let opponent_name = opp
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                        .trim()
+                        .to_string();
+                    let opponent_title = opp
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .and_then(titles::normalize);
+                    let opponent_rating = opp
+                        .get("rating")
+                        .and_then(Value::as_u64)
+                        .map(|r| r as u32);
+                    let opponent_fide_id = opp
+                        .get("fideId")
+                        .and_then(Value::as_u64)
+                        .filter(|&id| id > 0);
+                    let opponent_fed = opp
+                        .get("fed")
+                        .and_then(Value::as_str)
+                        .and_then(|c| country::normalize(c).map(|co| co.code.to_string()));
+                    let color = match g.get("color").and_then(Value::as_str) {
+                        Some("black") => Color::Black,
+                        _ => Color::White,
+                    };
+                    let points = g
+                        .get("points")
+                        .and_then(Value::as_str)
+                        .unwrap_or("*")
+                        .trim()
+                        .to_string();
+                    let rating_diff = g
+                        .get("ratingDiff")
+                        .and_then(Value::as_i64)
+                        .map(|d| d as i32);
+                    Some(BroadcastPlayerGame {
+                        round_id,
+                        game_id,
+                        opponent_name,
+                        opponent_title,
+                        opponent_rating,
+                        opponent_fide_id,
+                        opponent_fed,
+                        color,
+                        points,
+                        rating_diff,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let resolved_pid = if !player_id.trim().is_empty() {
+        player_id.trim().to_string()
+    } else if let Some(fid) = fide_id {
+        fid.to_string()
+    } else {
+        name.clone()
+    };
+    Ok(LiveBroadcastPlayerStats {
+        tour_id: tour_id.to_string(),
+        tour_name: tour_name.to_string(),
+        player_id: resolved_pid,
+        name,
+        title,
+        rating,
+        fide_id,
+        fed,
+        birth_year,
+        rank,
+        played,
+        score,
+        rating_diff,
+        performance,
+        performance_uncertain,
+        fide_standard,
+        fide_rapid,
+        fide_blitz,
+        tiebreaks,
+        games,
+    })
+}
+
+/// Fetch broadcast player tournament statistics from Lichess (`GET /broadcast/{tour_id}/players/{id}`).
+/// Note: Lichess serves these JSON endpoints without the `/api/` prefix when `Accept: application/json` is sent.
+pub fn fetch_lichess_broadcast_player_stats(
+    tour_id: &str,
+    tour_name: &str,
+    player_name: &str,
+    fide_id: Option<u64>,
+) -> Result<LiveBroadcastPlayerStats> {
+    let tid = tour_id.trim();
+    if tid.is_empty() {
+        bail!("Missing Lichess broadcast tournament ID");
+    }
+    if let Some(fid) = fide_id.filter(|&id| id > 0) {
+        let fid_str = fid.to_string();
+        let url = format!("https://lichess.org/broadcast/{tid}/players/{fid_str}");
+        if let Ok(v) = get_json(&url, None)
+            && v.get("name").is_some()
+        {
+            return parse_lichess_broadcast_player_stats(tid, tour_name, &fid_str, &v);
+        }
+    }
+    let clean_name = player_name.trim();
+    if !clean_name.is_empty() {
+        let encoded = percent_encode_path_segment(clean_name);
+        let url = format!("https://lichess.org/broadcast/{tid}/players/{encoded}");
+        if let Ok(v) = get_json(&url, None)
+            && v.get("name").is_some()
+        {
+            return parse_lichess_broadcast_player_stats(tid, tour_name, clean_name, &v);
+        }
+    }
+    let list_url = format!("https://lichess.org/broadcast/{tid}/players");
+    let list_val = get_json(&list_url, None)?;
+    let arr = list_val
+        .as_array()
+        .context("broadcast players response was not a JSON array")?;
+    let needle_key = crate::players::player_key(clean_name);
+    let matched = arr.iter().find(|entry| {
+        if let Some(fid) = fide_id.filter(|&id| id > 0)
+            && entry.get("fideId").and_then(Value::as_u64) == Some(fid)
+        {
+            return true;
+        }
+        let Some(ename) = entry.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        ename.eq_ignore_ascii_case(clean_name)
+            || (needle_key.is_some() && crate::players::player_key(ename) == needle_key)
+    });
+    let item = matched.with_context(|| format!("Player '{clean_name}' not found in broadcast {tid}"))?;
+    let exact_id = item
+        .get("fideId")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .map(|id| id.to_string())
+        .or_else(|| {
+            item.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| clean_name.to_string());
+    let detail_url = format!(
+        "https://lichess.org/broadcast/{tid}/players/{}",
+        percent_encode_path_segment(&exact_id)
+    );
+    if let Ok(detail_val) = get_json(&detail_url, None)
+        && detail_val.get("name").is_some()
+    {
+        return parse_lichess_broadcast_player_stats(tid, tour_name, &exact_id, &detail_val);
+    }
+    parse_lichess_broadcast_player_stats(tid, tour_name, &exact_id, item)
+}
+
+/// Parse Lichess `/api/user/{username}` profile statistics.
+pub fn parse_lichess_user_stats(v: &Value) -> Result<LiveLichessUserStats> {
+    let username = v
+        .get("username")
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Lichess user JSON missing `username`")?
+        .to_string();
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(titles::normalize);
+    let profile = v.get("profile").unwrap_or(&Value::Null);
+    let real_name = profile
+        .get("realName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let country_code = profile
+        .get("flag")
+        .and_then(Value::as_str)
+        .and_then(|c| country::normalize(c).map(|co| co.code.to_string()));
+    let location = profile
+        .get("location")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bio = profile
+        .get("bio")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let fide_rating = profile
+        .get("fideRating")
+        .and_then(Value::as_u64)
+        .map(|r| r as u16);
+    let url = v
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://lichess.org/@/{username}"));
+    let count = v.get("count").unwrap_or(&Value::Null);
+    let total_games = count.get("all").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let wins = count.get("win").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let draws = count.get("draw").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let losses = count.get("loss").and_then(Value::as_u64).unwrap_or(0) as u32;
+
+    let mut perfs = Vec::new();
+    if let Some(perfs_obj) = v.get("perfs").and_then(Value::as_object) {
+        for (key, label) in [
+            ("bullet", "Bullet"),
+            ("blitz", "Blitz"),
+            ("rapid", "Rapid"),
+            ("classical", "Classical"),
+        ] {
+            if let Some(p) = perfs_obj.get(key) {
+                let games = p.get("games").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let rating = p.get("rating").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if games > 0 && rating > 0 {
+                    perfs.push(LichessPerfStat {
+                        label: label.to_string(),
+                        rating,
+                        games,
+                        prog: p.get("prog").and_then(Value::as_i64).unwrap_or(0) as i32,
+                        provisional: p.get("prov").and_then(Value::as_bool).unwrap_or(false),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(LiveLichessUserStats {
+        username,
+        real_name,
+        title,
+        country_code,
+        location,
+        bio,
+        fide_rating,
+        url,
+        total_games,
+        wins,
+        draws,
+        losses,
+        perfs,
+    })
+}
+
+/// Fetch online Lichess user profile statistics (`GET /api/user/{username}`).
+pub fn fetch_lichess_user_stats(username: &str) -> Result<LiveLichessUserStats> {
+    let clean = username.trim();
+    if clean.is_empty() {
+        bail!("Empty Lichess username");
+    }
+    let url = format!(
+        "https://lichess.org/api/user/{}",
+        percent_encode_path_segment(clean)
+    );
+    let val = get_json(&url, None)?;
+    parse_lichess_user_stats(&val)
 }
 
 /// Send a native Linux desktop notification (best-effort via `notify-send`).
@@ -3260,7 +4349,181 @@ mod tests {
         e3.time_control = "90 min + 30 s/move".to_string();
         assert_eq!(
             summarize_round_time_control(&[e1, e2, e3], Some("fallback")).as_deref(),
-            Some("90 min + 30 s/move")
+            Some("90' + 30''")
+        );
+    }
+
+    #[test]
+    fn formats_classical_and_multistage_time_controls_readably() {
+        for (raw, prefer_mins, expected) in [
+            ("2700+30", false, "45' + 30''"),
+            ("5400+30", false, "90' + 30''"),
+            ("900+10", false, "15' + 10''"),
+            ("300+0", false, "5'"),
+            ("180+2", false, "3' + 2''"),
+            ("60+0", false, "1'"),
+            ("30+0", false, "30''"),
+            ("90+30", true, "90' + 30''"),
+            ("90 + 30", true, "90' + 30''"),
+            ("90+30", false, "90' + 30''"),
+            ("15+10", true, "15' + 10''"),
+            ("G/90;+30", true, "90' + 30''"),
+            ("G/90;30", true, "90' + 30''"),
+            ("90'/40 + 30' + 30\"", true, "40/90' + 30' + 30''"),
+            (
+                "90 min / 40 moves + 30 min + 30 sec / move",
+                true,
+                "40/90' + 30' + 30''",
+            ),
+            ("40/5400+30:1800+30", false, "40/90' + 30' + 30''"),
+            ("40/5400:20/1800:900+30", false, "40/90' + 20/30' + 15' + 30''"),
+            (
+                "40 moves in 90 min f.b. 30 minutes with 30 seconds added per move",
+                true,
+                "40/90' + 30' + 30''",
+            ),
+            (
+                "90min/40moves+30min/end+30sec increment per move starting from move 1",
+                true,
+                "40/90' + 30' + 30''",
+            ),
+            ("90 min + 30 min", true, "90' + 30'"),
+            ("45 min + 30 sec / move", true, "45' + 30''"),
+        ] {
+            assert_eq!(
+                format_time_control_display(raw, prefer_mins),
+                expected,
+                "raw={raw:?} prefer_mins={prefer_mins}"
+            );
+        }
+
+        let two_stage = parse_time_control("40/5400:20/1800:900+30", false).unwrap();
+        assert_eq!(two_stage.next_bonus_after_move(28), Some((40, 1800)));
+        assert_eq!(two_stage.next_bonus_after_move(40), Some((40, 1800)));
+        assert_eq!(two_stage.next_bonus_after_move(45), Some((60, 900)));
+        assert_eq!(two_stage.next_bonus_after_move(61), None);
+    }
+
+    #[test]
+    fn summarize_round_prefers_multistage_tour_tc_over_single_stage_pgn() {
+        let g = parse_pgn(b"[TimeControl \"5400+30\"]\n\n1. e4 *\n")
+            .unwrap()
+            .remove(0);
+        let entry = game_to_live_entry(
+            g,
+            LiveSource::LichessBroadcast,
+            "https://lichess.org/b/1".to_string(),
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            summarize_round_time_control(
+                &[entry],
+                Some("90 min / 40 moves + 30 min + 30 sec / move")
+            )
+            .as_deref(),
+            Some("40/90' + 30' + 30''")
+        );
+    }
+
+    #[test]
+    fn apply_live_metadata_writes_fed_tags_instead_of_team_tags() {
+        let mut g = parse_pgn(
+            b"[Event \"Ladder Legends\"]\n[White \"Bachmann, Axel\"]\n[Black \"Krasteva, Beloslava\"]\n\n1. c4 *\n",
+        )
+        .unwrap()
+        .remove(0);
+        let mut entry = game_to_live_entry(
+            g.clone(),
+            LiveSource::LichessBroadcast,
+            "https://lichess.org/broadcast/x/r1/g1".to_string(),
+            true,
+            Some("r1".to_string()),
+            None,
+        );
+        entry.white.country_code = Some("PAR".to_string());
+        entry.black.country_code = Some("BUL".to_string());
+        entry.white.fide_id = Some(3_700_488);
+        entry.black.fide_id = Some(2_922_029);
+
+        apply_live_metadata_to_game(&mut g, &entry);
+        assert_eq!(g.header("WhiteFed"), Some("PAR"));
+        assert_eq!(g.header("BlackFed"), Some("BUL"));
+        assert_eq!(g.header("WhiteTeam"), None);
+        assert_eq!(g.header("BlackTeam"), None);
+        assert_eq!(g.header("WhiteFideId"), Some("3700488"));
+        assert_eq!(g.header("BlackFideId"), Some("2922029"));
+    }
+
+    #[test]
+    fn parses_lichess_broadcast_player_stats_and_user_stats() {
+        let payload = json!({
+            "name": "Van Foreest, Lucas",
+            "title": "GM",
+            "rating": 2558,
+            "fideId": 1039792,
+            "fed": "NED",
+            "played": 9,
+            "score": 7.5,
+            "ratingDiffs": {"standard": 13},
+            "performances": {"standard": {"rating": 2676, "isUncertain": false}},
+            "rank": 1,
+            "tiebreaks": [{"extendedCode": "BH-C1", "description": "Buchholz Cut1", "points": 42.5}],
+            "fide": {"year": 2001, "ratings": {"standard": 2558, "rapid": 2473, "blitz": 2555}},
+            "games": [{
+                "round": "98jCYgnN",
+                "id": "JS4wYjJz",
+                "opponent": {"name": "Beerdsen, Thomas", "title": "GM", "rating": 2514, "fideId": 1030108, "fed": "NED"},
+                "color": "black",
+                "points": "1/2",
+                "ratingDiff": -1
+            }]
+        });
+        let stats =
+            parse_lichess_broadcast_player_stats("1TRgailV", "Groningen Open", "1039792", &payload)
+                .unwrap();
+        assert_eq!(stats.rank, Some(1));
+        assert_eq!(stats.played, 9);
+        assert!((stats.score - 7.5).abs() < f64::EPSILON);
+        assert_eq!(stats.performance, Some(2676));
+        assert_eq!(stats.rating_diff, Some(13));
+        assert_eq!(stats.fide_rapid, Some(2473));
+        assert_eq!(stats.birth_year, Some(2001));
+        assert_eq!(stats.tiebreaks.len(), 1);
+        assert_eq!(stats.games.len(), 1);
+        assert_eq!(stats.games[0].color, Color::Black);
+        assert_eq!(stats.games[0].rating_diff, Some(-1));
+
+        let user_payload = json!({
+            "username": "ABachmann",
+            "title": "GM",
+            "url": "https://lichess.org/@/ABachmann",
+            "profile": {"realName": "Axel Bachmann", "flag": "PY", "fideRating": 2587, "location": "Ciudad del Este"},
+            "count": {"all": 18471, "win": 11016, "draw": 1132, "loss": 6323},
+            "perfs": {
+                "bullet": {"games": 12975, "rating": 3017, "prog": -43},
+                "blitz": {"games": 3065, "rating": 2809, "prog": 16},
+                "rapid": {"games": 72, "rating": 2479, "prog": 239, "prov": true},
+                "classical": {"games": 1, "rating": 1741, "prog": 0, "prov": true}
+            }
+        });
+        let ustats = parse_lichess_user_stats(&user_payload).unwrap();
+        assert_eq!(ustats.country_code.as_deref(), Some("PAR"));
+        assert_eq!(ustats.wins, 11016);
+        assert_eq!(ustats.perfs.len(), 4);
+        assert_eq!(ustats.perfs[0].label, "Bullet");
+        assert_eq!(ustats.perfs[0].rating, 3017);
+
+        assert_eq!(
+            extract_broadcast_tour_id_from_url("https://lichess.org/broadcast/foo/kbyPaSJT"),
+            Some("kbyPaSJT".to_string())
+        );
+        assert_eq!(
+            extract_broadcast_tour_id_from_url(
+                "https://lichess.org/broadcast/foo/game-1/1E4rrn8z"
+            ),
+            None
         );
     }
 
