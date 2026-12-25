@@ -304,6 +304,10 @@ enum FileDialogTarget {
     },
     /// Export all custom positional filter presets as JSON.
     ExportCustomPresets,
+    /// Export all custom positional filter presets + README as a `.zip` bundle.
+    ExportCustomPresetsZip,
+    /// Pick a local CC0 Lichess puzzle CSV file (`lichess_db_puzzle.csv`).
+    LocalPuzzleCsv,
     /// Export one custom positional filter preset as JSON.
     ExportSinglePreset(Box<CustomStructurePreset>),
     /// Export the analysis cache to a SQLite backup file.
@@ -430,6 +434,7 @@ enum LeagueRosterSort {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnlineHubTab {
     LiveBroadcasts,
+    NewsEvents,
     Twic,
     Accounts,
     Leagues,
@@ -1081,6 +1086,7 @@ enum PrepIntelTab {
 enum PuzzlesSubMode {
     #[default]
     Lichess,
+    Streak,
     MyDrills,
 }
 
@@ -1889,6 +1895,106 @@ struct PendingGameDrop {
     label: String,
 }
 
+#[derive(Clone, Debug)]
+enum LeaveEditedTarget {
+    SelectSlot(usize),
+    OpenLive(Box<crate::live::LiveGameEntry>),
+}
+
+#[derive(Clone, Debug)]
+struct PendingLeaveEditedGame {
+    slot_id: usize,
+    target: LeaveEditedTarget,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MaterialDelta {
+    white_extra: Vec<crate::chess::Role>,
+    black_extra: Vec<crate::chess::Role>,
+    white_balance: i32,
+}
+
+fn material_value(role: crate::chess::Role) -> i32 {
+    match role {
+        crate::chess::Role::Pawn => 1,
+        crate::chess::Role::Knight | crate::chess::Role::Bishop => 3,
+        crate::chess::Role::Rook => 5,
+        crate::chess::Role::Queen => 9,
+        crate::chess::Role::King => 0,
+    }
+}
+
+fn compute_material_delta(pos: &Chess) -> MaterialDelta {
+    use crate::chess::{File, Rank, Role};
+    let board = pos.board();
+    let mut white_counts = [0i32; 6];
+    let mut black_counts = [0i32; 6];
+    let role_idx = |r: Role| match r {
+        Role::Queen => 0,
+        Role::Rook => 1,
+        Role::Bishop => 2,
+        Role::Knight => 3,
+        Role::Pawn => 4,
+        Role::King => 5,
+    };
+    let roles = [
+        Role::Queen,
+        Role::Rook,
+        Role::Bishop,
+        Role::Knight,
+        Role::Pawn,
+    ];
+    for r in 0..8u32 {
+        for f in 0..8u32 {
+            let sq = Square::from_coords(File::new(f), Rank::new(r));
+            if let Some(piece) = board.piece_at(sq) {
+                let idx = role_idx(piece.role);
+                if piece.color == Color::White {
+                    white_counts[idx] += 1;
+                } else {
+                    black_counts[idx] += 1;
+                }
+            }
+        }
+    }
+    let mut white_extra = Vec::new();
+    let mut black_extra = Vec::new();
+    let mut white_total = 0i32;
+    let mut black_total = 0i32;
+    for (i, role) in roles.into_iter().enumerate() {
+        let wc = white_counts[i];
+        let bc = black_counts[i];
+        white_total += wc * material_value(role);
+        black_total += bc * material_value(role);
+        let diff = wc - bc;
+        if diff > 0 {
+            for _ in 0..diff {
+                white_extra.push(role);
+            }
+        } else if diff < 0 {
+            for _ in 0..(-diff) {
+                black_extra.push(role);
+            }
+        }
+    }
+    MaterialDelta {
+        white_extra,
+        black_extra,
+        white_balance: white_total - black_total,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClockSummaryCache {
+    player_key: String,
+    session_rev: usize,
+    aliases_len: usize,
+    games_len: usize,
+    max_scan: usize,
+    summary: Option<review::PlayerClockSummary>,
+    has_more_unscanned: bool,
+}
+
 struct PendingMerge {
     library: Arc<dyn GameLibrary>,
     target: DropTarget,
@@ -2157,6 +2263,8 @@ pub struct App {
     active_puzzle: Option<crate::puzzles::ActivePuzzleSession>,
     puzzle_queue: VecDeque<crate::puzzles::PuzzleData>,
     puzzle_theme: crate::puzzles::PuzzleTheme,
+    puzzle_settings_open: bool,
+    puzzle_streak: crate::puzzles::PuzzleStreakRun,
     puzzle_rx: Option<mpsc::Receiver<Result<Vec<crate::puzzles::PuzzleData>, String>>>,
     puzzle_loading: bool,
     puzzle_status: String,
@@ -2385,6 +2493,17 @@ pub struct App {
     show_nav_buttons: bool,
     touch_mode: TouchMode,
     touch_detected: bool,
+    touch_hardware_detected: bool,
+    confirm_leave_edited_game: bool,
+    pending_leave_edited_game: Option<PendingLeaveEditedGame>,
+    pending_changes_dialog_open: bool,
+    show_material_counter: bool,
+    show_news_on_launch: bool,
+    news_items: Vec<crate::news::NewsItem>,
+    news_errors: Vec<String>,
+    news_loading: bool,
+    news_fetched_once: bool,
+    news_rx: Option<mpsc::Receiver<(Vec<crate::news::NewsItem>, Vec<String>)>>,
     board_draw_mode: Option<crate::domain::ShapeColor>,
     board_anim: Option<BoardAnimData>,
     show_pgn_tags: bool,
@@ -2477,6 +2596,15 @@ pub struct App {
     live_player_stats_rx: Option<mpsc::Receiver<LivePlayerStatsMsg>>,
     live_player_stats_cache: HashMap<String, crate::live::LivePlayerStats>,
     live_last_refresh: Option<Instant>,
+    live_list_last_refresh: Option<Instant>,
+    live_list_silent_refresh: bool,
+    live_wall_hide_sidebar: bool,
+    live_wall_cols: Option<usize>,
+    live_tracked_input: String,
+    live_tracked_matches: Vec<crate::live::TrackedLiveMatch>,
+    live_tracked_poll_rx: Option<mpsc::Receiver<Vec<crate::live::TrackedLiveMatch>>>,
+    live_tracked_last_poll: Option<Instant>,
+    live_tracked_expanded: bool,
     live_avatar_cache: HashMap<String, egui::TextureHandle>,
     live_avatar_rx: Option<mpsc::Receiver<LiveAvatarMsg>>,
     live_avatar_tx: mpsc::Sender<LiveAvatarMsg>,
@@ -2710,7 +2838,7 @@ pub struct App {
     review_quality_filter: Option<ReviewMoveFilter>,
     review_color_filter: Option<Color>,
     review_hovered_node: Option<usize>,
-    player_clock_summary: Option<(String, Option<review::PlayerClockSummary>)>,
+    player_clock_summary: Option<ClockSummaryCache>,
     trend_window: crate::recent::TrendWindow,
     trend_baseline: crate::recent::TrendBaseline,
     trend_min_games: u32,
@@ -2781,6 +2909,9 @@ pub struct App {
     settings_hover_preview_delay_ms: u32,
     settings_show_nav_buttons: bool,
     settings_touch_mode: TouchMode,
+    settings_confirm_leave_edited_game: bool,
+    settings_show_material_counter: bool,
+    settings_show_news_on_launch: bool,
     settings_show_player_photos: bool,
     settings_show_empty_pgn_tags: bool,
     settings_online_reference: bool,
@@ -2825,9 +2956,7 @@ pub struct App {
     // Syzygy Tablebase (zero-download Lichess 7-piece API + practice mode)
     tb_cache: HashMap<String, crate::tablebase::TablebaseResult>,
     tb_failed_until: HashMap<String, Instant>,
-    tb_rx: Option<
-        mpsc::Receiver<(String, Result<crate::tablebase::TablebaseResult, String>)>,
-    >,
+    tb_rx: Option<mpsc::Receiver<(String, Result<crate::tablebase::TablebaseResult, String>)>>,
     tb_inflight_fen: Option<String>,
     tb_status: String,
     tb_auto_probe: bool,
@@ -3185,6 +3314,8 @@ impl App {
             active_puzzle: None,
             puzzle_queue: VecDeque::new(),
             puzzle_theme: crate::puzzles::PuzzleTheme::default(),
+            puzzle_settings_open: false,
+            puzzle_streak: crate::puzzles::PuzzleStreakRun::default(),
             puzzle_rx: None,
             puzzle_loading: false,
             puzzle_status: String::new(),
@@ -3368,6 +3499,17 @@ impl App {
             show_nav_buttons: display_prefs.show_nav_buttons,
             touch_mode: display_prefs.touch_mode,
             touch_detected: false,
+            touch_hardware_detected: settings::detect_hardware_touchscreen(),
+            confirm_leave_edited_game: display_prefs.confirm_leave_edited_game,
+            pending_leave_edited_game: None,
+            pending_changes_dialog_open: false,
+            show_material_counter: display_prefs.show_material_counter,
+            show_news_on_launch: display_prefs.show_news_on_launch,
+            news_items: Vec::new(),
+            news_errors: Vec::new(),
+            news_loading: false,
+            news_fetched_once: false,
+            news_rx: None,
             board_draw_mode: None,
             show_pgn_tags: display_prefs.show_pgn_tags,
             header_card_expanded: display_prefs.header_card_expanded,
@@ -3442,6 +3584,15 @@ impl App {
             live_player_stats_rx: None,
             live_player_stats_cache: HashMap::new(),
             live_last_refresh: None,
+            live_list_last_refresh: None,
+            live_list_silent_refresh: false,
+            live_wall_hide_sidebar: false,
+            live_wall_cols: None,
+            live_tracked_input: String::new(),
+            live_tracked_matches: Vec::new(),
+            live_tracked_poll_rx: None,
+            live_tracked_last_poll: None,
+            live_tracked_expanded: false,
             live_avatar_cache: HashMap::new(),
             live_avatar_rx: None,
             live_avatar_tx: mpsc::channel().0,
@@ -3748,6 +3899,9 @@ impl App {
             settings_hover_preview_delay_ms: display_prefs.hover_preview_delay_ms,
             settings_show_nav_buttons: display_prefs.show_nav_buttons,
             settings_touch_mode: display_prefs.touch_mode,
+            settings_confirm_leave_edited_game: display_prefs.confirm_leave_edited_game,
+            settings_show_material_counter: display_prefs.show_material_counter,
+            settings_show_news_on_launch: display_prefs.show_news_on_launch,
             settings_show_player_photos: display_prefs.show_player_photos,
             settings_show_empty_pgn_tags: display_prefs.show_empty_pgn_tags,
             settings_online_reference: false,
@@ -5163,6 +5317,73 @@ impl App {
                         }
                     }
                 }
+                FileDialogTarget::ExportCustomPresetsZip => {
+                    match (|| -> anyhow::Result<usize> {
+                        let all_json =
+                            search::export_presets_json(&self.pos_search_custom_presets)?;
+                        let mut owned_files: Vec<(String, Vec<u8>)> = vec![(
+                            "brett-custom-filters.json".to_string(),
+                            all_json.into_bytes(),
+                        )];
+                        for preset in &self.pos_search_custom_presets {
+                            let safe: String = preset
+                                .name
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        '-'
+                                    }
+                                })
+                                .collect::<String>()
+                                .trim_matches('-')
+                                .to_string();
+                            let slug = if safe.is_empty() {
+                                "filter".to_string()
+                            } else {
+                                safe
+                            };
+                            let single = search::export_single_preset_json(preset)?;
+                            owned_files.push((format!("filters/{slug}.json"), single.into_bytes()));
+                        }
+                        let readme = format!(
+                            "Brett Custom Position Search Filters Bundle\n\
+                             Filters included: {}\n\n\
+                             How to contribute on GitHub:\n\
+                             1. Open https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml\n\
+                             2. Drag and drop this .zip file directly onto the JSON field (GitHub accepts .zip up to 25 MB).\n\
+                             3. Briefly describe the structure/pattern and any edge cases you excluded.\n",
+                            self.pos_search_custom_presets.len()
+                        );
+                        owned_files.push(("README.txt".to_string(), readme.into_bytes()));
+                        let refs: Vec<(&str, &[u8])> = owned_files
+                            .iter()
+                            .map(|(n, b)| (n.as_str(), b.as_slice()))
+                            .collect();
+                        let zip_bytes = search::build_zip_archive(&refs)?;
+                        std::fs::write(&path, zip_bytes)?;
+                        Ok(self.pos_search_custom_presets.len())
+                    })() {
+                        Ok(count) => {
+                            self.pos_search_status = format!(
+                                "Exported ZIP bundle ({count} filter(s)) to {}.",
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.pos_search_status =
+                                format!("Could not export ZIP bundle: {err:#}");
+                        }
+                    }
+                }
+                FileDialogTarget::LocalPuzzleCsv => {
+                    self.puzzle_stats.prefs.local_puzzle_csv_path = Some(path.clone());
+                    self.puzzle_queue.clear();
+                    let _ = self.puzzle_stats.save();
+                    self.puzzle_status =
+                        format!("Local Lichess puzzle CSV set to {}.", path.display());
+                }
                 FileDialogTarget::ExportSinglePreset(preset) => {
                     match search::export_single_preset_json(&preset)
                         .and_then(|json| Ok(std::fs::write(&path, json)?))
@@ -5213,17 +5434,15 @@ impl App {
                     }
                 }
             },
-            Ok(FileDialogResult { target, path: None }) => {
-                match target {
-                    FileDialogTarget::SaveDatabaseNew { .. } => {
-                        self.status = "Save cancelled.".to_string();
-                    }
-                    FileDialogTarget::SaveDatabaseAs { .. } => {
-                        self.status = "Nothing saved.".to_string();
-                    }
-                    _ => {}
+            Ok(FileDialogResult { target, path: None }) => match target {
+                FileDialogTarget::SaveDatabaseNew { .. } => {
+                    self.status = "Save cancelled.".to_string();
                 }
-            }
+                FileDialogTarget::SaveDatabaseAs { .. } => {
+                    self.status = "Nothing saved.".to_string();
+                }
+                _ => {}
+            },
             Err(TryRecvError::Empty) => {
                 self.file_dialog_rx = Some(rx);
             }
@@ -8540,8 +8759,13 @@ impl App {
                 .as_ref()
                 .map(|d| d.title.clone())
                 .unwrap_or_else(|| "Generate a Prep or Team Match Dossier first".to_string()),
-            PrintExportMode::TacticalWorksheet => format!("{} drill card(s) in deck", self.drill_deck.cards.len()),
-            PrintExportMode::StructureHandout => format!("Structure Handout: {}", self.pos_search_structure_family.label()),
+            PrintExportMode::TacticalWorksheet => {
+                format!("{} drill card(s) in deck", self.drill_deck.cards.len())
+            }
+            PrintExportMode::StructureHandout => format!(
+                "Structure Handout: {}",
+                self.pos_search_structure_family.label()
+            ),
         };
         let window_title = "Print Studio — Typst / PDF";
         let mut open = true;
@@ -10098,6 +10322,9 @@ impl App {
             champion_lineage: self.champion_lineage,
             show_nav_buttons: self.show_nav_buttons,
             touch_mode: self.touch_mode,
+            confirm_leave_edited_game: self.confirm_leave_edited_game,
+            show_material_counter: self.show_material_counter,
+            show_news_on_launch: self.show_news_on_launch,
             show_pgn_tags: self.show_pgn_tags,
             header_card_expanded: self.header_card_expanded,
             pgn_tags_card_expanded: self.pgn_tags_card_expanded,
@@ -10394,6 +10621,9 @@ impl App {
         self.settings_hover_preview_delay_ms = self.hover_preview_delay_ms;
         self.settings_show_nav_buttons = self.show_nav_buttons;
         self.settings_touch_mode = self.touch_mode;
+        self.settings_confirm_leave_edited_game = self.confirm_leave_edited_game;
+        self.settings_show_material_counter = self.show_material_counter;
+        self.settings_show_news_on_launch = self.show_news_on_launch;
         self.settings_show_player_photos = self.show_player_photos;
         self.settings_show_empty_pgn_tags = self.show_empty_pgn_tags;
         self.settings_online_reference = self.online_reference_open;
@@ -10494,6 +10724,9 @@ impl App {
         self.hover_preview_delay_ms = self.settings_hover_preview_delay_ms.clamp(0, 2_000);
         self.show_nav_buttons = self.settings_show_nav_buttons;
         self.touch_mode = self.settings_touch_mode;
+        self.confirm_leave_edited_game = self.settings_confirm_leave_edited_game;
+        self.show_material_counter = self.settings_show_material_counter;
+        self.show_news_on_launch = self.settings_show_news_on_launch;
         self.show_player_photos = self.settings_show_player_photos;
         self.show_empty_pgn_tags = self.settings_show_empty_pgn_tags;
         self.online_reference_open = self.settings_online_reference;
@@ -10779,6 +11012,9 @@ impl App {
         self.review_panel_expanded = bundle.display.review_panel_expanded;
         self.show_nav_buttons = bundle.display.show_nav_buttons;
         self.touch_mode = bundle.display.touch_mode;
+        self.confirm_leave_edited_game = bundle.display.confirm_leave_edited_game;
+        self.show_material_counter = bundle.display.show_material_counter;
+        self.show_news_on_launch = bundle.display.show_news_on_launch;
         self.show_player_photos = bundle.display.show_player_photos;
         self.show_empty_pgn_tags = bundle.display.show_empty_pgn_tags;
         self.engine_bar = bundle.display.engine_bar;
@@ -10814,6 +11050,9 @@ impl App {
         self.settings_hover_preview_delay_ms = self.hover_preview_delay_ms;
         self.settings_show_nav_buttons = self.show_nav_buttons;
         self.settings_touch_mode = self.touch_mode;
+        self.settings_confirm_leave_edited_game = self.confirm_leave_edited_game;
+        self.settings_show_material_counter = self.show_material_counter;
+        self.settings_show_news_on_launch = self.show_news_on_launch;
         self.settings_show_player_photos = self.show_player_photos;
         self.settings_show_empty_pgn_tags = self.show_empty_pgn_tags;
         self.settings_online_reference = self.online_reference_open;
@@ -13211,29 +13450,89 @@ impl App {
     /// Open a player profile from a live game strip or live standings and fetch
     /// corresponding Lichess broadcast tournament statistics or user profile stats.
     fn open_live_player_profile(&mut self, name: &str, color: Option<Color>) {
-        let index = self.players.ensure_player(name);
+        let (parsed_handle, parsed_real) = parse_online_display_name(name);
+        let matched_live = self
+            .live_watching_meta
+            .as_ref()
+            .and_then(|(w, b)| match color {
+                Some(Color::White) => Some(w.clone()),
+                Some(Color::Black) => Some(b.clone()),
+                None => {
+                    let needle_key = players::player_key(&parsed_handle);
+                    if players::player_key(&w.name) == needle_key
+                        || w.name.eq_ignore_ascii_case(&parsed_handle)
+                    {
+                        Some(w.clone())
+                    } else if players::player_key(&b.name) == needle_key
+                        || b.name.eq_ignore_ascii_case(&parsed_handle)
+                    {
+                        Some(b.clone())
+                    } else {
+                        None
+                    }
+                }
+            });
+        let raw_handle = matched_live
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                self.current.as_ref().and_then(|g| match color {
+                    Some(Color::White) => Some(g.white().to_string()),
+                    Some(Color::Black) => Some(g.black().to_string()),
+                    None => None,
+                })
+            })
+            .unwrap_or_else(|| parsed_handle.clone());
+        let resolved_real = matched_live
+            .as_ref()
+            .and_then(|m| m.real_name.clone())
+            .or_else(|| {
+                self.online_identity_cache
+                    .get_any_source(&raw_handle)
+                    .and_then(|id| id.real_name.clone())
+            })
+            .or(parsed_real);
+        if let Some(real) = resolved_real.as_deref()
+            && !real.trim().is_empty()
+            && self
+                .online_identity_cache
+                .get_any_source(&raw_handle)
+                .is_none()
+        {
+            let src = match self.live_watching_source {
+                Some(
+                    crate::live::LiveSource::ChessComLive | crate::live::LiveSource::ChessComEvent,
+                ) => OnlineSource::ChessCom,
+                _ => OnlineSource::Lichess,
+            };
+            self.online_identity_cache.insert(
+                src,
+                &raw_handle,
+                Some(online::OnlinePlayerIdentity {
+                    source: src,
+                    username: raw_handle.clone(),
+                    real_name: Some(real.to_string()),
+                    title: matched_live.as_ref().and_then(|m| m.title),
+                    country_code: matched_live.as_ref().and_then(|m| m.country_code.clone()),
+                    fide_rating: None,
+                    avatar_url: matched_live.as_ref().and_then(|m| m.avatar_url.clone()),
+                }),
+            );
+        }
+        let lookup_player_name = resolved_real
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_handle.as_str());
+        let index = self.players.ensure_player(lookup_player_name);
         let player_key = self
             .players
             .get(index)
             .map(|p| p.key.clone())
-            .unwrap_or_else(|| players::player_key(name).unwrap_or_else(|| name.to_lowercase()));
-        let matched_live = self.live_watching_meta.as_ref().and_then(|(w, b)| match color {
-            Some(Color::White) => Some(w.clone()),
-            Some(Color::Black) => Some(b.clone()),
-            None => {
-                if players::player_key(&w.name).as_deref() == Some(player_key.as_str())
-                    || w.name.eq_ignore_ascii_case(name)
-                {
-                    Some(w.clone())
-                } else if players::player_key(&b.name).as_deref() == Some(player_key.as_str())
-                    || b.name.eq_ignore_ascii_case(name)
-                {
-                    Some(b.clone())
-                } else {
-                    None
-                }
-            }
-        });
+            .unwrap_or_else(|| {
+                players::player_key(lookup_player_name)
+                    .unwrap_or_else(|| lookup_player_name.to_lowercase())
+            });
         if let Some(live_info) = matched_live.as_ref()
             && let Some(summary) = self.players.get_mut(index)
         {
@@ -13272,17 +13571,7 @@ impl App {
             (self.live_sub_source == LiveSubSource::LichessBroadcasts && tour_id.is_some())
                 .then_some(crate::live::LiveSource::LichessBroadcast)
         });
-        let raw_name = matched_live
-            .as_ref()
-            .map(|m| m.name.clone())
-            .or_else(|| {
-                self.current.as_ref().and_then(|g| match color {
-                    Some(Color::White) => Some(g.white().to_string()),
-                    Some(Color::Black) => Some(g.black().to_string()),
-                    None => None,
-                })
-            })
-            .unwrap_or_else(|| name.to_string());
+        let raw_name = raw_handle;
         let fide_id = matched_live.as_ref().and_then(|m| m.fide_id).or_else(|| {
             self.players
                 .get(index)
@@ -13313,10 +13602,7 @@ impl App {
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let res = crate::live::fetch_lichess_broadcast_player_stats(
-                        &tid,
-                        &tour_name,
-                        &raw_name,
-                        fide_id,
+                        &tid, &tour_name, &raw_name, fide_id,
                     )
                     .map(crate::live::LivePlayerStats::Broadcast)
                     .map_err(|e| e.to_string());
@@ -13437,288 +13723,290 @@ impl App {
             }
             LivePlayerStatsState::Ready(stats) => match *stats {
                 crate::live::LivePlayerStats::Broadcast(s) => {
-                ui.separator();
-                let link_url = format!(
-                    "https://lichess.org/broadcast/-/{}/players/{}",
-                    s.tour_id, s.player_id
-                );
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.hyperlink_to(RichText::new("Lichess ↗").small(), &link_url);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "Lichess Broadcast · {}",
-                                        if s.tour_name.trim().is_empty() {
-                                            "Tournament"
-                                        } else {
-                                            s.tour_name.trim()
-                                        }
-                                    ))
-                                    .small()
-                                    .strong()
-                                    .color(GOLD),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if let Some(rank) = s.rank {
-                        ui.label(
-                            RichText::new(format!("Rank #{rank}"))
-                                .small()
-                                .monospace()
-                                .strong(),
-                        );
-                    }
-                    let score_txt = if (s.score.fract()).abs() < 0.01 {
-                        format!("{:.0}/{}", s.score, s.played)
-                    } else {
-                        format!("{:.1}/{}", s.score, s.played)
-                    };
-                    ui.label(
-                        RichText::new(format!("Score {score_txt}"))
-                            .small()
-                            .monospace(),
+                    ui.separator();
+                    let link_url = format!(
+                        "https://lichess.org/broadcast/-/{}/players/{}",
+                        s.tour_id, s.player_id
                     );
-                    if let Some(perf) = s.performance {
-                        let q = if s.performance_uncertain { "?" } else { "" };
-                        ui.label(
-                            RichText::new(format!("Perf {perf}{q}"))
-                                .small()
-                                .monospace(),
-                        );
-                    }
-                    if let Some(diff) = s.rating_diff {
-                        let col = if diff > 0 {
-                            Color32::from_rgb(0x7E, 0xD3, 0x8A)
-                        } else if diff < 0 {
-                            Color32::from_rgb(0xE0, 0x6C, 0x75)
-                        } else {
-                            MUTED
-                        };
-                        ui.label(
-                            RichText::new(format!("Δ{diff:+}"))
-                                .small()
-                                .monospace()
-                                .color(col),
-                        );
-                    }
-                });
-                if s.fide_standard.is_some() || s.fide_rapid.is_some() || s.fide_blitz.is_some() {
-                    let mut fide_parts = Vec::new();
-                    if let Some(r) = s.fide_standard {
-                        fide_parts.push(format!("Std {r}"));
-                    }
-                    if let Some(r) = s.fide_rapid {
-                        fide_parts.push(format!("Rpd {r}"));
-                    }
-                    if let Some(r) = s.fide_blitz {
-                        fide_parts.push(format!("Blz {r}"));
-                    }
-                    ui.label(
-                        RichText::new(format!("FIDE: {}", fide_parts.join(" · ")))
-                            .small()
-                            .monospace()
-                            .weak(),
-                    );
-                }
-                if !s.tiebreaks.is_empty() {
-                    let tb_line: Vec<String> = s
-                        .tiebreaks
-                        .iter()
-                        .map(|tb| {
-                            if tb.points.fract().abs() < 0.01 {
-                                format!("{} {:.0}", tb.code, tb.points)
-                            } else {
-                                format!("{} {:.1}", tb.code, tb.points)
-                            }
-                        })
-                        .collect();
-                    ui.label(RichText::new(tb_line.join(" · ")).small().monospace().weak());
-                }
-                if !s.games.is_empty() {
-                    ui.add_space(3.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("live-bc-player-games", &s.tour_id, &s.player_id))
-                        .max_height(180.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (gi, g) in s.games.iter().enumerate() {
-                                let sq = match g.color {
-                                    Color::White => "⬜",
-                                    Color::Black => "⬛",
-                                };
-                                let pts_col = match g.points.as_str() {
-                                    "1" => Color32::from_rgb(0x7E, 0xD3, 0x8A),
-                                    "0" => Color32::from_rgb(0xE0, 0x6C, 0x75),
-                                    _ => MUTED,
-                                };
-                                let resp = ui
-                                    .horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(
-                                            RichText::new(format!("R{}", gi + 1))
-                                                .small()
-                                                .monospace()
-                                                .weak(),
-                                        );
-                                        ui.label(RichText::new(sq).small());
-                                        if let Some(t) = g.opponent_title {
-                                            paint_gold_title_pill(ui, t.short());
-                                        }
-                                        if let Some(fed) = g
-                                            .opponent_fed
-                                            .as_deref()
-                                            .and_then(country::normalize)
-                                        {
-                                            let (fr, _) = ui.allocate_exact_size(
-                                                vec2(14.0, 10.0),
-                                                Sense::hover(),
-                                            );
-                                            flags::paint_flag(&ui.painter_at(fr), fed, fr);
-                                        }
-                                        let opp_label = match g.opponent_rating {
-                                            Some(r) => format!("{} ({r})", g.opponent_name),
-                                            None => g.opponent_name.clone(),
-                                        };
-                                        let btn = ui.add(
-                                            egui::Button::new(RichText::new(opp_label).small())
-                                                .frame(false)
-                                                .truncate(),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if let Some(d) = g.rating_diff {
-                                                    let dc = if d > 0 {
-                                                        Color32::from_rgb(0x7E, 0xD3, 0x8A)
-                                                    } else if d < 0 {
-                                                        Color32::from_rgb(0xE0, 0x6C, 0x75)
-                                                    } else {
-                                                        MUTED
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(format!("{d:+}"))
-                                                            .small()
-                                                            .monospace()
-                                                            .color(dc),
-                                                    );
-                                                }
-                                                let pts_disp = if g.points == "1/2" {
-                                                    "½"
-                                                } else {
-                                                    g.points.as_str()
-                                                };
-                                                ui.label(
-                                                    RichText::new(pts_disp)
-                                                        .small()
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(pts_col),
-                                                );
-                                            },
-                                        );
-                                        btn
-                                    })
-                                    .inner;
-                                if resp.on_hover_text("Open this broadcast game").clicked() {
-                                    open_broadcast_game = Some((
-                                        g.round_id.clone(),
-                                        g.game_id.clone(),
-                                        s.tour_name.clone(),
-                                    ));
-                                }
-                            }
-                        });
-                }
-            }
-            crate::live::LivePlayerStats::LichessUser(u) => {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.hyperlink_to(RichText::new("Lichess ↗").small(), &u.url);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("Lichess Profile · @{}", u.username))
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.hyperlink_to(RichText::new("Lichess ↗").small(), &link_url);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Lichess Broadcast · {}",
+                                            if s.tour_name.trim().is_empty() {
+                                                "Tournament"
+                                            } else {
+                                                s.tour_name.trim()
+                                            }
+                                        ))
                                         .small()
                                         .strong()
                                         .color(GOLD),
-                                )
-                                .truncate(),
-                            );
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                });
-                if !u.perfs.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        for p in &u.perfs {
-                            let prov = if p.provisional { "?" } else { "" };
-                            let prog_col = if p.prog > 0 {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some(rank) = s.rank {
+                            ui.label(
+                                RichText::new(format!("Rank #{rank}"))
+                                    .small()
+                                    .monospace()
+                                    .strong(),
+                            );
+                        }
+                        let score_txt = if (s.score.fract()).abs() < 0.01 {
+                            format!("{:.0}/{}", s.score, s.played)
+                        } else {
+                            format!("{:.1}/{}", s.score, s.played)
+                        };
+                        ui.label(
+                            RichText::new(format!("Score {score_txt}"))
+                                .small()
+                                .monospace(),
+                        );
+                        if let Some(perf) = s.performance {
+                            let q = if s.performance_uncertain { "?" } else { "" };
+                            ui.label(RichText::new(format!("Perf {perf}{q}")).small().monospace());
+                        }
+                        if let Some(diff) = s.rating_diff {
+                            let col = if diff > 0 {
                                 Color32::from_rgb(0x7E, 0xD3, 0x8A)
-                            } else if p.prog < 0 {
+                            } else if diff < 0 {
                                 Color32::from_rgb(0xE0, 0x6C, 0x75)
                             } else {
                                 MUTED
                             };
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                ui.label(RichText::new(&p.label).small().weak());
-                                ui.label(
-                                    RichText::new(format!("{}{prov}", p.rating))
-                                        .small()
-                                        .monospace()
-                                        .strong(),
-                                );
-                                if p.prog != 0 {
-                                    ui.label(
-                                        RichText::new(format!("{:+}", p.prog))
-                                            .small()
-                                            .monospace()
-                                            .color(prog_col),
-                                    );
-                                }
-                                ui.label(
-                                    RichText::new(format!("({})", p.games))
-                                        .small()
-                                        .monospace()
-                                        .weak(),
-                                );
-                            });
+                            ui.label(
+                                RichText::new(format!("Δ{diff:+}"))
+                                    .small()
+                                    .monospace()
+                                    .color(col),
+                            );
                         }
                     });
-                }
-                if u.total_games > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                    if s.fide_standard.is_some() || s.fide_rapid.is_some() || s.fide_blitz.is_some()
+                    {
+                        let mut fide_parts = Vec::new();
+                        if let Some(r) = s.fide_standard {
+                            fide_parts.push(format!("Std {r}"));
+                        }
+                        if let Some(r) = s.fide_rapid {
+                            fide_parts.push(format!("Rpd {r}"));
+                        }
+                        if let Some(r) = s.fide_blitz {
+                            fide_parts.push(format!("Blz {r}"));
+                        }
                         ui.label(
-                            RichText::new(format!("{} games ·", u.total_games))
+                            RichText::new(format!("FIDE: {}", fide_parts.join(" · ")))
                                 .small()
+                                .monospace()
                                 .weak(),
                         );
-                        player_wdl_labels(ui, u.wins, u.draws, u.losses, true);
+                    }
+                    if !s.tiebreaks.is_empty() {
+                        let tb_line: Vec<String> = s
+                            .tiebreaks
+                            .iter()
+                            .map(|tb| {
+                                if tb.points.fract().abs() < 0.01 {
+                                    format!("{} {:.0}", tb.code, tb.points)
+                                } else {
+                                    format!("{} {:.1}", tb.code, tb.points)
+                                }
+                            })
+                            .collect();
+                        ui.label(
+                            RichText::new(tb_line.join(" · "))
+                                .small()
+                                .monospace()
+                                .weak(),
+                        );
+                    }
+                    if !s.games.is_empty() {
+                        ui.add_space(3.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("live-bc-player-games", &s.tour_id, &s.player_id))
+                            .max_height(180.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (gi, g) in s.games.iter().enumerate() {
+                                    let sq = match g.color {
+                                        Color::White => "⬜",
+                                        Color::Black => "⬛",
+                                    };
+                                    let pts_col = match g.points.as_str() {
+                                        "1" => Color32::from_rgb(0x7E, 0xD3, 0x8A),
+                                        "0" => Color32::from_rgb(0xE0, 0x6C, 0x75),
+                                        _ => MUTED,
+                                    };
+                                    let resp = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                RichText::new(format!("R{}", gi + 1))
+                                                    .small()
+                                                    .monospace()
+                                                    .weak(),
+                                            );
+                                            ui.label(RichText::new(sq).small());
+                                            if let Some(t) = g.opponent_title {
+                                                paint_gold_title_pill(ui, t.short());
+                                            }
+                                            if let Some(fed) = g
+                                                .opponent_fed
+                                                .as_deref()
+                                                .and_then(country::normalize)
+                                            {
+                                                let (fr, _) = ui.allocate_exact_size(
+                                                    vec2(14.0, 10.0),
+                                                    Sense::hover(),
+                                                );
+                                                flags::paint_flag(&ui.painter_at(fr), fed, fr);
+                                            }
+                                            let opp_label = match g.opponent_rating {
+                                                Some(r) => format!("{} ({r})", g.opponent_name),
+                                                None => g.opponent_name.clone(),
+                                            };
+                                            let btn = ui.add(
+                                                egui::Button::new(RichText::new(opp_label).small())
+                                                    .frame(false)
+                                                    .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if let Some(d) = g.rating_diff {
+                                                        let dc = if d > 0 {
+                                                            Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                                                        } else if d < 0 {
+                                                            Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                                        } else {
+                                                            MUTED
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!("{d:+}"))
+                                                                .small()
+                                                                .monospace()
+                                                                .color(dc),
+                                                        );
+                                                    }
+                                                    let pts_disp = if g.points == "1/2" {
+                                                        "½"
+                                                    } else {
+                                                        g.points.as_str()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(pts_disp)
+                                                            .small()
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(pts_col),
+                                                    );
+                                                },
+                                            );
+                                            btn
+                                        })
+                                        .inner;
+                                    if resp.on_hover_text("Open this broadcast game").clicked() {
+                                        open_broadcast_game = Some((
+                                            g.round_id.clone(),
+                                            g.game_id.clone(),
+                                            s.tour_name.clone(),
+                                        ));
+                                    }
+                                }
+                            });
+                    }
+                }
+                crate::live::LivePlayerStats::LichessUser(u) => {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.hyperlink_to(RichText::new("Lichess ↗").small(), &u.url);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("Lichess Profile · @{}", u.username))
+                                            .small()
+                                            .strong()
+                                            .color(GOLD),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
                     });
-                    record_bar(ui, u.wins, u.draws, u.losses);
+                    if !u.perfs.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for p in &u.perfs {
+                                let prov = if p.provisional { "?" } else { "" };
+                                let prog_col = if p.prog > 0 {
+                                    Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                                } else if p.prog < 0 {
+                                    Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                } else {
+                                    MUTED
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.label(RichText::new(&p.label).small().weak());
+                                    ui.label(
+                                        RichText::new(format!("{}{prov}", p.rating))
+                                            .small()
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                    if p.prog != 0 {
+                                        ui.label(
+                                            RichText::new(format!("{:+}", p.prog))
+                                                .small()
+                                                .monospace()
+                                                .color(prog_col),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("({})", p.games))
+                                            .small()
+                                            .monospace()
+                                            .weak(),
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    if u.total_games > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                RichText::new(format!("{} games ·", u.total_games))
+                                    .small()
+                                    .weak(),
+                            );
+                            player_wdl_labels(ui, u.wins, u.draws, u.losses, true);
+                        });
+                        record_bar(ui, u.wins, u.draws, u.losses);
+                    }
+                    if let Some(loc) = u.location.as_deref().filter(|s| !s.is_empty()) {
+                        ui.label(RichText::new(loc).small().weak());
+                    }
+                    if let Some(bio) = u.bio.as_deref().filter(|s| !s.is_empty()) {
+                        let clipped: String = bio.replace('\n', " ").chars().take(180).collect();
+                        let clipped = if bio.chars().count() > 180 {
+                            format!("{clipped}…")
+                        } else {
+                            clipped
+                        };
+                        ui.add(egui::Label::new(RichText::new(clipped).small().weak()).wrap());
+                    }
                 }
-                if let Some(loc) = u.location.as_deref().filter(|s| !s.is_empty()) {
-                    ui.label(RichText::new(loc).small().weak());
-                }
-                if let Some(bio) = u.bio.as_deref().filter(|s| !s.is_empty()) {
-                    let clipped: String = bio.replace('\n', " ").chars().take(180).collect();
-                    let clipped = if bio.chars().count() > 180 {
-                        format!("{clipped}…")
-                    } else {
-                        clipped
-                    };
-                    ui.add(egui::Label::new(RichText::new(clipped).small().weak()).wrap());
-                }
-            }
             },
         }
         if let Some((round_id, game_id, tour_name)) = open_broadcast_game {
@@ -13828,8 +14116,20 @@ impl App {
     fn wiki_lookup_name(&self, player: &PlayerSummary) -> String {
         if let Some(id) = self.online_identity_cache.get_any_source(&player.name)
             && let Some(real) = &id.real_name
+            && !real.trim().is_empty()
         {
-            return real.clone();
+            return real.trim().to_string();
+        }
+        let (handle, parsed_real) = parse_online_display_name(&player.name);
+        if let Some(real) = parsed_real {
+            return real;
+        }
+        if handle != player.name
+            && let Some(id) = self.online_identity_cache.get_any_source(&handle)
+            && let Some(real) = &id.real_name
+            && !real.trim().is_empty()
+        {
+            return real.trim().to_string();
         }
         if Self::has_abbreviated_given_name(&player.name)
             && let Some(full) = self
@@ -14019,7 +14319,27 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = crate::wiki::lookup_with_fide(&name, fide_id.as_deref());
+            let mut result = crate::wiki::lookup_with_fide(&name, fide_id.as_deref());
+            // Fallback for players without Wikidata P1440 (common for online players
+            // whose real name was just fetched): resolve exact FIDE ID via ChessABC.
+            if fide_id.is_none()
+                && name.contains(' ')
+                && let Ok(crate::wiki::Lookup::Summary(ref mut summary)) = result
+                && summary.fide_id.is_none()
+                && let Some(target_key) = players::player_key(&name)
+                && let Ok(cands) = online::search_chessabc_candidates(&name)
+                && let Some(matched) = cands
+                    .into_iter()
+                    .find(|c| players::player_key(&c.name).as_deref() == Some(target_key.as_str()))
+                && crate::fide::is_numeric(&matched.fide_id)
+            {
+                summary.fide_id = Some(matched.fide_id.clone());
+                if let Some(ratings) = crate::fide::fetch_ratings(&matched.fide_id) {
+                    summary.fide_standard = summary.fide_standard.or(ratings.standard);
+                    summary.fide_rapid = summary.fide_rapid.or(ratings.rapid);
+                    summary.fide_blitz = summary.fide_blitz.or(ratings.blitz);
+                }
+            }
             let _ = tx.send(WikiMessage::Done {
                 player_key: key,
                 result,
@@ -15365,10 +15685,9 @@ impl App {
             .alias_book
             .linked_online_accounts(&player.name, player.fide_id.as_deref())
         {
-            if !accounts
-                .iter()
-                .any(|a| a.source == linked.source && a.username.eq_ignore_ascii_case(&linked.username))
-            {
+            if !accounts.iter().any(|a| {
+                a.source == linked.source && a.username.eq_ignore_ascii_case(&linked.username)
+            }) {
                 accounts.push(linked);
             }
         }
@@ -17773,9 +18092,7 @@ impl App {
                 progress_ctx.request_repaint();
             })
             .map_err(|err| format!("{err:#}"));
-            let parsed_games = if import_to_active_prep
-                && let Ok(ref imported) = result
-            {
+            let parsed_games = if import_to_active_prep && let Ok(ref imported) = result {
                 std::fs::read(&imported.path)
                     .ok()
                     .and_then(|bytes| domain::parse_pgn(&bytes).ok())
@@ -17819,8 +18136,11 @@ impl App {
                         } else if self.prep.is_some() {
                             let parsed = parsed_games.unwrap_or_default();
                             let src_lbl = format!("{} · {}", result.source.label(), username);
-                            match self.append_games_to_active_prep(parsed, &src_lbl, Some(&username))
-                            {
+                            match self.append_games_to_active_prep(
+                                parsed,
+                                &src_lbl,
+                                Some(&username),
+                            ) {
                                 Ok((matched, added, skipped)) => {
                                     self.online_status = format!(
                                         "Prep: {matched} matched · +{added} added ({skipped} duplicates skipped)."
@@ -18678,19 +18998,7 @@ impl App {
 
         let pgn = node.eval.and_then(BoardEval::from_pgn);
 
-        let db_agg = self
-            .reference_tree_index()
-            .or(self.index.as_ref())
-            .and_then(|index| index.stats(key))
-            .and_then(|stats| {
-                BoardEval::from_db_aggregate(
-                    u64::from(stats.white),
-                    u64::from(stats.draw),
-                    u64::from(stats.black),
-                )
-            });
-
-        eval::choose_composite([local, cloud, chessdb, pgn, db_agg].into_iter().flatten())
+        eval::choose_composite([local, cloud, chessdb, pgn].into_iter().flatten())
     }
 
     #[cfg(test)]
@@ -18777,19 +19085,7 @@ impl App {
             BoardEval::from_cloud(pv.cp, pv.mate, ce.depth)
         });
 
-        let db_agg = self
-            .reference_tree_index()
-            .or(self.index.as_ref())
-            .and_then(|index| index.stats(key))
-            .and_then(|stats| {
-                BoardEval::from_db_aggregate(
-                    u64::from(stats.white),
-                    u64::from(stats.draw),
-                    u64::from(stats.black),
-                )
-            });
-
-        eval::choose_composite([local, cloud, db_agg].into_iter().flatten())
+        eval::choose_composite([local, cloud].into_iter().flatten())
     }
 
     /// Deepest available local evaluation for `fen`: live engine slots, the
@@ -18885,9 +19181,326 @@ impl App {
         }
     }
 
+    fn compute_player_clock_summary(
+        &self,
+        player: &PlayerSummary,
+        sorted_indices: &[usize],
+        max_scan: usize,
+    ) -> (Option<review::PlayerClockSummary>, bool) {
+        let mut games: Vec<Game> = Vec::new();
+        let mut has_more = false;
+        let is_prep_player = self
+            .prep
+            .as_ref()
+            .is_some_and(|p| p.player_key == player.key)
+            && !self.prep_merged_games.is_empty();
+        if is_prep_player {
+            games.extend(self.prep_merged_games.iter().cloned());
+        } else if let Some(lib) = &self.library {
+            let mut clocked_found = 0usize;
+            for (pos, &idx) in sorted_indices.iter().enumerate() {
+                if pos >= max_scan || clocked_found >= 120 {
+                    if pos < sorted_indices.len() && clocked_found < 120 {
+                        has_more = true;
+                    }
+                    break;
+                }
+                let loaded = self
+                    .session
+                    .source_slot(idx)
+                    .and_then(|sid| self.edited.get(&sid).cloned())
+                    .or_else(|| lib.load(idx).ok());
+                if let Some(g) = loaded {
+                    if g.has_clocks() {
+                        clocked_found += 1;
+                    }
+                    games.push(g);
+                }
+            }
+        }
+        let summary = review::summarize_player_clocks_matching(&games, |raw| {
+            self.name_belongs_to_player(raw, player)
+        });
+        (summary, has_more)
+    }
+
+    fn revert_slot_edits(&mut self, slot_id: usize) {
+        self.edited.remove(&slot_id);
+        let restored = self.session.load(slot_id, &self.edited).ok();
+        if let Some(orig) = &restored {
+            self.session.update_headers(slot_id, orig);
+        }
+        if self.current_slot == Some(slot_id) {
+            if let Some(orig) = restored {
+                self.current = Some(orig);
+                self.node = 0;
+            }
+            self.dirty = false;
+        }
+        self.session_revision = self.session_revision.wrapping_add(1);
+        self.games_filter_cache = None;
+        self.save_dialog_diff_cache = None;
+        self.close_confirm_diff_cache = None;
+        self.player_clock_summary = None;
+        self.status = format!("Reverted unsaved edits for game {slot_id}.");
+    }
+
+    fn discard_all_database_edits(&mut self) {
+        let cur_slot = self.current_slot;
+        self.edited.clear();
+        self.dirty = false;
+        self.session_dirty = false;
+        if let Some(lib) = self.library.clone() {
+            self.session = crate::session::GameList::from_library(lib);
+        }
+        if let Some(slot_id) = cur_slot
+            && let Ok(orig) = self.session.load(slot_id, &self.edited)
+        {
+            self.current = Some(orig);
+            self.node = 0;
+        }
+        self.session_revision = self.session_revision.wrapping_add(1);
+        self.games_filter_cache = None;
+        self.player_profile_sorted_games = None;
+        self.save_dialog_diff_cache = None;
+        self.close_confirm_diff_cache = None;
+        self.player_clock_summary = None;
+        self.status = "Discarded all unsaved database changes.".to_string();
+    }
+
+    fn pending_leave_edited_game_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_leave_edited_game.clone() else {
+            return;
+        };
+        let mut choice: Option<u8> = None;
+        egui::Window::new("Unsaved edits to current game")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("You edited the current game. What would you like to do before leaving?");
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Keep staged in DB").clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button("Save as new game").clicked() {
+                        choice = Some(2);
+                    }
+                    if ui.button("Discard edits").clicked() {
+                        choice = Some(3);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(0);
+                    }
+                });
+            });
+        let Some(c) = choice else {
+            return;
+        };
+        self.pending_leave_edited_game = None;
+        if c == 0 {
+            return;
+        }
+        match c {
+            1 => {
+                self.persist_current_edit_into_session();
+                self.dirty = false;
+            }
+            2 => {
+                if let Some(modified) = self.current.clone() {
+                    let _ = self.session.insert_game(modified, None);
+                    self.session_dirty = true;
+                }
+                self.revert_slot_edits(pending.slot_id);
+            }
+            3 => {
+                self.revert_slot_edits(pending.slot_id);
+            }
+            _ => {}
+        }
+        match pending.target {
+            LeaveEditedTarget::SelectSlot(id) => self.select_slot_inner(id, true),
+            LeaveEditedTarget::OpenLive(entry) => self.open_live_game_entry_inner(*entry, true),
+        }
+    }
+
+    fn pending_changes_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pending_changes_dialog_open {
+            return;
+        }
+        let mut open = self.pending_changes_dialog_open;
+        let mut open_slot: Option<usize> = None;
+        let mut revert_slot: Option<usize> = None;
+        let mut commit_now = false;
+        let mut save_as = false;
+        let mut discard_all = false;
+        let mut close_clicked = false;
+
+        let edited_rows: Vec<(usize, String, String)> = {
+            let mut ids: Vec<usize> = self.edited.keys().copied().collect();
+            if self.dirty
+                && let Some(cid) = self.current_slot
+                && !ids.contains(&cid)
+            {
+                ids.push(cid);
+            }
+            ids.sort_unstable();
+            ids.into_iter()
+                .map(|id| {
+                    let game = (self.current_slot == Some(id))
+                        .then_some(self.current.as_ref())
+                        .flatten()
+                        .or_else(|| self.edited.get(&id));
+                    let title = game
+                        .map(|g| format!("{} – {}", g.white(), g.black()))
+                        .unwrap_or_else(|| format!("Game {id}"));
+                    let meta = game
+                        .map(|g| format!("{} ({})", g.event(), g.date()))
+                        .unwrap_or_default();
+                    (id, title, meta)
+                })
+                .collect()
+        };
+
+        let db_title = self.shelf_entry_title(self.active_db_index);
+        let save_target = self.writable_save_target();
+        let diff_summary = save_target
+            .as_ref()
+            .map(|(fmt, path)| self.compute_save_diff(path, *fmt));
+
+        egui::Window::new(format!("Pending Changes — {db_title}"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(340.0)
+            .show(ctx, |ui| {
+                if let Some(diff) = &diff_summary {
+                    ui.label(
+                        RichText::new(format!(
+                            "Modified: {} · Added: {} · Removed: {} (total {} games)",
+                            diff.modified_count,
+                            diff.added_count,
+                            diff.removed_count,
+                            diff.new_games
+                        ))
+                        .small()
+                        .strong()
+                        .color(GOLD),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} edited game(s) staged in memory · session modified: {}",
+                            edited_rows.len(),
+                            if self.session_dirty { "yes" } else { "no" }
+                        ))
+                        .small()
+                        .color(GOLD),
+                    );
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("pending-changes-list")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        if edited_rows.is_empty() {
+                            ui.label(
+                                RichText::new("No individual game edits staged (changes may be reorders, additions, or deletions).")
+                                    .small()
+                                    .weak(),
+                            );
+                        } else {
+                            for (id, title, meta) in &edited_rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("●").color(GOLD));
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                                        if !meta.is_empty() {
+                                            ui.add(egui::Label::new(RichText::new(meta).small().weak()).truncate());
+                                        }
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Revert").clicked() {
+                                            revert_slot = Some(*id);
+                                        }
+                                        if ui.small_button("Open").clicked() {
+                                            open_slot = Some(*id);
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(self.can_save_database(), egui::Button::new("Commit all (Save now)"))
+                        .clicked()
+                    {
+                        commit_now = true;
+                    }
+                    if ui.button("Save database as…").clicked() {
+                        save_as = true;
+                    }
+                    if ui
+                        .button(
+                            RichText::new("Discard all")
+                                .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                        )
+                        .clicked()
+                    {
+                        discard_all = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.pending_changes_dialog_open = open && !close_clicked;
+        if let Some(id) = open_slot {
+            self.select_slot_inner(id, true);
+            self.pending_changes_dialog_open = false;
+        }
+        if let Some(id) = revert_slot {
+            self.revert_slot_edits(id);
+        }
+        if commit_now {
+            self.pending_changes_dialog_open = false;
+            self.save_database_now(false);
+        } else if save_as {
+            self.pending_changes_dialog_open = false;
+            self.save_database_as_now(false);
+        } else if discard_all {
+            self.pending_changes_dialog_open = false;
+            self.discard_all_database_edits();
+        }
+    }
+
     /// Load one editable row, replacing the current game.
     fn select_slot(&mut self, id: usize) {
+        self.select_slot_inner(id, false);
+    }
+
+    fn select_slot_inner(&mut self, id: usize, force: bool) {
         if self.current_slot == Some(id) && self.current.is_some() && self.prep.is_none() {
+            return;
+        }
+        if !force
+            && self.confirm_leave_edited_game
+            && self.dirty
+            && self.prep.is_none()
+            && !self.live_watching_ephemeral
+            && let Some(cur_id) = self.current_slot
+        {
+            self.pending_leave_edited_game = Some(PendingLeaveEditedGame {
+                slot_id: cur_id,
+                target: LeaveEditedTarget::SelectSlot(id),
+            });
             return;
         }
         if self.live_watching_ephemeral {
@@ -19293,9 +19906,10 @@ impl App {
             && let Some(h) = parsed0.blocks.iter().find_map(|b| match b {
                 crate::guiding::GuidingBlock::Heading(h) if !h.trim().is_empty() => Some(h.clone()),
                 _ => None,
-            }) {
-                title = h;
-            }
+            })
+        {
+            title = h;
+        }
         if parsed0.blocks.is_empty() && variants.len() == 1 {
             self.status = format!("Report #{id} has no readable content.");
             return;
@@ -19807,10 +20421,11 @@ impl App {
         };
         if !event.trim().is_empty()
             && let Some(indices) = library.event_game_indices(event, "", None)
-            && let Some(id) = check_indices(&indices) {
-                self.select_slot(id);
-                return;
-            }
+            && let Some(id) = check_indices(&indices)
+        {
+            self.select_slot(id);
+            return;
+        }
         if library.len() <= 100_000 {
             let all: Vec<usize> = (0..library.len()).collect();
             if let Some(id) = check_indices(&all) {
@@ -20614,29 +21229,73 @@ impl App {
             self.targets.clear();
             self.drag_from = None;
             let outcome = if let Some(session) = self.active_puzzle.as_mut() {
-                let outcome = session.try_solver_move(mv);
-                if matches!(
-                    outcome,
-                    crate::puzzles::PuzzleMoveOutcome::Solved
-                        | crate::puzzles::PuzzleMoveOutcome::Wrong
-                ) && !session.rating_applied
-                {
-                    let solved = outcome == crate::puzzles::PuzzleMoveOutcome::Solved;
-                    let delta = self.puzzle_stats.record_outcome(
-                        &session.puzzle.id,
-                        session.puzzle.rating,
-                        solved,
-                        session.assisted,
-                    );
-                    session.rating_applied = true;
-                    session.rating_delta = Some(delta);
-                    let _ = self.puzzle_stats.save();
+                let is_streak = self.puzzles_submode == PuzzlesSubMode::Streak;
+                let pause_on_wrong = !is_streak && self.puzzle_stats.prefs.pause_on_wrong;
+                let outcome = session.try_solver_move_with_pause(mv, pause_on_wrong);
+                if is_streak {
+                    if outcome == crate::puzzles::PuzzleMoveOutcome::Solved {
+                        self.puzzle_streak
+                            .record_solved(&session.puzzle.id, session.puzzle.rating);
+                        self.puzzle_stats.best_streak_run = self
+                            .puzzle_stats
+                            .best_streak_run
+                            .max(self.puzzle_streak.score);
+                        let _ = self.puzzle_stats.save();
+                        self.puzzle_status =
+                            format!("Streak {}! Loading next puzzle…", self.puzzle_streak.score);
+                    } else if outcome == crate::puzzles::PuzzleMoveOutcome::Wrong {
+                        self.puzzle_streak
+                            .record_failed(&session.puzzle.id, session.puzzle.rating);
+                        session.reveal_solution();
+                        let _ = self.puzzle_stats.save();
+                        self.puzzle_status = format!(
+                            "Streak ended at {} (best {}).",
+                            self.puzzle_streak.score, self.puzzle_stats.best_streak_run
+                        );
+                    }
+                } else if !session.rating_applied && self.puzzle_stats.prefs.rated {
+                    let record_loss = outcome == crate::puzzles::PuzzleMoveOutcome::Wrong
+                        || (outcome == crate::puzzles::PuzzleMoveOutcome::Solved
+                            && session.missed_once);
+                    if record_loss {
+                        let delta = self.puzzle_stats.record_outcome(
+                            &session.puzzle.id,
+                            session.puzzle.rating,
+                            false,
+                            session.assisted,
+                        );
+                        session.rating_applied = true;
+                        session.rating_delta = Some(delta);
+                        let _ = self.puzzle_stats.save();
+                    } else if outcome == crate::puzzles::PuzzleMoveOutcome::Solved {
+                        let delta = self.puzzle_stats.record_outcome(
+                            &session.puzzle.id,
+                            session.puzzle.rating,
+                            true,
+                            session.assisted,
+                        );
+                        session.rating_applied = true;
+                        session.rating_delta = Some(delta);
+                        let _ = self.puzzle_stats.save();
+                    }
                 }
-                self.puzzle_status = session.feedback.clone();
+                if !is_streak {
+                    self.puzzle_status = session.feedback.clone();
+                }
                 outcome
             } else {
                 crate::puzzles::PuzzleMoveOutcome::Ignored
             };
+            if self.puzzles_submode == PuzzlesSubMode::Streak
+                && outcome == crate::puzzles::PuzzleMoveOutcome::Solved
+            {
+                self.fetch_streak_puzzles();
+            } else if self.puzzles_submode == PuzzlesSubMode::Lichess
+                && outcome == crate::puzzles::PuzzleMoveOutcome::Solved
+                && self.puzzle_stats.prefs.jump_to_next_on_solve
+            {
+                self.fetch_puzzles(false, self.puzzle_theme);
+            }
             return matches!(
                 outcome,
                 crate::puzzles::PuzzleMoveOutcome::CorrectContinue
@@ -21746,6 +22405,8 @@ impl App {
         let mut open_new_file = false;
         let mut save_db_now = false;
         let mut save_db_as = false;
+        let mut open_pending_changes: Option<usize> = None;
+        let mut discard_db_edits = false;
         let mut create_scratch = false;
         let mut set_active_as_ref = false;
         let mut open_classify = false;
@@ -21823,9 +22484,6 @@ impl App {
                 });
             });
         });
-        if save_db_now {
-            self.save_database_now(false);
-        }
         if set_active_as_ref {
             self.set_current_database_as_reference();
         }
@@ -21886,11 +22544,44 @@ impl App {
             let dot_g =
                 painter.layout_no_wrap(dot.0.to_string(), FontId::proportional(12.5), dot.1);
             let dot_w = dot_g.size().x;
+            let dot_rect =
+                Rect::from_min_size(pos2(x - 2.0, rect.top()), vec2(dot_w + 4.0, rect.height()));
             painter.galley(
                 pos2(x, rect.center().y - dot_g.size().y * 0.5),
                 dot_g,
                 dot.1,
             );
+            if dirty {
+                let dot_tip = if active {
+                    format!(
+                        "Unsaved changes ({} edited game(s){}) — click to inspect, or Ctrl+S to commit now",
+                        self.edited.len()
+                            + usize::from(
+                                self.dirty
+                                    && self
+                                        .current_slot
+                                        .is_some_and(|id| !self.edited.contains_key(&id))
+                            ),
+                        if self.session_dirty {
+                            " · list modified"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    "Unsaved changes in this database — click to switch & inspect".to_string()
+                };
+                let dot_resp = ui
+                    .interact(
+                        dot_rect,
+                        ui.scope_id().with(("shelf-dirty-dot", idx)),
+                        Sense::click(),
+                    )
+                    .on_hover_text(dot_tip);
+                if dot_resp.clicked() {
+                    open_pending_changes = Some(idx);
+                }
+            }
             x += dot_w;
 
             let close_rect = Rect::from_min_size(
@@ -21981,6 +22672,27 @@ impl App {
             }
 
             response.context_menu(|ui| {
+                if idx == self.active_db_index && dirty {
+                    if can_save && ui.button("Save database (commit now)").clicked() {
+                        save_db_now = true;
+                        ui.close();
+                    }
+                    if ui.button("Show pending changes…").clicked() {
+                        open_pending_changes = Some(idx);
+                        ui.close();
+                    }
+                    if ui
+                        .button(
+                            RichText::new("Discard all unsaved changes…")
+                                .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                        )
+                        .clicked()
+                    {
+                        discard_db_edits = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 if idx == self.active_db_index
                     && can_save
                     && ui.button("Save database as…").clicked()
@@ -22037,6 +22749,18 @@ impl App {
 
         if save_db_as {
             self.save_database_as_now(false);
+        }
+        if discard_db_edits {
+            self.discard_all_database_edits();
+        }
+        if let Some(target_idx) = open_pending_changes {
+            if target_idx != self.active_db_index {
+                self.switch_shelf_database(target_idx);
+            }
+            self.pending_changes_dialog_open = true;
+        }
+        if save_db_now {
+            self.save_database_now(false);
         }
         if let Some(hover_idx) = hovered_shelf_with_drag {
             let now = Instant::now();
@@ -22824,9 +23548,8 @@ impl App {
         // filter and the facing colour. While the merged book is still
         // loading the legacy session list below is used instead.
         let touch_active = self.touch_ui_active();
-        let force_drag_scroll = self.touch_mode == TouchMode::On;
-        let suppress_hover =
-            ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+        let force_drag_scroll = self.touch_ui_active();
+        let suppress_hover = ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
         let row_h = if touch_active { 50.0 } else { 42.0 };
         let merged_rows: Option<Vec<usize>> = if self.prep.is_some() && !is_filtered {
             self.prep_merged_list_positions()
@@ -23175,6 +23898,7 @@ impl App {
         let mut ctx_copy_to_my_games: Option<(MyGamesSection, Vec<usize>)> = None;
         let mut ctx_delete_slots: Option<Vec<usize>> = None;
         let mut ctx_medal_slots: Option<(Vec<usize>, MedalMenuAction)> = None;
+        let mut ctx_revert_slot: Option<usize> = None;
         let my_games_configured = self.my_games_config.path.is_some();
         let shelf_targets: Vec<(usize, String)> = (0..self.shelf_entries.len())
             .filter(|&idx| idx != self.active_db_index && !self.shelf_entry_read_only(idx))
@@ -23250,10 +23974,12 @@ impl App {
                         let white_disp = self.display_player_name(&white_name);
                         let black_disp = self.display_player_name(&black_name);
                         let row_medals = self.session.slot_medals(id, &self.edited);
+                        let is_edited = self.edited.contains_key(&id)
+                            || (self.current_slot == Some(id) && self.dirty);
                         let (mut response, drag_response) = game_row(
                             ui,
                             selected,
-                            "",
+                            if is_edited { "● " } else { "" },
                             RowName::new(&white_disp, white_title),
                             Some(RowName::new(&black_disp, black_title)),
                             "",
@@ -23268,7 +23994,11 @@ impl App {
                             touch_active,
                         );
                         paint_game_row_medals(ui, response.rect, row_medals, show_result_badge);
-                        response = response.on_hover_text(cat.label());
+                        response = response.on_hover_text(if is_edited {
+                            format!("{} · Unsaved edits to this game", cat.label())
+                        } else {
+                            cat.label().to_string()
+                        });
                         if !suppress_hover && response.hovered() {
                             let browse_id = format!("session:{id}");
                             if self.hover_dwell_ready(ui.ctx(), &browse_id, false) {
@@ -23298,175 +24028,186 @@ impl App {
                                     if !was_same || browse.anchor_node != target {
                                         browse.anchor_node = target;
                                         browse.cursor_node = target;
-                                        self.hover_preview = browse.game.nodes.get(target).map(
-                                            |node| HoverPreview {
-                                                pos: node.pos.clone(),
-                                                last_move: domain::last_move_squares(node),
-                                            },
-                                        );
+                                        self.hover_preview =
+                                            browse.game.nodes.get(target).map(|node| {
+                                                HoverPreview {
+                                                    pos: node.pos.clone(),
+                                                    last_move: domain::last_move_squares(node),
+                                                }
+                                            });
                                     }
                                 }
                             }
                         }
-                    let drag_ids: Vec<usize> =
-                        if self.selected_slots.contains(&id) && !self.selected_slots.is_empty() {
+                        let drag_ids: Vec<usize> = if self.selected_slots.contains(&id)
+                            && !self.selected_slots.is_empty()
+                        {
                             self.selected_slots.iter().copied().collect()
                         } else {
                             vec![id]
                         };
-                    if drag_response.sense.senses_drag() {
-                        drag_response.dnd_set_drag_payload(GameRowDrag {
-                            source: GameDragSource::SessionSlots {
-                                shelf_index: self.active_db_index,
-                                slot_ids: drag_ids.clone(),
-                            },
-                        });
-                    }
+                        if drag_response.sense.senses_drag() {
+                            drag_response.dnd_set_drag_payload(GameRowDrag {
+                                source: GameDragSource::SessionSlots {
+                                    shelf_index: self.active_db_index,
+                                    slot_ids: drag_ids.clone(),
+                                },
+                            });
+                        }
 
-                    let pointer = ui.ctx().pointer_interact_pos();
-                    let hovering_drag = response.dnd_hover_payload::<GameRowDrag>().is_some();
-                    let drop_before = hovering_drag
-                        && pointer.is_some_and(|pos| pos.y < response.rect.center().y);
-                    if hovering_drag {
-                        let y = if drop_before {
-                            response.rect.top()
-                        } else {
-                            response.rect.bottom()
-                        };
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(response.rect.left() + 4.0, y),
-                                egui::pos2(response.rect.right() - 4.0, y),
-                            ],
-                            egui::Stroke::new(2.0, SELECT_ACCENT),
-                        );
-                    }
-                    let insertion = self
-                        .session
-                        .position_of(id)
-                        .map(|position| if drop_before { position } else { position + 1 });
-                    if let Some(payload) = response.dnd_release_payload::<GameRowDrag>()
-                        && let Some(insertion) = insertion
-                    {
-                        reorder = Some(((*payload).clone(), insertion));
-                    }
+                        let pointer = ui.ctx().pointer_interact_pos();
+                        let hovering_drag = response.dnd_hover_payload::<GameRowDrag>().is_some();
+                        let drop_before = hovering_drag
+                            && pointer.is_some_and(|pos| pos.y < response.rect.center().y);
+                        if hovering_drag {
+                            let y = if drop_before {
+                                response.rect.top()
+                            } else {
+                                response.rect.bottom()
+                            };
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(response.rect.left() + 4.0, y),
+                                    egui::pos2(response.rect.right() - 4.0, y),
+                                ],
+                                egui::Stroke::new(2.0, SELECT_ACCENT),
+                            );
+                        }
+                        let insertion = self
+                            .session
+                            .position_of(id)
+                            .map(|position| if drop_before { position } else { position + 1 });
+                        if let Some(payload) = response.dnd_release_payload::<GameRowDrag>()
+                            && let Some(insertion) = insertion
+                        {
+                            reorder = Some(((*payload).clone(), insertion));
+                        }
 
-                    if response.clicked() {
-                        let mods = ui.input(|i| i.modifiers);
-                        if mods.ctrl || mods.command {
-                            if self.selected_slots.is_empty()
-                                && let Some(curr) = self.current_slot
-                            {
-                                self.selected_slots.insert(curr);
-                            }
-                            if !self.selected_slots.remove(&id) {
-                                self.selected_slots.insert(id);
-                            }
-                            self.selection_anchor = Some(id);
-                        } else if mods.shift {
-                            let anchor = self.selection_anchor.or(self.current_slot).unwrap_or(id);
-                            if let (Some(a_pos), Some(b_pos)) = (
-                                self.session.position_of(anchor),
-                                self.session.position_of(id),
-                            ) {
-                                let (lo, hi) = if a_pos <= b_pos {
-                                    (a_pos, b_pos)
-                                } else {
-                                    (b_pos, a_pos)
-                                };
-                                self.selected_slots.clear();
-                                for p in lo..=hi {
-                                    if let Some(row_id) = self.session.id_at(p) {
-                                        self.selected_slots.insert(row_id);
+                        if response.clicked() {
+                            let mods = ui.input(|i| i.modifiers);
+                            if mods.ctrl || mods.command {
+                                if self.selected_slots.is_empty()
+                                    && let Some(curr) = self.current_slot
+                                {
+                                    self.selected_slots.insert(curr);
+                                }
+                                if !self.selected_slots.remove(&id) {
+                                    self.selected_slots.insert(id);
+                                }
+                                self.selection_anchor = Some(id);
+                            } else if mods.shift {
+                                let anchor =
+                                    self.selection_anchor.or(self.current_slot).unwrap_or(id);
+                                if let (Some(a_pos), Some(b_pos)) = (
+                                    self.session.position_of(anchor),
+                                    self.session.position_of(id),
+                                ) {
+                                    let (lo, hi) = if a_pos <= b_pos {
+                                        (a_pos, b_pos)
+                                    } else {
+                                        (b_pos, a_pos)
+                                    };
+                                    self.selected_slots.clear();
+                                    for p in lo..=hi {
+                                        if let Some(row_id) = self.session.id_at(p) {
+                                            self.selected_slots.insert(row_id);
+                                        }
                                     }
+                                } else {
+                                    self.selected_slots.insert(id);
                                 }
                             } else {
-                                self.selected_slots.insert(id);
-                            }
-                        } else {
-                            self.selected_slots.clear();
-                            self.selected_slots.insert(id);
-                            self.selection_anchor = Some(id);
-                            select = Some(id);
-                        }
-                    }
-
-                    let row_insert_pos = self.session.position_of(id).map(|p| p + 1);
-                    response.context_menu(|ui| {
-                        let copy_count = drag_ids.len();
-                        if ui
-                            .button(format!("Copy {} (Ctrl+C)", games_label(copy_count)))
-                            .clicked()
-                        {
-                            if !self.selected_slots.contains(&id) {
                                 self.selected_slots.clear();
                                 self.selected_slots.insert(id);
+                                self.selection_anchor = Some(id);
+                                select = Some(id);
                             }
-                            ctx_copy = true;
-                            ui.close();
                         }
-                        if ui
-                            .add_enabled(
-                                !self.clipboard_games.is_empty(),
-                                egui::Button::new("Paste game(s) here (Ctrl+V)"),
-                            )
-                            .clicked()
-                        {
-                            ctx_paste_at = Some(row_insert_pos.unwrap_or(self.session.len()));
-                            ui.close();
-                        }
-                        if !shelf_targets.is_empty() {
-                            ui.separator();
-                            for (target_idx, target_name) in &shelf_targets {
+
+                        let row_insert_pos = self.session.position_of(id).map(|p| p + 1);
+                        response.context_menu(|ui| {
+                            let copy_count = drag_ids.len();
+                            if ui
+                                .button(format!("Copy {} (Ctrl+C)", games_label(copy_count)))
+                                .clicked()
+                            {
+                                if !self.selected_slots.contains(&id) {
+                                    self.selected_slots.clear();
+                                    self.selected_slots.insert(id);
+                                }
+                                ctx_copy = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.clipboard_games.is_empty(),
+                                    egui::Button::new("Paste game(s) here (Ctrl+V)"),
+                                )
+                                .clicked()
+                            {
+                                ctx_paste_at = Some(row_insert_pos.unwrap_or(self.session.len()));
+                                ui.close();
+                            }
+                            if !shelf_targets.is_empty() {
+                                ui.separator();
+                                for (target_idx, target_name) in &shelf_targets {
+                                    if ui
+                                        .button(format!(
+                                            "Copy {} to {target_name}",
+                                            games_label(copy_count)
+                                        ))
+                                        .clicked()
+                                    {
+                                        ctx_copy_to_shelf = Some((*target_idx, drag_ids.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            if my_games_configured {
+                                ui.separator();
+                                ui.menu_button(
+                                    format!("Copy {} to My Games", games_label(copy_count)),
+                                    |ui| {
+                                        for sec in [
+                                            MyGamesSection::Classical,
+                                            MyGamesSection::Rapid,
+                                            MyGamesSection::Blitz,
+                                        ] {
+                                            if ui.button(sec.display_label()).clicked() {
+                                                ctx_copy_to_my_games =
+                                                    Some((sec, drag_ids.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                            if let Some(action) = medals_context_submenu(ui, row_medals) {
+                                ctx_medal_slots = Some((drag_ids.clone(), action));
+                            }
+                            if is_edited && ui.button("Revert unsaved changes").clicked() {
+                                ctx_revert_slot = Some(id);
+                                ui.close();
+                            }
+                            if self.prep.is_none() {
+                                ui.separator();
                                 if ui
-                                    .button(format!(
-                                        "Copy {} to {target_name}",
-                                        games_label(copy_count)
-                                    ))
+                                    .button(format!("Delete {}…", games_label(copy_count)))
                                     .clicked()
                                 {
-                                    ctx_copy_to_shelf = Some((*target_idx, drag_ids.clone()));
+                                    ctx_delete_slots = Some(drag_ids.clone());
                                     ui.close();
                                 }
                             }
-                        }
-                        if my_games_configured {
-                            ui.separator();
-                            ui.menu_button(
-                                format!("Copy {} to My Games", games_label(copy_count)),
-                                |ui| {
-                                    for sec in [
-                                        MyGamesSection::Classical,
-                                        MyGamesSection::Rapid,
-                                        MyGamesSection::Blitz,
-                                    ] {
-                                        if ui.button(sec.display_label()).clicked() {
-                                            ctx_copy_to_my_games = Some((sec, drag_ids.clone()));
-                                            ui.close();
-                                        }
-                                    }
-                                },
-                            );
-                        }
-                        if let Some(action) = medals_context_submenu(ui, row_medals) {
-                            ctx_medal_slots = Some((drag_ids.clone(), action));
-                        }
-                        if self.prep.is_none() {
-                            ui.separator();
-                            if ui
-                                .button(format!("Delete {}…", games_label(copy_count)))
-                                .clicked()
-                            {
-                                ctx_delete_slots = Some(drag_ids.clone());
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
         });
         if let Some((slot_ids, action)) = ctx_medal_slots {
             self.apply_medal_toggle_to_slots(&slot_ids, action);
+        }
+        if let Some(slot_id) = ctx_revert_slot {
+            self.revert_slot_edits(slot_id);
         }
         if let Some(slot_ids) = ctx_delete_slots {
             self.request_delete_session_slots(slot_ids);
@@ -23625,9 +24366,11 @@ impl App {
         };
         let mut back = false;
         let mut exit = false;
-        let mut select_game = None;
+        let mut select_game: Option<(usize, Color)> = None;
         let mut color_action: Option<Color> = None;
         let mut find_online_account = false;
+        let mut toggle_my_player = false;
+        let mut toggle_track_player = false;
         let mut wiki_retry = false;
         let mut clear_wiki_ambiguous = false;
         let wiki_header_state =
@@ -23719,6 +24462,34 @@ impl App {
                             .clicked()
                         {
                             find_online_account = true;
+                        }
+                        let is_tracked = self.live_watchlist.is_player_watched(&player.name);
+                        if ui
+                            .small_button(if is_tracked { "🔔" } else { "🔕" })
+                            .on_hover_text(if is_tracked {
+                                "Tracking live games for this player — click to untrack"
+                            } else {
+                                "Track this player for live game notifications (Lichess > Chess.com)"
+                            })
+                            .clicked()
+                        {
+                            toggle_track_player = true;
+                        }
+                        let in_my_players = self.is_my_player_name(&player.name);
+                        if ui
+                            .small_button(
+                                RichText::new(if in_my_players { "★" } else { "☆" }).color(
+                                    if in_my_players { GOLD } else { MUTED },
+                                ),
+                            )
+                            .on_hover_text(if in_my_players {
+                                "In My Players (Settings → My player names) — click to remove"
+                            } else {
+                                "Add to My Players"
+                            })
+                            .clicked()
+                        {
+                            toggle_my_player = true;
                         }
                     });
                 });
@@ -23932,18 +24703,40 @@ impl App {
                             });
                         }
 
-                        // Line 3: Games / Score (N games · score X%) and color-coded W / D / L counts
+                        // Line 3: Games / Score icons (with hover descriptions) and color-coded W / D / L counts
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · score {:.0}% ·",
-                                    games_label(player.games() as usize),
-                                    player.score() * 100.0,
-                                ))
-                                .small()
-                                .weak(),
-                            );
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                paint_games_icon(ui);
+                                ui.label(
+                                    RichText::new(compact_count(player.games() as u64))
+                                        .monospace()
+                                        .small()
+                                        .weak(),
+                                );
+                            })
+                            .response
+                            .on_hover_text(format!(
+                                "{} overall in database",
+                                games_label(player.games() as usize)
+                            ));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                paint_score_icon(ui);
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", player.score() * 100.0))
+                                        .monospace()
+                                        .small()
+                                        .weak(),
+                                );
+                            })
+                            .response
+                            .on_hover_text(format!(
+                                "Overall score: {:.1}% (wins + ½ draws)",
+                                player.score() * 100.0
+                            ));
+                            ui.label(RichText::new("·").small().weak());
                             player_wdl_labels(
                                 ui,
                                 player.wins(),
@@ -23967,6 +24760,27 @@ impl App {
         if let Some(opp_color) = color_action {
             self.handle_prepare_color_action(opp_color);
         }
+        if toggle_track_player {
+            self.live_watchlist.toggle_player(&player.name);
+            let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+        }
+        if toggle_my_player {
+            let pkey = players::player_key(&player.name);
+            if self.is_my_player_name(&player.name) {
+                self.prep_player_names.retain(|entry| {
+                    !(entry.eq_ignore_ascii_case(&player.name)
+                        || (pkey.is_some() && players::player_key(entry) == pkey))
+                });
+                self.status = format!("Removed {} from My Players.", player.name);
+            } else {
+                self.prep_player_names.push(player.name.clone());
+                self.status = format!("Added {} to My Players.", player.name);
+            }
+            self.settings_my_player_names = self.prep_player_names.join("\n");
+            self.save_reference_prefs();
+            self.player_clock_summary = None;
+            self.apply_player_aliases_to_directory();
+        }
         if find_online_account && let Some(index) = self.selected_player {
             self.open_account_finder_for_player(index, None, false);
         }
@@ -23979,59 +24793,103 @@ impl App {
         }
         self.wiki_summary_section(ui, &player);
         self.live_player_stats_section(ui, &player);
-        if self
-            .player_clock_summary
-            .as_ref()
-            .is_none_or(|(k, _)| k != &player.key)
-        {
-            let sample_games: Vec<Game> = if self
-                .prep
-                .as_ref()
-                .is_some_and(|p| p.player_key == player.key)
-                && !self.prep_merged_games.is_empty()
-            {
-                self.prep_merged_games.iter().take(120).cloned().collect()
-            } else if let Some(lib) = &self.library {
-                player
-                    .game_indices
-                    .iter()
-                    .take(60)
-                    .filter_map(|&i| lib.load(i).ok())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let summary = review::summarize_player_clocks(&sample_games, &player.key);
-            self.player_clock_summary = Some((player.key.clone(), summary));
+        let cur_aliases_len = self.effective_my_player_names().len();
+        let cur_rev = self.session_revision;
+        let cur_games_len = game_indices.len();
+        let need_clock_scan = self.player_clock_summary.as_ref().is_none_or(|c| {
+            c.player_key != player.key
+                || c.session_rev != cur_rev
+                || c.aliases_len != cur_aliases_len
+                || c.games_len != cur_games_len
+        });
+        let mut scan_older_clocks = false;
+        if need_clock_scan {
+            let max_scan = 400usize;
+            let (summary, has_more) =
+                self.compute_player_clock_summary(&player, &game_indices, max_scan);
+            self.player_clock_summary = Some(ClockSummaryCache {
+                player_key: player.key.clone(),
+                session_rev: cur_rev,
+                aliases_len: cur_aliases_len,
+                games_len: cur_games_len,
+                max_scan,
+                summary,
+                has_more_unscanned: has_more,
+            });
         }
-        if let Some((_, Some(clk))) = &self.player_clock_summary {
-            let mut parts = Vec::new();
-            for (mv, pct) in [
-                (10, clk.pct_at_move_10),
-                (20, clk.pct_at_move_20),
-                (30, clk.pct_at_move_30),
-                (40, clk.pct_at_move_40),
-            ] {
-                if let Some(p) = pct {
-                    parts.push(format!("m{mv} {p:.0}%"));
+        if let Some(clk_cache) = &self.player_clock_summary {
+            if let Some(clk) = &clk_cache.summary {
+                let mut parts = Vec::new();
+                for (mv, pct) in [
+                    (10, clk.pct_at_move_10),
+                    (20, clk.pct_at_move_20),
+                    (30, clk.pct_at_move_30),
+                    (40, clk.pct_at_move_40),
+                ] {
+                    if let Some(p) = pct {
+                        parts.push(format!("m{mv} {p:.0}%"));
+                    }
                 }
+                let mut line = format!("⏱ Clock pacing ({} games)", clk.clocked_games);
+                if !parts.is_empty() {
+                    line.push_str(&format!(" · left: {}", parts.join(" · ")));
+                }
+                line.push_str(&format!(" · time trouble {:.0}%", clk.time_trouble_rate));
+                if let Some((exit_mv, avg_dt)) = clk.prep_exit_move {
+                    line.push_str(&format!(" · theory exit ~m{exit_mv} ({avg_dt:.0}s think)"));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(line).small().color(GOLD));
+                    if clk.clocked_games < 5 {
+                        ui.label(
+                            RichText::new("⚠ low sample")
+                                .small()
+                                .color(Color32::from_rgb(0xE5, 0xC0, 0x7B)),
+                        )
+                        .on_hover_text(format!(
+                            "Only {} clocked game(s) found — pacing stats may not be representative yet.",
+                            clk.clocked_games
+                        ));
+                    }
+                    if clk_cache.has_more_unscanned && ui.small_button("Scan more").clicked() {
+                        scan_older_clocks = true;
+                    }
+                });
+            } else if clk_cache.has_more_unscanned {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("No [%clk] timing in newest games scanned.")
+                            .small()
+                            .weak(),
+                    );
+                    if ui.small_button("⏱ Scan older games for clocks").clicked() {
+                        scan_older_clocks = true;
+                    }
+                });
             }
-            let mut line = format!("⏱ Clock pacing ({} games)", clk.clocked_games);
-            if !parts.is_empty() {
-                line.push_str(&format!(" · left: {}", parts.join(" · ")));
-            }
-            line.push_str(&format!(" · time trouble {:.0}%", clk.time_trouble_rate));
-            if let Some((exit_mv, avg_dt)) = clk.prep_exit_move {
-                line.push_str(&format!(" · theory exit ~m{exit_mv} ({avg_dt:.0}s think)"));
-            }
-            ui.label(RichText::new(line).small().color(GOLD));
+        }
+        if scan_older_clocks {
+            let next_max = self
+                .player_clock_summary
+                .as_ref()
+                .map_or(1_200, |c| c.max_scan.saturating_add(1_000));
+            let (summary, has_more) =
+                self.compute_player_clock_summary(&player, &game_indices, next_max);
+            self.player_clock_summary = Some(ClockSummaryCache {
+                player_key: player.key.clone(),
+                session_rev: cur_rev,
+                aliases_len: cur_aliases_len,
+                games_len: cur_games_len,
+                max_scan: next_max,
+                summary,
+                has_more_unscanned: has_more,
+            });
         }
         ui.separator();
 
         let touch_active = self.touch_ui_active();
-        let force_drag_scroll = self.touch_mode == TouchMode::On;
-        let suppress_hover =
-            ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+        let force_drag_scroll = self.touch_ui_active();
+        let suppress_hover = ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
         let row_h = if touch_active { 50.0 } else { 42.0 };
         let merged_active = self
             .prep
@@ -24083,7 +24941,7 @@ impl App {
         if total == 0 {
             ui.label(RichText::new("No games for this player.").weak());
         } else if merged_active {
-            let mut merged_preview: Option<usize> = None;
+            let mut merged_preview: Option<(usize, Color)> = None;
             with_touch_scroll_style(ui, touch_active, |ui| {
                 touch_optimized_scroll_area(
                     ("player-games", &player.key),
@@ -24147,10 +25005,13 @@ impl App {
                                 && let Some(game) = self.prep_merged_games.get(position).cloned()
                             {
                                 self.activate_hovered_game_browse(id, game);
+                                if let Some(b) = self.hovered_game_browse.as_mut() {
+                                    b.hover_orientation = Some(player_color);
+                                }
                             }
                         }
                         if response.clicked() {
-                            merged_preview = Some(position);
+                            merged_preview = Some((position, player_color));
                         }
                         response.context_menu(|ui| {
                             if let Some(action) = medals_context_submenu(ui, row_medals) {
@@ -24164,11 +25025,14 @@ impl App {
                     }
                 });
             });
-            if let Some(position) = merged_preview
+            if let Some((position, player_color)) = merged_preview
                 && let Some(game) = self.prep_merged_games.get(position).cloned()
             {
                 let label = format!("Preparation game {} · read only", position + 1);
                 self.open_game_preview(game, label);
+                if self.prep_locked_orientation().is_none() {
+                    self.orientation = player_color;
+                }
             }
         } else {
             with_touch_scroll_style(ui, touch_active, |ui| {
@@ -24324,10 +25188,13 @@ impl App {
                                 self.activate_hovered_game_browse_lazy(browse_id, move || {
                                     lib_clone.load(idx).ok()
                                 });
+                                if let Some(b) = self.hovered_game_browse.as_mut() {
+                                    b.hover_orientation = Some(player_color);
+                                }
                             }
                         }
                         if response.clicked() {
-                            select_game = Some(idx);
+                            select_game = Some((idx, player_color));
                         }
                         if let Some(slot_id) = slot_id_for_row {
                             response.context_menu(|ui| {
@@ -24369,8 +25236,12 @@ impl App {
         if exit {
             self.exit_prep();
         }
-        if let Some(index) = select_game {
+        if let Some((index, player_color)) = select_game {
             self.select_source(index);
+            if self.pending_leave_edited_game.is_none() && self.prep_locked_orientation().is_none()
+            {
+                self.orientation = player_color;
+            }
         }
     }
 
@@ -24469,9 +25340,8 @@ impl App {
         }
 
         let touch_active = self.touch_ui_active();
-        let force_drag_scroll = self.touch_mode == TouchMode::On;
-        let suppress_hover =
-            ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+        let force_drag_scroll = self.touch_ui_active();
+        let suppress_hover = ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
         let you_key = top_priority_player_key(&self.effective_my_player_names());
         let row_h = if touch_active { 54.0 } else { 46.0 };
         let ctx = ui.ctx().clone();
@@ -24866,15 +25736,29 @@ impl App {
                         .copied()
                         .filter(|tab| *tab != RightTab::Preparation || prep_open)
                     {
+                        let paused_puzzle = tab == RightTab::Puzzles
+                            && !self.right_tab_visible(RightTab::Puzzles)
+                            && (self.active_puzzle.as_ref().is_some_and(|p| {
+                                p.status == crate::puzzles::PuzzleStatus::Solving
+                            }) || (self.puzzles_submode == PuzzlesSubMode::MyDrills
+                                && self.active_drill_idx.is_some()
+                                && !self.active_drill_awaiting_grade));
+                        let tab_label = if paused_puzzle {
+                            "Puzzles ●"
+                        } else {
+                            tab.label()
+                        };
                         if self.multi_view {
                             let visible = self.visible_tabs[tab.index()];
-                            let response = ui.selectable_label(visible, tab.label()).on_hover_text(
-                                if visible {
-                                    "Visible in the multi-section view · click to hide"
-                                } else {
-                                    "Click to show this section"
-                                },
-                            );
+                            let tip = if paused_puzzle {
+                                "Paused puzzle in progress — click to resume"
+                            } else if visible {
+                                "Visible in the multi-section view · click to hide"
+                            } else {
+                                "Click to show this section"
+                            };
+                            let response =
+                                ui.selectable_label(visible, tab_label).on_hover_text(tip);
                             if response.clicked() {
                                 let visible_count =
                                     self.visible_tabs.iter().filter(|visible| **visible).count();
@@ -24893,7 +25777,10 @@ impl App {
                                 prefs_changed = true;
                             }
                         } else {
-                            ui.selectable_value(&mut self.right_tab, tab, tab.label());
+                            let resp = ui.selectable_value(&mut self.right_tab, tab, tab_label);
+                            if paused_puzzle {
+                                resp.on_hover_text("Paused puzzle in progress — click to resume");
+                            }
                         }
                     }
                     if prefs_changed {
@@ -24994,12 +25881,14 @@ impl App {
     }
 
     fn puzzle_engine_locked(&self) -> bool {
-        self.active_puzzle
-            .as_ref()
-            .is_some_and(|p| p.status == crate::puzzles::PuzzleStatus::Solving)
-            || (self.puzzles_submode == PuzzlesSubMode::MyDrills
-                && self.active_drill_idx.is_some()
-                && !self.active_drill_awaiting_grade)
+        self.right_tab_visible(RightTab::Puzzles)
+            && (self
+                .active_puzzle
+                .as_ref()
+                .is_some_and(|p| p.status == crate::puzzles::PuzzleStatus::Solving)
+                || (self.puzzles_submode == PuzzlesSubMode::MyDrills
+                    && self.active_drill_idx.is_some()
+                    && !self.active_drill_awaiting_grade))
     }
 
     fn start_puzzle_session(&mut self, data: crate::puzzles::PuzzleData) {
@@ -25020,6 +25909,62 @@ impl App {
         self.focus_right_tab(RightTab::Puzzles);
     }
 
+    fn fetch_streak_puzzles(&mut self) {
+        if self.puzzle_loading {
+            return;
+        }
+        let target = crate::puzzles::streak_target_rating(self.puzzle_streak.score);
+        if let Some(pos) = self
+            .puzzle_queue
+            .iter()
+            .position(|p| (p.rating - target).abs() <= 180)
+            && let Some(next) = self.puzzle_queue.remove(pos)
+        {
+            self.start_puzzle_session(next);
+            return;
+        }
+        self.puzzle_loading = true;
+        self.puzzle_status = format!("Fetching streak puzzle (~{target})…");
+        let csv_path = self.puzzle_stats.prefs.local_puzzle_csv_path.clone();
+        let mut exclude = self.puzzle_stats.solved_ids.clone();
+        for (id, _, _) in &self.puzzle_streak.history {
+            exclude.push(id.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = if let Some(path) = csv_path.filter(|p| p.is_file()) {
+                crate::puzzles::load_puzzles_from_local_csv(
+                    &path,
+                    crate::puzzles::PuzzleTheme::Mix,
+                    target,
+                    120,
+                    12,
+                    &exclude,
+                )
+                .or_else(|_| {
+                    crate::puzzles::fetch_puzzle_batch_adaptive(
+                        crate::puzzles::PuzzleTheme::Mix,
+                        20,
+                        target,
+                        &exclude,
+                    )
+                })
+            } else {
+                crate::puzzles::fetch_puzzle_batch_adaptive(
+                    crate::puzzles::PuzzleTheme::Mix,
+                    20,
+                    target,
+                    &exclude,
+                )
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.puzzle_rx = Some(rx);
+    }
+
     fn fetch_puzzles(&mut self, daily: bool, theme: crate::puzzles::PuzzleTheme) {
         if !daily && let Some(next) = self.puzzle_queue.pop_front() {
             self.start_puzzle_session(next);
@@ -25031,20 +25976,35 @@ impl App {
             return;
         }
         self.puzzle_loading = true;
+        let target_rating = (self.puzzle_stats.local_rating
+            + self.puzzle_stats.prefs.difficulty_offset.rating_delta())
+        .clamp(600, 3000);
         self.puzzle_status = if daily {
             "Fetching Lichess daily puzzle…".to_string()
         } else {
-            format!("Fetching Lichess {} puzzles…", theme.label())
+            format!("Fetching {} puzzles (~{target_rating})…", theme.label())
         };
+        let csv_path = self.puzzle_stats.prefs.local_puzzle_csv_path.clone();
+        let exclude = self.puzzle_stats.solved_ids.clone();
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let res = if daily {
                 crate::puzzles::fetch_daily_puzzle().map(|p| vec![p])
-            } else if theme == crate::puzzles::PuzzleTheme::Mix {
-                crate::puzzles::fetch_next_puzzle().map(|p| vec![p])
+            } else if let Some(path) = csv_path.filter(|p| p.is_file()) {
+                crate::puzzles::load_puzzles_from_local_csv(
+                    &path,
+                    theme,
+                    target_rating,
+                    180,
+                    16,
+                    &exclude,
+                )
+                .or_else(|_| {
+                    crate::puzzles::fetch_puzzle_batch_adaptive(theme, 20, target_rating, &exclude)
+                })
             } else {
-                crate::puzzles::fetch_puzzle_batch(theme, 8)
+                crate::puzzles::fetch_puzzle_batch_adaptive(theme, 20, target_rating, &exclude)
             }
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -25142,6 +26102,15 @@ impl App {
             );
             ui.selectable_value(
                 &mut self.puzzles_submode,
+                PuzzlesSubMode::Streak,
+                if self.puzzle_streak.active {
+                    format!("Streak ({})", self.puzzle_streak.score)
+                } else {
+                    "Streak".to_string()
+                },
+            );
+            ui.selectable_value(
+                &mut self.puzzles_submode,
                 PuzzlesSubMode::MyDrills,
                 format!("My Drills ({due_count} due)"),
             );
@@ -25149,6 +26118,10 @@ impl App {
         ui.add_space(4.0);
         if self.puzzles_submode == PuzzlesSubMode::MyDrills {
             self.my_drills_ui(ui);
+            return;
+        }
+        if self.puzzles_submode == PuzzlesSubMode::Streak {
+            self.puzzle_streak_ui(ui);
             return;
         }
         egui::Frame::new()
@@ -25175,6 +26148,13 @@ impl App {
                                 ui.label(RichText::new(text).strong().color(color));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .selectable_label(self.puzzle_settings_open, "⚙ Settings")
+                                    .on_hover_text("Configure Lichess-style puzzle behavior, difficulty, and local CC0 puzzle pack")
+                                    .clicked()
+                                {
+                                    self.puzzle_settings_open = !self.puzzle_settings_open;
+                                }
                                 ui.label(
                                     RichText::new(format!(
                                         "Streak {} (best {}) · {}/{} W/L",
@@ -25189,6 +26169,103 @@ impl App {
                             });
                         });
                     });
+                if self.puzzle_settings_open {
+                    let mut prefs_changed = false;
+                    let mut pick_csv = false;
+                    let mut clear_csv = false;
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(SURFACE_ALT)
+                        .corner_radius(6.0)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            prefs_changed |= ui
+                                .checkbox(
+                                    &mut self.puzzle_stats.prefs.pause_on_wrong,
+                                    "Pause on wrong move (let me retry)",
+                                )
+                                .changed();
+                            prefs_changed |= ui
+                                .checkbox(
+                                    &mut self.puzzle_stats.prefs.jump_to_next_on_solve,
+                                    "Jump to next puzzle immediately on solve",
+                                )
+                                .changed();
+                            prefs_changed |= ui
+                                .checkbox(
+                                    &mut self.puzzle_stats.prefs.show_rating_while_solving,
+                                    "Show puzzle rating while solving",
+                                )
+                                .changed();
+                            prefs_changed |= ui
+                                .checkbox(
+                                    &mut self.puzzle_stats.prefs.rated,
+                                    "Rated (update local puzzle rating)",
+                                )
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Difficulty:").small());
+                                let prev_diff = self.puzzle_stats.prefs.difficulty_offset;
+                                egui::ComboBox::from_id_salt("puzzle-difficulty-offset")
+                                    .selected_text(prev_diff.label())
+                                    .show_ui(ui, |ui| {
+                                        for d in crate::puzzles::PuzzleDifficultyOffset::ALL {
+                                            ui.selectable_value(
+                                                &mut self.puzzle_stats.prefs.difficulty_offset,
+                                                d,
+                                                d.label(),
+                                            );
+                                        }
+                                    });
+                                if self.puzzle_stats.prefs.difficulty_offset != prev_diff {
+                                    self.puzzle_queue.clear();
+                                    prefs_changed = true;
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Local CC0 CSV:").small());
+                                let csv_label = self
+                                    .puzzle_stats
+                                    .prefs
+                                    .local_puzzle_csv_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "None (using Lichess API)".to_string());
+                                ui.label(RichText::new(csv_label).small().weak());
+                                if ui.small_button("Choose…").clicked() {
+                                    pick_csv = true;
+                                }
+                                if self.puzzle_stats.prefs.local_puzzle_csv_path.is_some()
+                                    && ui.small_button("Clear").clicked()
+                                {
+                                    clear_csv = true;
+                                }
+                                ui.hyperlink_to(
+                                    RichText::new("Get CC0 dump ↗").small(),
+                                    "https://database.lichess.org/#puzzles",
+                                );
+                            });
+                        });
+                    if prefs_changed {
+                        let _ = self.puzzle_stats.save();
+                    }
+                    if pick_csv {
+                        self.spawn_file_dialog(FileDialogTarget::LocalPuzzleCsv, || {
+                            open_file_dialog_ex(
+                                "Select Lichess CC0 puzzle CSV",
+                                None,
+                                &[("CSV file", &["csv"])],
+                            )
+                        });
+                    }
+                    if clear_csv {
+                        self.puzzle_stats.prefs.local_puzzle_csv_path = None;
+                        self.puzzle_queue.clear();
+                        let _ = self.puzzle_stats.save();
+                    }
+                }
 
                 ui.add_space(6.0);
                 // Source & theme controls
@@ -25243,10 +26320,14 @@ impl App {
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Puzzle #{id} · Rated {rating}"))
-                                        .strong(),
-                                );
+                                let hide_rating = status == crate::puzzles::PuzzleStatus::Solving
+                                    && !self.puzzle_stats.prefs.show_rating_while_solving;
+                                let title_txt = if hide_rating {
+                                    format!("Puzzle #{id}")
+                                } else {
+                                    format!("Puzzle #{id} · Rated {rating}")
+                                };
+                                ui.label(RichText::new(title_txt).strong());
                                 if plays > 0 {
                                     ui.label(RichText::new(format!("({plays} plays)")).small().weak());
                                 }
@@ -25397,6 +26478,130 @@ impl App {
                     .weak(),
                 );
             });
+    }
+
+    fn puzzle_streak_ui(&mut self, ui: &mut Ui) {
+        let target = crate::puzzles::streak_target_rating(self.puzzle_streak.score);
+        egui::Frame::new()
+            .fill(SURFACE)
+            .corner_radius(6.0)
+            .stroke(Stroke::new(1.0, BORDER))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Streak: {}", self.puzzle_streak.score))
+                            .strong()
+                            .color(GOLD),
+                    );
+                    ui.label(
+                        RichText::new(format!("Best: {}", self.puzzle_stats.best_streak_run))
+                            .small()
+                            .weak(),
+                    );
+                    ui.label(
+                        RichText::new(format!("· Target ~{target}"))
+                            .small()
+                            .monospace()
+                            .weak(),
+                    );
+                });
+            });
+        ui.add_space(6.0);
+        let mut start_new = false;
+        let mut skip_one = false;
+        let mut analyze = false;
+        ui.horizontal_wrapped(|ui| {
+            if (!self.puzzle_streak.active || self.puzzle_streak.failed)
+                && ui
+                    .add_enabled(!self.puzzle_loading, egui::Button::new("Start New Streak"))
+                    .clicked()
+            {
+                start_new = true;
+            }
+            if self.puzzle_streak.active
+                && !self.puzzle_streak.skip_used
+                && ui
+                    .add_enabled(!self.puzzle_loading, egui::Button::new("Skip (1 left)"))
+                    .clicked()
+            {
+                skip_one = true;
+            }
+            if self.puzzle_streak.failed
+                && self.active_puzzle.is_some()
+                && ui.button("Analyze in Engine").clicked()
+            {
+                analyze = true;
+            }
+            if self.puzzle_loading {
+                ui.spinner();
+            }
+        });
+        if !self.puzzle_status.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(&self.puzzle_status).small());
+        }
+        if let Some(session) = self.active_puzzle.as_ref() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(SURFACE)
+                .corner_radius(6.0)
+                .stroke(Stroke::new(1.0, BORDER))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    let hide_rating = session.status == crate::puzzles::PuzzleStatus::Solving
+                        && !self.puzzle_stats.prefs.show_rating_while_solving;
+                    let hdr = if hide_rating {
+                        format!("Puzzle #{}", session.puzzle.id)
+                    } else {
+                        format!(
+                            "Puzzle #{} · Rated {}",
+                            session.puzzle.id, session.puzzle.rating
+                        )
+                    };
+                    ui.label(RichText::new(hdr).strong());
+                    ui.label(RichText::new(&session.feedback).small());
+                    if !session.move_history_san.is_empty() {
+                        ui.label(
+                            RichText::new(session.move_history_san.join("  "))
+                                .monospace()
+                                .small(),
+                        );
+                    }
+                });
+        }
+        if !self.puzzle_streak.history.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Run history").small().strong());
+            ui.horizontal_wrapped(|ui| {
+                for (id, rating, ok) in &self.puzzle_streak.history {
+                    let color = if *ok {
+                        Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                    } else {
+                        Color32::from_rgb(0xE0, 0x6C, 0x75)
+                    };
+                    ui.label(
+                        RichText::new(format!("{} {rating}", if *ok { "✓" } else { "✗" }))
+                            .small()
+                            .monospace()
+                            .color(color),
+                    )
+                    .on_hover_text(format!("Puzzle #{id}"));
+                }
+            });
+        }
+        if start_new {
+            self.puzzle_streak = crate::puzzles::PuzzleStreakRun::start_new();
+            self.puzzle_queue.clear();
+            self.active_puzzle = None;
+            self.fetch_streak_puzzles();
+        } else if skip_one && self.puzzle_streak.use_skip() {
+            self.puzzle_status = "Skipped (0 skips remaining). Loading next…".to_string();
+            self.active_puzzle = None;
+            self.fetch_streak_puzzles();
+        } else if analyze {
+            self.analyze_active_puzzle_in_engine();
+        }
     }
 
     fn load_repertoire_game(&mut self, rep_idx: usize) {
@@ -31811,7 +33016,7 @@ impl App {
                             // thousands of games this is the difference between ~60 fps
                             // and a multi-second freeze on every move click.
                             let touch_active = self.touch_ui_active();
-                            let force_drag_scroll = self.touch_mode == TouchMode::On;
+                            let force_drag_scroll = self.touch_ui_active();
                             let suppress_hover =
                                 ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
                             let recent_row_h = if touch_active { 48.0 } else { 40.0 };
@@ -32890,6 +34095,14 @@ impl App {
                     self.fetch_live_entries();
                 }
             }
+            OnlineHubTab::NewsEvents => {
+                if !self.news_fetched_once && !self.news_loading {
+                    self.fetch_chess_news();
+                }
+                if self.live_broadcasts.is_empty() && self.live_rx.is_none() {
+                    self.fetch_live_entries();
+                }
+            }
             OnlineHubTab::Twic => {
                 if self.twic_issues.is_empty() && self.twic_index_rx.is_none() {
                     self.fetch_twic_catalog(self.twic_tab);
@@ -33148,6 +34361,103 @@ impl App {
         });
     }
 
+    fn fetch_live_entries_silent(&mut self) {
+        if self.live_rx.is_some() {
+            return;
+        }
+        let sub = self.live_sub_source;
+        let username = self.live_username_input.trim().to_string();
+        if sub == LiveSubSource::LichessLiveUser && username.is_empty() {
+            return;
+        }
+        if sub == LiveSubSource::LichessBroadcasts {
+            if let Some(rid) = self.live_selected_round.clone() {
+                let tour_name = if self.live_watching_tour_name.trim().is_empty() {
+                    "Broadcast".to_string()
+                } else {
+                    self.live_watching_tour_name.clone()
+                };
+                self.live_list_silent_refresh = true;
+                let token = self.lichess_token.clone();
+                let (tx, rx) = mpsc::channel();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let res = crate::live::fetch_lichess_broadcast_round_games(
+                        &rid,
+                        &tour_name,
+                        token.as_deref(),
+                    )
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(LiveMsg::Entries(res));
+                    ctx.request_repaint();
+                });
+                self.live_rx = Some(rx);
+                return;
+            }
+            return;
+        }
+        self.live_list_silent_refresh = true;
+        let token = self.lichess_token.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            match sub {
+                LiveSubSource::LichessBroadcasts => {}
+                LiveSubSource::LichessServerTv => {
+                    let res = crate::live::fetch_lichess_tv_channels(token.as_deref())
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(LiveMsg::Entries(res));
+                }
+                LiveSubSource::LichessLiveUser => {
+                    let res =
+                        crate::live::fetch_lichess_user_current_game(&username, token.as_deref())
+                            .map(|g| vec![g])
+                            .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(LiveMsg::Entries(res));
+                }
+                LiveSubSource::ChessComLive => {
+                    let u = (!username.is_empty()).then_some(username.as_str());
+                    let res =
+                        crate::live::fetch_chesscom_live_games(u).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(LiveMsg::Entries(res));
+                }
+            }
+            ctx.request_repaint();
+        });
+        self.live_rx = Some(rx);
+    }
+
+    fn fetch_chess_news(&mut self) {
+        if self.news_loading {
+            return;
+        }
+        self.news_loading = true;
+        self.news_fetched_once = true;
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::news::fetch_all_news();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.news_rx = Some(rx);
+    }
+
+    fn poll_chess_news(&mut self) {
+        let Some(rx) = self.news_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((items, errors)) => {
+                self.news_items = items;
+                self.news_errors = errors;
+                self.news_loading = false;
+            }
+            Err(TryRecvError::Empty) => self.news_rx = Some(rx),
+            Err(TryRecvError::Disconnected) => self.news_loading = false,
+        }
+    }
+
     fn load_ephemeral_live_game(&mut self, game: Game, tip: usize) {
         self.print_diagrams.clear();
         self.reset_branch_state();
@@ -33172,9 +34482,28 @@ impl App {
         self.live_tip_node = Some(tip);
         self.dirty = false;
         self.goto(tip);
+        self.focus_right_tab(RightTab::Moves);
     }
 
     fn open_live_game_entry(&mut self, entry: crate::live::LiveGameEntry) {
+        self.open_live_game_entry_inner(entry, false);
+    }
+
+    fn open_live_game_entry_inner(&mut self, entry: crate::live::LiveGameEntry, force: bool) {
+        if !force
+            && self.confirm_leave_edited_game
+            && self.dirty
+            && self.prep.is_none()
+            && !self.live_watching_ephemeral
+            && let Some(cur_id) = self.current_slot
+        {
+            self.pending_leave_edited_game = Some(PendingLeaveEditedGame {
+                slot_id: cur_id,
+                target: LeaveEditedTarget::OpenLive(Box::new(entry)),
+            });
+            return;
+        }
+        self.focus_right_tab(RightTab::Moves);
         if let Some(u) = &entry.white.avatar_url {
             self.request_live_avatar(u);
         }
@@ -33278,9 +34607,9 @@ impl App {
                 game.header("TimeControl").unwrap_or("").trim()
             };
             let parsed_tc = crate::live::parse_time_control(raw_tc, prefer_mins_tc);
-            let tc_label = (!raw_tc.is_empty()).then(|| {
-                crate::live::format_time_control_display(raw_tc, prefer_mins_tc)
-            }).filter(|s| !s.is_empty());
+            let tc_label = (!raw_tc.is_empty())
+                .then(|| crate::live::format_time_control_display(raw_tc, prefer_mins_tc))
+                .filter(|s| !s.is_empty());
             let mut clk_state = update_live_clock_state(
                 None,
                 gkey,
@@ -33382,7 +34711,8 @@ impl App {
             match rx.try_recv() {
                 Ok((pkey, cache_key, Ok(stats))) => {
                     self.apply_live_player_stats_to_summary(&pkey, &stats);
-                    self.live_player_stats_cache.insert(cache_key, stats.clone());
+                    self.live_player_stats_cache
+                        .insert(cache_key, stats.clone());
                     if self.live_player_stats_key.as_deref() == Some(pkey.as_str()) {
                         self.live_player_stats_state = LivePlayerStatsState::Ready(Box::new(stats));
                     }
@@ -33636,6 +34966,8 @@ impl App {
                 }
                 Ok(LiveMsg::Entries(Ok(entries))) => {
                     self.live_status = format!("Loaded {} live/recent games.", entries.len());
+                    self.live_list_last_refresh = Some(Instant::now());
+                    self.live_list_silent_refresh = false;
                     let avatar_urls: Vec<String> = entries
                         .iter()
                         .flat_map(|e| e.white.avatar_url.iter().chain(e.black.avatar_url.iter()))
@@ -33847,6 +35179,74 @@ impl App {
                 self.live_rx = Some(rx);
             }
         }
+
+        // Silent auto-refresh for the Live Hub selection list while open (hover-paused).
+        if self.hub_open
+            && self.hub_tab == OnlineHubTab::LiveBroadcasts
+            && self.live_auto_refresh
+            && self.live_rx.is_none()
+            && self.secondary_hover_preview.is_none()
+        {
+            let list_interval = match self.live_sub_source {
+                LiveSubSource::LichessServerTv => Duration::from_secs(15),
+                LiveSubSource::LichessLiveUser => Duration::from_secs(15),
+                LiveSubSource::LichessBroadcasts => Duration::from_secs(20),
+                LiveSubSource::ChessComLive => Duration::from_secs(30),
+            };
+            if self
+                .live_list_last_refresh
+                .is_some_and(|t| t.elapsed() >= list_interval)
+            {
+                self.live_list_last_refresh = Some(Instant::now());
+                self.fetch_live_entries_silent();
+            }
+        }
+
+        // Poll tracked players across Lichess (broadcasts + server status) -> Chess.com fallback.
+        if let Some(rx) = self.live_tracked_poll_rx.take() {
+            match rx.try_recv() {
+                Ok(matches) => {
+                    for m in &matches {
+                        let key = format!("tracked:{}:{}", m.source.label(), m.game_id);
+                        if self.live_watchlist.desktop_notifications
+                            && self.live_notified_keys.insert(key)
+                        {
+                            crate::live::send_desktop_notification(
+                                "Brett — Tracked player live",
+                                &m.label,
+                            );
+                        }
+                    }
+                    self.live_tracked_matches = matches;
+                }
+                Err(TryRecvError::Empty) => self.live_tracked_poll_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.live_watchlist.desktop_notifications
+            && !self.live_watchlist.players.is_empty()
+            && self.live_tracked_poll_rx.is_none()
+            && self
+                .live_tracked_last_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(75))
+        {
+            self.live_tracked_last_poll = Some(Instant::now());
+            let watchlist = self.live_watchlist.clone();
+            let broadcasts = self.live_broadcasts.clone();
+            let token = self.lichess_token.clone();
+            let (tx, rx) = mpsc::channel();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let matches = crate::live::check_tracked_players_live(
+                    &watchlist,
+                    &broadcasts,
+                    token.as_deref(),
+                );
+                let _ = tx.send(matches);
+                ctx.request_repaint();
+            });
+            self.live_tracked_poll_rx = Some(rx);
+        }
     }
 
     fn hub_live_panel_ui(
@@ -33909,10 +35309,24 @@ impl App {
             .on_hover_text("Automatically attach to rematches between the same players on Lichess or Chess.com");
             if ui
                 .checkbox(&mut self.live_watchlist.desktop_notifications, "🔔 Alerts")
-                .on_hover_text("Desktop alerts for watched rounds (≤10m before start) and watched live players")
+                .on_hover_text("Desktop alerts for watched rounds (≤10m before start) and tracked live players (Lichess > Chess.com)")
                 .changed()
             {
                 let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+            }
+            let tracked_n = self.live_watchlist.players.len();
+            let live_match_n = self.live_tracked_matches.len();
+            let tracked_lbl = if live_match_n > 0 {
+                format!("Tracked ({tracked_n} · {live_match_n} LIVE)")
+            } else {
+                format!("Tracked ({tracked_n})")
+            };
+            if ui
+                .selectable_label(self.live_tracked_expanded || live_match_n > 0, tracked_lbl)
+                .on_hover_text("Manage tracked players notified across Lichess broadcasts, Lichess games, and Chess.com")
+                .clicked()
+            {
+                self.live_tracked_expanded = !self.live_tracked_expanded;
             }
             ui.separator();
             for (mode, lbl) in [
@@ -33922,10 +35336,146 @@ impl App {
             ] {
                 ui.selectable_value(&mut self.live_view_mode, mode, lbl);
             }
+            if self.live_view_mode == LiveViewMode::Wall {
+                ui.separator();
+                if self.live_sub_source == LiveSubSource::LichessBroadcasts
+                    && ui
+                        .selectable_label(
+                            self.live_wall_hide_sidebar,
+                            if self.live_wall_hide_sidebar {
+                                "◧ Show events"
+                            } else {
+                                "◧ Full width"
+                            },
+                        )
+                        .clicked()
+                {
+                    self.live_wall_hide_sidebar = !self.live_wall_hide_sidebar;
+                }
+                let cols_lbl = self
+                    .live_wall_cols
+                    .map_or("Auto".to_string(), |c| format!("{c} cols"));
+                egui::ComboBox::from_id_salt("live-wall-cols")
+                    .selected_text(cols_lbl)
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.live_wall_cols, None, "Auto");
+                        for c in [2usize, 3, 4] {
+                            ui.selectable_value(
+                                &mut self.live_wall_cols,
+                                Some(c),
+                                format!("{c} cols"),
+                            );
+                        }
+                    });
+            }
+            if let Some(last) = self.live_list_last_refresh {
+                ui.label(
+                    RichText::new(format!("Updated {}s ago", last.elapsed().as_secs()))
+                        .small()
+                        .weak(),
+                );
+            }
             if self.live_rx.is_some() || self.live_stream_rx.is_some() {
                 ui.spinner();
             }
         });
+        if self.live_tracked_expanded || !self.live_tracked_matches.is_empty() {
+            let mut remove_tracked: Option<String> = None;
+            let mut open_tracked: Option<crate::live::TrackedLiveMatch> = None;
+            ui.add_space(3.0);
+            egui::Frame::new()
+                .fill(SURFACE_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(5.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.live_tracked_input)
+                                .hint_text("Track player name or Lichess/Chess.com handle…")
+                                .desired_width(240.0),
+                        );
+                        if ui.small_button("Add").clicked() {
+                            let name = self.live_tracked_input.trim().to_string();
+                            if !name.is_empty() && !self.live_watchlist.is_player_watched(&name) {
+                                self.live_watchlist.toggle_player(&name);
+                                let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+                                self.live_tracked_last_poll = None;
+                            }
+                            self.live_tracked_input.clear();
+                        }
+                        for p in &self.live_watchlist.players {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.label(RichText::new(p).small());
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Stop tracking")
+                                    .clicked()
+                                {
+                                    remove_tracked = Some(p.clone());
+                                }
+                            });
+                        }
+                    });
+                    if !self.live_tracked_matches.is_empty() {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for m in &self.live_tracked_matches {
+                                if ui
+                                    .button(
+                                        RichText::new(format!("● LIVE · {}", m.label))
+                                            .small()
+                                            .color(Color32::from_rgb(0x7E, 0xD3, 0x8A)),
+                                    )
+                                    .on_hover_text(format!("{} — click to watch", m.source.label()))
+                                    .clicked()
+                                {
+                                    open_tracked = Some(m.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+            if let Some(p) = remove_tracked {
+                self.live_watchlist.toggle_player(&p);
+                let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+            }
+            if let Some(m) = open_tracked {
+                match m.source {
+                    crate::live::LiveSource::LichessServer => {
+                        let gid = m.game_id.clone();
+                        let token = self.lichess_token.clone();
+                        let (tx, rx) = mpsc::channel();
+                        let ctx = self.ctx.clone();
+                        let req_gen = self.live_req_gen;
+                        std::thread::spawn(move || {
+                            let res = crate::live::fetch_lichess_game_full(&gid, token.as_deref())
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(LiveMsg::FullGame {
+                                req_gen,
+                                open_on_board: true,
+                                auto_refresh: false,
+                                entry: res,
+                            });
+                            ctx.request_repaint();
+                        });
+                        self.live_rx = Some(rx);
+                    }
+                    crate::live::LiveSource::LichessBroadcast => {
+                        if let (Some(rid), Some(tname)) = (m.round_id, m.tour_name) {
+                            self.live_auto_open_game_id = Some(m.game_id);
+                            self.fetch_live_broadcast_round(rid, tname);
+                        }
+                    }
+                    crate::live::LiveSource::ChessComLive
+                    | crate::live::LiveSource::ChessComEvent => {
+                        open_browser_url(ui.ctx(), &m.url);
+                    }
+                }
+            }
+        }
         if !self.live_status.is_empty() {
             ui.label(RichText::new(&self.live_status).small().weak());
         }
@@ -33933,6 +35483,7 @@ impl App {
 
         let mut open_entry: Option<(crate::live::LiveGameEntry, bool)> = None;
         let mut add_live_prep: Option<Game> = None;
+        let mut track_player_toggle: Option<String> = None;
         let prep_active_name = self.prep.as_ref().map(|p| p.player_name.clone());
         let mut hovered_raw: Option<(String, Option<(Game, usize)>, Option<String>)> = None;
 
@@ -33968,6 +35519,7 @@ impl App {
             bool,
         )>,
                                       add_live_prep: &mut Option<Game>,
+                                      track_player_toggle: &mut Option<String>,
                                       hovered_raw: &mut Option<(
             String,
             Option<(Game, usize)>,
@@ -33988,9 +35540,8 @@ impl App {
                 .unwrap_or(0);
             let board_col_w = if max_board >= 100 { 32.0 } else { 24.0 };
             let touch_active = this.touch_ui_active();
-            let force_drag_scroll = this.touch_mode == TouchMode::On;
-            let suppress_hover =
-                ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
+            let force_drag_scroll = this.touch_ui_active();
+            let suppress_hover = ui.input(|i| i.any_touches()) || ui.ctx().dragged_id().is_some();
             with_touch_scroll_style(ui, touch_active, |ui| {
                 touch_optimized_scroll_area(
                     "live-hub-games-scroll",
@@ -34326,6 +35877,30 @@ impl App {
                                 } else if row_resp.clicked() {
                                     *open_entry = Some((display.clone(), false));
                                 }
+                                let w_watched =
+                                    this.live_watchlist.is_player_watched(&display.white.name);
+                                let b_watched =
+                                    this.live_watchlist.is_player_watched(&display.black.name);
+                                row_resp.context_menu(|ui| {
+                                    let w_lbl = if w_watched {
+                                        format!("Untrack White ({})", w_name)
+                                    } else {
+                                        format!("Track White ({})", w_name)
+                                    };
+                                    if ui.button(w_lbl).clicked() {
+                                        *track_player_toggle = Some(display.white.name.clone());
+                                        ui.close();
+                                    }
+                                    let b_lbl = if b_watched {
+                                        format!("Untrack Black ({})", b_name)
+                                    } else {
+                                        format!("Track Black ({})", b_name)
+                                    };
+                                    if ui.button(b_lbl).clicked() {
+                                        *track_player_toggle = Some(display.black.name.clone());
+                                        ui.close();
+                                    }
+                                });
 
                                 if let Some(prep_name) = &prep_active_name
                                     && let Some(g) = &display.game
@@ -34347,216 +35922,234 @@ impl App {
             && !self.live_broadcasts.is_empty()
         {
             let body_h = ui.available_height().max(260.0);
+            let hide_sidebar =
+                self.live_view_mode == LiveViewMode::Wall && self.live_wall_hide_sidebar;
             let split_w = ui.available_width().max(520.0);
-            let left_w = (split_w * 0.38).clamp(230.0, 380.0);
-            let right_w = (split_w - left_w - 16.0).max(260.0);
+            let left_w = if hide_sidebar {
+                0.0
+            } else {
+                (split_w * 0.38).clamp(230.0, 380.0)
+            };
+            let right_w = if hide_sidebar {
+                split_w
+            } else {
+                (split_w - left_w - 16.0).max(260.0)
+            };
             let mut pick_tour: Option<(String, String, String)> = None;
             let mut pick_round: Option<(String, String)> = None;
 
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, body_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_min_width(left_w);
-                        ui.set_max_width(left_w);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Show:").small().strong());
-                            ui.selectable_value(
-                                &mut self.live_broadcast_filter,
-                                LiveBroadcastFilter::All,
-                                "All",
-                            );
-                            ui.selectable_value(
-                                &mut self.live_broadcast_filter,
-                                LiveBroadcastFilter::LiveOnly,
-                                "Live",
-                            );
-                            ui.selectable_value(
-                                &mut self.live_broadcast_filter,
-                                LiveBroadcastFilter::Upcoming,
-                                "Upcoming",
-                            );
-                            ui.selectable_value(
-                                &mut self.live_broadcast_filter,
-                                LiveBroadcastFilter::RecentPast,
-                                "Finished",
-                            );
-                        });
-                        ui.add_space(3.0);
-                        let list_h = (body_h - 32.0).max(160.0);
-                        let touch_active = self.touch_ui_active();
-                        let force_drag_scroll = self.touch_mode == TouchMode::On;
-                        with_touch_scroll_style(ui, touch_active, |ui| {
-                            touch_optimized_scroll_area(
-                                "live-broadcast-tours-scroll",
-                                touch_active,
-                                force_drag_scroll,
-                            )
-                            .max_height(list_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let row_w = (left_w - 10.0).max(180.0);
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0);
-                                for b in &self.live_broadcasts {
-                                    let show = match self.live_broadcast_filter {
-                                        LiveBroadcastFilter::All => true,
-                                        LiveBroadcastFilter::LiveOnly => b.ongoing,
-                                        LiveBroadcastFilter::Upcoming => {
-                                            !b.ongoing && !b.finished && !b.is_past
-                                        }
-                                        LiveBroadcastFilter::RecentPast => b.is_past || b.finished,
-                                    };
-                                    if !show {
-                                        continue;
-                                    }
-                                    let active = self.live_selected_tour.as_deref()
-                                        == Some(b.tour_id.as_str())
-                                        || (self.live_selected_tour.is_none()
-                                            && self.live_selected_round.as_deref()
-                                                == Some(b.round_id.as_str()));
-                                    let badge = if b.ongoing {
-                                        "● "
-                                    } else if b.finished || b.is_past {
-                                        "✓ "
-                                    } else if b.is_upcoming
-                                        || b.starts_at_ms.is_some()
-                                        || b.starts_after_previous
-                                    {
-                                        "⏱ "
-                                    } else {
-                                        ""
-                                    };
-                                    let expected_when = (!b.ongoing && !b.finished && !b.is_past)
-                                        .then(|| {
-                                            crate::live::format_expected_start_local(
-                                                b.starts_at_ms,
-                                                b.starts_after_previous,
-                                                now_ms,
-                                            )
-                                        })
-                                        .flatten();
-                                    let expected_compact = (!b.ongoing && !b.finished && !b.is_past)
-                                        .then(|| {
-                                            crate::live::format_expected_start_compact(
-                                                b.starts_at_ms,
-                                                b.starts_after_previous,
-                                                now_ms,
-                                            )
-                                        })
-                                        .flatten();
-                                    let base_label = if b.round_name.is_empty() {
-                                        format!("{badge}{}", b.tour_name)
-                                    } else {
-                                        format!("{badge}{} · {}", b.tour_name, b.round_name)
-                                    };
-                                    let label = match &expected_compact {
-                                        Some(compact) => format!("{base_label} · {compact}"),
-                                        None => base_label,
-                                    };
-                                    let resp = left_aligned_selectable_row(
-                                        ui,
-                                        active,
-                                        row_w,
-                                        22.0,
-                                        RichText::new(label).small(),
-                                    )
-                                    .on_hover_ui(|ui| {
-                                        ui.set_max_width(340.0);
-                                        ui.label(RichText::new(&b.tour_name).strong());
-                                        let state_txt = if b.ongoing {
-                                            "Ongoing"
-                                        } else if b.finished || b.is_past {
-                                            "Finished"
-                                        } else {
-                                            "Upcoming"
-                                        };
-                                        let round_info = if b.round_name.is_empty() {
-                                            state_txt.to_string()
-                                        } else {
-                                            format!("{} · {state_txt}", b.round_name)
-                                        };
-                                        ui.label(RichText::new(round_info).small().color(GOLD));
-                                        if let Some(when) = &expected_when {
-                                            ui.label(
-                                                RichText::new(when)
-                                                    .small()
-                                                    .color(Color32::from_rgb(0x7E, 0xD3, 0x8A)),
-                                            );
-                                        }
-                                        let mut meta_parts: Vec<String> = Vec::new();
-                                        if let Some(t) = b.tier {
-                                            meta_parts.push(format!("Tier {t}"));
-                                        }
-                                        if let Some(loc) =
-                                            b.location.as_deref().filter(|s| !s.is_empty())
-                                        {
-                                            meta_parts.push(loc.to_string());
-                                        }
-                                        if let Some(fmt) =
-                                            b.format.as_deref().filter(|s| !s.is_empty())
-                                        {
-                                            meta_parts.push(fmt.to_string());
-                                        }
-                                        if let Some(tc) = b
-                                            .time_control
-                                            .as_deref()
-                                            .or(b.fide_tc.as_deref())
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            let tc_disp = crate::live::format_time_control_display(
-                                                tc, true,
-                                            );
-                                            if !tc_disp.is_empty() {
-                                                meta_parts.push(tc_disp);
-                                            }
-                                        }
-                                        if !meta_parts.is_empty() {
-                                            ui.label(
-                                                RichText::new(meta_parts.join(" · "))
-                                                    .small()
-                                                    .weak(),
-                                            );
-                                        }
-                                        if let Some(players) =
-                                            b.players.as_deref().filter(|s| !s.is_empty())
-                                        {
-                                            ui.add_space(2.0);
-                                            ui.label(
-                                                RichText::new(format!("Players: {players}"))
-                                                    .small(),
-                                            );
-                                        }
-                                        if let Some(desc) =
-                                            b.description.as_deref().filter(|s| !s.is_empty())
-                                        {
-                                            ui.add_space(2.0);
-                                            let clipped: String = desc.chars().take(180).collect();
-                                            let clipped = if desc.chars().count() > 180 {
-                                                format!("{clipped}…")
-                                            } else {
-                                                clipped
-                                            };
-                                            ui.label(RichText::new(clipped).small().weak());
-                                        }
-                                    });
-                                    if resp.clicked() {
-                                        pick_tour = Some((
-                                            b.tour_id.clone(),
-                                            b.round_id.clone(),
-                                            b.tour_name.clone(),
-                                        ));
-                                    }
-                                }
+                if !hide_sidebar {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, body_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            ui.set_max_width(left_w);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Show:").small().strong());
+                                ui.selectable_value(
+                                    &mut self.live_broadcast_filter,
+                                    LiveBroadcastFilter::All,
+                                    "All",
+                                );
+                                ui.selectable_value(
+                                    &mut self.live_broadcast_filter,
+                                    LiveBroadcastFilter::LiveOnly,
+                                    "Live",
+                                );
+                                ui.selectable_value(
+                                    &mut self.live_broadcast_filter,
+                                    LiveBroadcastFilter::Upcoming,
+                                    "Upcoming",
+                                );
+                                ui.selectable_value(
+                                    &mut self.live_broadcast_filter,
+                                    LiveBroadcastFilter::RecentPast,
+                                    "Finished",
+                                );
                             });
-                        });
-                    },
-                );
+                            ui.add_space(3.0);
+                            let list_h = (body_h - 32.0).max(160.0);
+                            let touch_active = self.touch_ui_active();
+                            let force_drag_scroll = self.touch_ui_active();
+                            with_touch_scroll_style(ui, touch_active, |ui| {
+                                touch_optimized_scroll_area(
+                                    "live-broadcast-tours-scroll",
+                                    touch_active,
+                                    force_drag_scroll,
+                                )
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let row_w = (left_w - 10.0).max(180.0);
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    for b in &self.live_broadcasts {
+                                        let show = match self.live_broadcast_filter {
+                                            LiveBroadcastFilter::All => true,
+                                            LiveBroadcastFilter::LiveOnly => b.ongoing,
+                                            LiveBroadcastFilter::Upcoming => {
+                                                !b.ongoing && !b.finished && !b.is_past
+                                            }
+                                            LiveBroadcastFilter::RecentPast => {
+                                                b.is_past || b.finished
+                                            }
+                                        };
+                                        if !show {
+                                            continue;
+                                        }
+                                        let active = self.live_selected_tour.as_deref()
+                                            == Some(b.tour_id.as_str())
+                                            || (self.live_selected_tour.is_none()
+                                                && self.live_selected_round.as_deref()
+                                                    == Some(b.round_id.as_str()));
+                                        let badge = if b.ongoing {
+                                            "● "
+                                        } else if b.finished || b.is_past {
+                                            "✓ "
+                                        } else if b.is_upcoming
+                                            || b.starts_at_ms.is_some()
+                                            || b.starts_after_previous
+                                        {
+                                            "⏱ "
+                                        } else {
+                                            ""
+                                        };
+                                        let expected_when =
+                                            (!b.ongoing && !b.finished && !b.is_past)
+                                                .then(|| {
+                                                    crate::live::format_expected_start_local(
+                                                        b.starts_at_ms,
+                                                        b.starts_after_previous,
+                                                        now_ms,
+                                                    )
+                                                })
+                                                .flatten();
+                                        let expected_compact =
+                                            (!b.ongoing && !b.finished && !b.is_past)
+                                                .then(|| {
+                                                    crate::live::format_expected_start_compact(
+                                                        b.starts_at_ms,
+                                                        b.starts_after_previous,
+                                                        now_ms,
+                                                    )
+                                                })
+                                                .flatten();
+                                        let base_label = if b.round_name.is_empty() {
+                                            format!("{badge}{}", b.tour_name)
+                                        } else {
+                                            format!("{badge}{} · {}", b.tour_name, b.round_name)
+                                        };
+                                        let label = match &expected_compact {
+                                            Some(compact) => format!("{base_label} · {compact}"),
+                                            None => base_label,
+                                        };
+                                        let resp = left_aligned_selectable_row(
+                                            ui,
+                                            active,
+                                            row_w,
+                                            22.0,
+                                            RichText::new(label).small(),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            ui.set_max_width(340.0);
+                                            ui.label(RichText::new(&b.tour_name).strong());
+                                            let state_txt = if b.ongoing {
+                                                "Ongoing"
+                                            } else if b.finished || b.is_past {
+                                                "Finished"
+                                            } else {
+                                                "Upcoming"
+                                            };
+                                            let round_info = if b.round_name.is_empty() {
+                                                state_txt.to_string()
+                                            } else {
+                                                format!("{} · {state_txt}", b.round_name)
+                                            };
+                                            ui.label(RichText::new(round_info).small().color(GOLD));
+                                            if let Some(when) = &expected_when {
+                                                ui.label(
+                                                    RichText::new(when)
+                                                        .small()
+                                                        .color(Color32::from_rgb(0x7E, 0xD3, 0x8A)),
+                                                );
+                                            }
+                                            let mut meta_parts: Vec<String> = Vec::new();
+                                            if let Some(t) = b.tier {
+                                                meta_parts.push(format!("Tier {t}"));
+                                            }
+                                            if let Some(loc) =
+                                                b.location.as_deref().filter(|s| !s.is_empty())
+                                            {
+                                                meta_parts.push(loc.to_string());
+                                            }
+                                            if let Some(fmt) =
+                                                b.format.as_deref().filter(|s| !s.is_empty())
+                                            {
+                                                meta_parts.push(fmt.to_string());
+                                            }
+                                            if let Some(tc) = b
+                                                .time_control
+                                                .as_deref()
+                                                .or(b.fide_tc.as_deref())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                let tc_disp =
+                                                    crate::live::format_time_control_display(
+                                                        tc, true,
+                                                    );
+                                                if !tc_disp.is_empty() {
+                                                    meta_parts.push(tc_disp);
+                                                }
+                                            }
+                                            if !meta_parts.is_empty() {
+                                                ui.label(
+                                                    RichText::new(meta_parts.join(" · "))
+                                                        .small()
+                                                        .weak(),
+                                                );
+                                            }
+                                            if let Some(players) =
+                                                b.players.as_deref().filter(|s| !s.is_empty())
+                                            {
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    RichText::new(format!("Players: {players}"))
+                                                        .small(),
+                                                );
+                                            }
+                                            if let Some(desc) =
+                                                b.description.as_deref().filter(|s| !s.is_empty())
+                                            {
+                                                ui.add_space(2.0);
+                                                let clipped: String =
+                                                    desc.chars().take(180).collect();
+                                                let clipped = if desc.chars().count() > 180 {
+                                                    format!("{clipped}…")
+                                                } else {
+                                                    clipped
+                                                };
+                                                ui.label(RichText::new(clipped).small().weak());
+                                            }
+                                        });
+                                        if resp.clicked() {
+                                            pick_tour = Some((
+                                                b.tour_id.clone(),
+                                                b.round_id.clone(),
+                                                b.tour_name.clone(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            });
+                        },
+                    );
 
-                ui.separator();
+                    ui.separator();
+                }
 
                 ui.allocate_ui_with_layout(
                     vec2(right_w, body_h),
@@ -34643,8 +36236,7 @@ impl App {
                                     && let Some(next_r) = rounds.iter().find(|r| {
                                         !r.ongoing
                                             && !r.finished
-                                            && (r.starts_at_ms.is_some()
-                                                || r.starts_after_previous)
+                                            && (r.starts_at_ms.is_some() || r.starts_after_previous)
                                     })
                                     && let Some(when) = crate::live::format_expected_start_local(
                                         next_r.starts_at_ms,
@@ -34716,90 +36308,17 @@ impl App {
                                     round_tc_summary.as_deref(),
                                     &mut open_entry,
                                     &mut add_live_prep,
+                                    &mut track_player_toggle,
                                     &mut hovered_raw,
                                 );
                             }
                             LiveViewMode::Wall => {
-                                let avail_w = ui.available_width().max(260.0);
-                                let cols = ((avail_w / 185.0).floor() as usize).clamp(2, 4);
-                                let cell_w = ((avail_w - (cols as f32 - 1.0) * 8.0) / cols as f32).max(140.0);
-                                let board_sz = (cell_w - 12.0).clamp(110.0, 180.0);
-                                let entries: Vec<_> = self.live_entries.iter().take(8).cloned().collect();
-                                egui::ScrollArea::vertical()
-                                    .id_salt("live-wall-scroll")
-                                    .max_height(games_h)
-                                    .show(ui, |ui| {
-                                        if entries.is_empty() {
-                                            ui.label(RichText::new("No live games in this round yet.").small().weak());
-                                        } else {
-                                            egui::Grid::new("live-wall-grid")
-                                                .num_columns(cols)
-                                                .spacing([8.0, 8.0])
-                                                .show(ui, |ui| {
-                                                    for (i, entry) in entries.iter().enumerate() {
-                                                        let cached = self.live_preview_cache.get(&entry.id);
-                                                        let pos = cached
-                                                            .and_then(|c| c.game.as_ref())
-                                                            .or(entry.game.as_ref())
-                                                            .and_then(|g| g.nodes.last())
-                                                            .map(|n| n.pos.clone())
-                                                            .unwrap_or_default();
-                                                        let mut toggle_star: Option<String> = None;
-                                                        egui::Frame::new()
-                                                            .fill(SURFACE)
-                                                            .stroke(Stroke::new(1.0, BORDER))
-                                                            .corner_radius(6.0)
-                                                            .inner_margin(5.0)
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(cell_w - 10.0);
-                                                                let watched = self.live_watchlist.is_player_watched(&entry.white.name)
-                                                                    || self.live_watchlist.is_player_watched(&entry.black.name);
-                                                                ui.horizontal(|ui| {
-                                                                    if ui
-                                                                        .small_button(if watched { "★" } else { "☆" })
-                                                                        .on_hover_text("Toggle player watchlist alert")
-                                                                        .clicked()
-                                                                    {
-                                                                        toggle_star = Some(entry.white.name.clone());
-                                                                    }
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(&entry.black.name).small(),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                });
-                                                                if self.draw_mini_board_pos(ui, &pos, board_sz).clicked() {
-                                                                    open_entry = Some((entry.clone(), true));
-                                                                }
-                                                                ui.horizontal(|ui| {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(&entry.white.name).small().strong(),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                    if !entry.status_text.is_empty() {
-                                                                        ui.label(
-                                                                            RichText::new(&entry.status_text)
-                                                                                .small()
-                                                                                .monospace()
-                                                                                .weak(),
-                                                                        );
-                                                                    }
-                                                                });
-                                                            });
-                                                        if let Some(p) = toggle_star {
-                                                            self.live_watchlist.toggle_player(&p);
-                                                            let _ = crate::live::save_live_watchlist(&self.live_watchlist);
-                                                        }
-                                                        if (i + 1) % cols == 0 {
-                                                            ui.end_row();
-                                                        }
-                                                    }
-                                                });
-                                        }
-                                    });
+                                self.render_live_wall_ui(
+                                    ui,
+                                    games_h,
+                                    &mut open_entry,
+                                    &mut track_player_toggle,
+                                );
                             }
                             LiveViewMode::Standings => {
                                 let games: Vec<Game> = self
@@ -34842,15 +36361,25 @@ impl App {
             }
         } else {
             let list_h = ui.available_height().max(220.0);
-            render_live_games_list(
-                self,
-                ui,
-                list_h,
-                None,
-                &mut open_entry,
-                &mut add_live_prep,
-                &mut hovered_raw,
-            );
+            if self.live_view_mode == LiveViewMode::Wall {
+                self.render_live_wall_ui(ui, list_h, &mut open_entry, &mut track_player_toggle);
+            } else {
+                render_live_games_list(
+                    self,
+                    ui,
+                    list_h,
+                    None,
+                    &mut open_entry,
+                    &mut add_live_prep,
+                    &mut track_player_toggle,
+                    &mut hovered_raw,
+                );
+            }
+        }
+        if let Some(pname) = track_player_toggle {
+            self.live_watchlist.toggle_player(&pname);
+            let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+            self.live_tracked_last_poll = None;
         }
 
         let mut hovered_preview: Option<(String, Game, usize)> = None;
@@ -34950,6 +36479,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (OnlineHubTab::LiveBroadcasts, "Live Broadcasts & Server"),
+                    (OnlineHubTab::NewsEvents, "News & Events"),
                     (OnlineHubTab::Accounts, "Lichess / Chess.com / ChessABC"),
                     (OnlineHubTab::Leagues, "Leagues & Portals"),
                     (OnlineHubTab::Twic, "TWIC Archives"),
@@ -34969,7 +36499,9 @@ impl App {
         let initial_size = match self.hub_tab {
             OnlineHubTab::Twic => [780.0, 620.0],
             OnlineHubTab::Accounts => [680.0, 460.0],
-            OnlineHubTab::LiveBroadcasts | OnlineHubTab::Leagues => [1080.0, 760.0],
+            OnlineHubTab::LiveBroadcasts | OnlineHubTab::NewsEvents | OnlineHubTab::Leagues => {
+                [1080.0, 760.0]
+            }
         };
         let builder = egui::ViewportBuilder::default()
             .with_title("Brett — Online, Live & Tournament Hub")
@@ -35024,6 +36556,7 @@ impl App {
                             );
                         }
                         OnlineHubTab::Twic => self.twic_panel_contents(ui),
+                        OnlineHubTab::NewsEvents => self.news_events_panel_contents(ui),
                     });
             } else {
                 egui::Panel::top("online-hub-tabs").show(ui, |panel_ui| {
@@ -35047,6 +36580,10 @@ impl App {
                     egui::CentralPanel::default_margins().show(ui, |panel_ui| {
                         self.twic_panel_contents(panel_ui);
                     });
+                } else if self.hub_tab == OnlineHubTab::NewsEvents {
+                    egui::CentralPanel::default_margins().show(ui, |panel_ui| {
+                        self.news_events_panel_contents(panel_ui);
+                    });
                 } else {
                     egui::CentralPanel::default_margins().show(ui, |panel_ui| {
                         egui::ScrollArea::vertical()
@@ -35055,6 +36592,7 @@ impl App {
                             .show(panel_ui, |ui| match self.hub_tab {
                                 OnlineHubTab::Accounts => self.online_panel_contents(ui),
                                 OnlineHubTab::Twic
+                                | OnlineHubTab::NewsEvents
                                 | OnlineHubTab::LiveBroadcasts
                                 | OnlineHubTab::Leagues => {}
                             });
@@ -36352,8 +37890,7 @@ impl App {
         match destination {
             TwicDestination::ActiveDb => {
                 if target_shelf >= self.shelf_entries.len() {
-                    self.league_status =
-                        format!("{label}: target database tab is no longer open.");
+                    self.league_status = format!("{label}: target database tab is no longer open.");
                     return;
                 }
                 let target_title = self.shelf_entry_title(target_shelf);
@@ -37098,7 +38635,8 @@ impl App {
                                     vec2(left_w, 20.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        if let Some(country) = country::normalize(row.country_code) {
+                                        if let Some(country) = country::normalize(row.country_code)
+                                        {
                                             let (rect, _) = ui.allocate_exact_size(
                                                 vec2(14.0, 10.0),
                                                 Sense::hover(),
@@ -37146,10 +38684,8 @@ impl App {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     if let Some(country) = country::normalize(&fav.country_code) {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            vec2(14.0, 10.0),
-                                            Sense::hover(),
-                                        );
+                                        let (rect, _) = ui
+                                            .allocate_exact_size(vec2(14.0, 10.0), Sense::hover());
                                         flags::paint_flag(&ui.painter_at(rect), country, rect);
                                     } else {
                                         ui.label(RichText::new("♟").small().weak());
@@ -37259,7 +38795,8 @@ impl App {
                                     vec2(left_w, 20.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        if let Some(country) = country::normalize(row.country_code) {
+                                        if let Some(country) = country::normalize(row.country_code)
+                                        {
                                             let (rect, _) = ui.allocate_exact_size(
                                                 vec2(14.0, 10.0),
                                                 Sense::hover(),
@@ -38359,11 +39896,8 @@ impl App {
                             .on_hover_text("Build Board 1–8 scouting sheet for the selected club")
                             .clicked()
                     {
-                        this.team_dossier = Some(crate::prep_intel::build_team_dossier(
-                            &club,
-                            roster,
-                            8,
-                        ));
+                        this.team_dossier =
+                            Some(crate::prep_intel::build_team_dossier(&club, roster, 8));
                         this.team_dossier_open = true;
                     }
                 } else if busy_detail {
@@ -38817,98 +40351,103 @@ impl App {
                                                     vec2(row_w, 34.0),
                                                     Sense::click(),
                                                 );
-                                            let painter = ui.painter_at(rect);
-                                            let bg = if row_resp.hovered() {
-                                                ui.visuals().widgets.hovered.bg_fill
-                                            } else if !checked {
-                                                Color32::from_rgba_unmultiplied(
-                                                    0x14, 0x17, 0x1C, 90,
-                                                )
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            painter.rect_filled(rect, 3.0, bg);
-                                            let meta_txt = format!("{res}  {moves}m");
-                                            let meta_g = painter.layout_no_wrap(
-                                                meta_txt,
-                                                FontId::monospace(11.0),
-                                                if checked { GOLD } else { MUTED },
-                                            );
-                                            let meta_x = (rect.right() - meta_g.size().x - 6.0)
-                                                .max(rect.left() + 60.0);
-                                            painter.galley(
-                                                pos2(meta_x, rect.top() + 3.0),
-                                                meta_g,
-                                                GOLD,
-                                            );
-
-                                            let title_avail =
-                                                (meta_x - rect.left() - 10.0).max(40.0);
-                                            let mut job = LayoutJob::single_section(
-                                                format!("{w}{welo} – {b}{belo}"),
-                                                TextFormat {
-                                                    font_id: FontId::proportional(12.5),
-                                                    color: if checked { TEXT } else { MUTED },
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            job.wrap.max_width = title_avail;
-                                            job.wrap.max_rows = 1;
-                                            job.wrap.break_anywhere = true;
-                                            let title_g = painter.layout_job(job);
-                                            painter.galley(
-                                                pos2(rect.left() + 4.0, rect.top() + 2.0),
-                                                title_g,
-                                                TEXT,
-                                            );
-
-                                            let mut sub_job = LayoutJob::single_section(
-                                                sub,
-                                                TextFormat {
-                                                    font_id: FontId::proportional(10.5),
-                                                    color: MUTED,
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            sub_job.wrap.max_width =
-                                                (rect.width() - 10.0).max(40.0);
-                                            sub_job.wrap.max_rows = 1;
-                                            sub_job.wrap.break_anywhere = true;
-                                            let sub_g = painter.layout_job(sub_job);
-                                            painter.galley(
-                                                pos2(rect.left() + 4.0, rect.top() + 18.0),
-                                                sub_g,
-                                                MUTED,
-                                            );
-
-                                            if row_resp.hovered() {
-                                                let browse_id = format!(
-                                                    "league-roster:{}:{g_idx}",
-                                                    roster.source_url
+                                                let painter = ui.painter_at(rect);
+                                                let bg = if row_resp.hovered() {
+                                                    ui.visuals().widgets.hovered.bg_fill
+                                                } else if !checked {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        0x14, 0x17, 0x1C, 90,
+                                                    )
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                painter.rect_filled(rect, 3.0, bg);
+                                                let meta_txt = format!("{res}  {moves}m");
+                                                let meta_g = painter.layout_no_wrap(
+                                                    meta_txt,
+                                                    FontId::monospace(11.0),
+                                                    if checked { GOLD } else { MUTED },
                                                 );
-                                                if this.hover_dwell_ready(
-                                                    ui.ctx(),
-                                                    &browse_id,
-                                                    true,
-                                                ) {
-                                                    *secondary_hover =
-                                                        Some((browse_id, game.clone(), 0, None));
+                                                let meta_x = (rect.right() - meta_g.size().x - 6.0)
+                                                    .max(rect.left() + 60.0);
+                                                painter.galley(
+                                                    pos2(meta_x, rect.top() + 3.0),
+                                                    meta_g,
+                                                    GOLD,
+                                                );
+
+                                                let title_avail =
+                                                    (meta_x - rect.left() - 10.0).max(40.0);
+                                                let mut job = LayoutJob::single_section(
+                                                    format!("{w}{welo} – {b}{belo}"),
+                                                    TextFormat {
+                                                        font_id: FontId::proportional(12.5),
+                                                        color: if checked { TEXT } else { MUTED },
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                job.wrap.max_width = title_avail;
+                                                job.wrap.max_rows = 1;
+                                                job.wrap.break_anywhere = true;
+                                                let title_g = painter.layout_job(job);
+                                                painter.galley(
+                                                    pos2(rect.left() + 4.0, rect.top() + 2.0),
+                                                    title_g,
+                                                    TEXT,
+                                                );
+
+                                                let mut sub_job = LayoutJob::single_section(
+                                                    sub,
+                                                    TextFormat {
+                                                        font_id: FontId::proportional(10.5),
+                                                        color: MUTED,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                sub_job.wrap.max_width =
+                                                    (rect.width() - 10.0).max(40.0);
+                                                sub_job.wrap.max_rows = 1;
+                                                sub_job.wrap.break_anywhere = true;
+                                                let sub_g = painter.layout_job(sub_job);
+                                                painter.galley(
+                                                    pos2(rect.left() + 4.0, rect.top() + 18.0),
+                                                    sub_g,
+                                                    MUTED,
+                                                );
+
+                                                if row_resp.hovered() {
+                                                    let browse_id = format!(
+                                                        "league-roster:{}:{g_idx}",
+                                                        roster.source_url
+                                                    );
+                                                    if this.hover_dwell_ready(
+                                                        ui.ctx(),
+                                                        &browse_id,
+                                                        true,
+                                                    ) {
+                                                        *secondary_hover = Some((
+                                                            browse_id,
+                                                            game.clone(),
+                                                            0,
+                                                            None,
+                                                        ));
+                                                    }
                                                 }
-                                            }
-                                            if row_resp.double_clicked() {
-                                                *action_open_preview = Some((
-                                                    game.clone(),
-                                                    format!("{} · {w} – {b}", roster.title),
-                                                    true,
-                                                ));
-                                            } else if row_resp.clicked() {
-                                                *action_open_preview = Some((
-                                                    game.clone(),
-                                                    format!("{} · {w} – {b}", roster.title),
-                                                    false,
-                                                ));
-                                            }
-                                        });
+                                                if row_resp.double_clicked() {
+                                                    *action_open_preview = Some((
+                                                        game.clone(),
+                                                        format!("{} · {w} – {b}", roster.title),
+                                                        true,
+                                                    ));
+                                                } else if row_resp.clicked() {
+                                                    *action_open_preview = Some((
+                                                        game.clone(),
+                                                        format!("{} · {w} – {b}", roster.title),
+                                                        false,
+                                                    ));
+                                                }
+                                            },
+                                        );
                                     }
                                 });
                         },
@@ -40274,8 +41813,8 @@ impl App {
             let pos_px = if t_mod >= legs * leg_secs {
                 sq_center(*maneuver.waypoints.last().unwrap())
             } else {
-                let leg_idx = ((t_mod / leg_secs).floor() as usize)
-                    .min(maneuver.waypoints.len() - 2);
+                let leg_idx =
+                    ((t_mod / leg_secs).floor() as usize).min(maneuver.waypoints.len() - 2);
                 let frac = ((t_mod - leg_idx as f32 * leg_secs) / leg_secs).clamp(0.0, 1.0);
                 let eased = frac * frac * (3.0 - 2.0 * frac);
                 let a = sq_center(maneuver.waypoints[leg_idx]);
@@ -41275,6 +42814,39 @@ impl App {
                                                 &[("Brett filter JSON", &["json"])],
                                             )
                                         },
+                                    );
+                                }
+                                if !self.pos_search_custom_presets.is_empty()
+                                    && ui
+                                        .small_button("Export .zip bundle…")
+                                        .on_hover_text(
+                                            "Bundle all custom filters plus a README into one .zip archive ready to drag-and-drop onto GitHub Issues",
+                                        )
+                                        .clicked()
+                                {
+                                    let default_path =
+                                        documents_path().join("brett-position-filters-bundle.zip");
+                                    self.spawn_file_dialog(
+                                        FileDialogTarget::ExportCustomPresetsZip,
+                                        move || {
+                                            save_file_dialog(
+                                                "Export position filters ZIP bundle",
+                                                Some(&default_path),
+                                                &[("ZIP archive", &["zip"])],
+                                            )
+                                        },
+                                    );
+                                }
+                                if ui
+                                    .small_button("Submit on GitHub ↗")
+                                    .on_hover_text(
+                                        "Open the GitHub Issue form to share your exported .json or .zip bundle",
+                                    )
+                                    .clicked()
+                                {
+                                    open_browser_url(
+                                        ui.ctx(),
+                                        "https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml",
                                     );
                                 }
                                 if ui
@@ -44077,8 +45649,20 @@ impl App {
                                             "Show PGN clocks in the board strips",
                                         );
                                         ui.checkbox(
+                                            &mut self.settings_show_material_counter,
+                                            "Show material counter in the board strips",
+                                        );
+                                        ui.checkbox(
                                             &mut self.settings_engine_bar,
                                             "Show the evaluation bar beside the board",
+                                        );
+                                        ui.checkbox(
+                                            &mut self.settings_confirm_leave_edited_game,
+                                            "Ask before leaving an edited game",
+                                        );
+                                        ui.checkbox(
+                                            &mut self.settings_show_news_on_launch,
+                                            "Show News & Upcoming Events on empty launch",
                                         );
                                         ui.checkbox(
                                             &mut self.settings_show_nav_buttons,
@@ -44096,6 +45680,15 @@ impl App {
                                                     mode.label(),
                                                 );
                                             }
+                                            let (badge, col) = if self.touch_hardware_detected {
+                                                (
+                                                    "Touchscreen detected",
+                                                    Color32::from_rgb(0x7E, 0xD3, 0x8A),
+                                                )
+                                            } else {
+                                                ("No touchscreen detected", MUTED)
+                                            };
+                                            ui.label(RichText::new(format!("· {badge}")).small().color(col));
                                         });
                                         ui.checkbox(
                                             &mut self.settings_hover_moves,
@@ -45881,8 +47474,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let res = crate::tablebase::fetch_lichess_tablebase(&fen)
-                .map_err(|err| format!("{err:#}"));
+            let res =
+                crate::tablebase::fetch_lichess_tablebase(&fen).map_err(|err| format!("{err:#}"));
             let _ = tx.send((fen, res));
             ctx.request_repaint();
         });
@@ -45930,8 +47523,7 @@ impl App {
                 .and_then(|g| g.nodes.get(self.node))
                 .map(|n| n.pos.clone());
             if let Some(pos) = cur_pos {
-                if pos.legal_moves().is_empty()
-                    || crate::tablebase::piece_count_from_pos(&pos) > 7
+                if pos.legal_moves().is_empty() || crate::tablebase::piece_count_from_pos(&pos) > 7
                 {
                     self.tb_practice_reply_pending = false;
                 } else {
@@ -45956,7 +47548,8 @@ impl App {
     }
 
     fn load_tablebase_test_position(&mut self, idx: usize) {
-        let Some(&(label, fen_str, desc)) = crate::tablebase::TABLEBASE_TEST_POSITIONS.get(idx) else {
+        let Some(&(label, fen_str, desc)) = crate::tablebase::TABLEBASE_TEST_POSITIONS.get(idx)
+        else {
             return;
         };
         let Ok(fen) = fen_str.parse::<crate::chess::Fen>() else {
@@ -46199,24 +47792,79 @@ impl App {
         let mut items: Vec<(&'static str, String, CmdAction)> = vec![
             ("Action", "Open database…".to_string(), CmdAction::OpenDb),
             ("Action", "Save database".to_string(), CmdAction::SaveDb),
-            ("Action", "Position search…".to_string(), CmdAction::PosSearch),
-            ("Action", "Batch Engine Sweep…".to_string(), CmdAction::BatchSweep),
-            ("Action", "Live Broadcasts & Wall…".to_string(), CmdAction::LiveHub),
-            ("Action", "Leagues & Tournament Portals…".to_string(), CmdAction::LeaguesHub),
-            ("Action", "Print Studio (Typst / PDF)…".to_string(), CmdAction::PrintStudio),
+            (
+                "Action",
+                "Position search…".to_string(),
+                CmdAction::PosSearch,
+            ),
+            (
+                "Action",
+                "Batch Engine Sweep…".to_string(),
+                CmdAction::BatchSweep,
+            ),
+            (
+                "Action",
+                "Live Broadcasts & Wall…".to_string(),
+                CmdAction::LiveHub,
+            ),
+            (
+                "Action",
+                "Leagues & Tournament Portals…".to_string(),
+                CmdAction::LeaguesHub,
+            ),
+            (
+                "Action",
+                "Print Studio (Typst / PDF)…".to_string(),
+                CmdAction::PrintStudio,
+            ),
             ("Action", "Settings…".to_string(), CmdAction::Settings),
-            ("Tab", "Switch to Moves tab".to_string(), CmdAction::RightTab(RightTab::Moves)),
-            ("Tab", "Switch to Opening Tree".to_string(), CmdAction::RightTab(RightTab::Tree)),
-            ("Tab", "Switch to Preparation".to_string(), CmdAction::RightTab(RightTab::Preparation)),
-            ("Tab", "Switch to Engine & Tablebase".to_string(), CmdAction::RightTab(RightTab::Engine)),
-            ("Tab", "Switch to Puzzles".to_string(), CmdAction::RightTab(RightTab::Puzzles)),
-            ("Tab", "Open My Drills (FSRS)".to_string(), CmdAction::MyDrills),
+            (
+                "Tab",
+                "Switch to Moves tab".to_string(),
+                CmdAction::RightTab(RightTab::Moves),
+            ),
+            (
+                "Tab",
+                "Switch to Opening Tree".to_string(),
+                CmdAction::RightTab(RightTab::Tree),
+            ),
+            (
+                "Tab",
+                "Switch to Preparation".to_string(),
+                CmdAction::RightTab(RightTab::Preparation),
+            ),
+            (
+                "Tab",
+                "Switch to Engine & Tablebase".to_string(),
+                CmdAction::RightTab(RightTab::Engine),
+            ),
+            (
+                "Tab",
+                "Switch to Puzzles".to_string(),
+                CmdAction::RightTab(RightTab::Puzzles),
+            ),
+            (
+                "Tab",
+                "Open My Drills (FSRS)".to_string(),
+                CmdAction::MyDrills,
+            ),
         ];
-        for (i, (label, _, _)) in crate::tablebase::TABLEBASE_TEST_POSITIONS.iter().enumerate() {
-            items.push(("Tablebase", format!("Test Endgame: {label}"), CmdAction::TbTest(i)));
+        for (i, (label, _, _)) in crate::tablebase::TABLEBASE_TEST_POSITIONS
+            .iter()
+            .enumerate()
+        {
+            items.push((
+                "Tablebase",
+                format!("Test Endgame: {label}"),
+                CmdAction::TbTest(i),
+            ));
         }
         for (i, p) in self.players.players().iter().take(8).enumerate() {
-            items.push(("Player", format!("Prepare vs {}", p.name), CmdAction::PlayerPrep(i)));
+            items.push((
+                "Player",
+                format!("Prepare vs {}", p.name),
+                CmdAction::PlayerPrep(i),
+            ));
         }
         for sp in StructurePreset::ALL {
             items.push((
@@ -46226,7 +47874,11 @@ impl App {
             ));
         }
         for (i, cp) in self.pos_search_custom_presets.iter().enumerate() {
-            items.push(("Custom", format!("★ {}", cp.name), CmdAction::CustomStructure(i)));
+            items.push((
+                "Custom",
+                format!("★ {}", cp.name),
+                CmdAction::CustomStructure(i),
+            ));
         }
         for fav in &self.league_prefs.favorite_leagues {
             items.push(("League", fav.label.clone(), CmdAction::FavoriteLeague));
@@ -46274,7 +47926,9 @@ impl App {
             .fixed_size(vec2(520.0, 340.0))
             .show(ctx, |ui| {
                 let edit = egui::TextEdit::singleline(&mut self.cmd_palette_query)
-                    .hint_text("Type a command, player, structure, or tablebase endgame… (Esc to close)")
+                    .hint_text(
+                        "Type a command, player, structure, or tablebase endgame… (Esc to close)",
+                    )
                     .desired_width(ui.available_width());
                 let resp = ui.add(edit);
                 if self.cmd_palette_focus_next {
@@ -46297,7 +47951,11 @@ impl App {
                                     RichText::new(format!("{kind:<9}"))
                                         .small()
                                         .monospace()
-                                        .color(if selected { GOLD } else { Color32::from_rgb(0x88, 0x92, 0xA6) }),
+                                        .color(if selected {
+                                            GOLD
+                                        } else {
+                                            Color32::from_rgb(0x88, 0x92, 0xA6)
+                                        }),
                                 );
                                 if ui.selectable_label(selected, label).clicked() {
                                     chosen = Some(action.clone());
@@ -46403,7 +48061,8 @@ impl App {
                 .first()
                 .map(|a| a.username.clone())
                 .unwrap_or_else(|| "Me".to_string());
-            let primary_key = players::player_key(&primary_name).unwrap_or_else(|| "me".to_string());
+            let primary_key =
+                players::player_key(&primary_name).unwrap_or_else(|| "me".to_string());
             crate::players::PlayerBook::from_games(
                 primary_key,
                 primary_name,
@@ -46482,13 +48141,22 @@ impl App {
                 self.ensure_prep_intel_computed(prep);
                 let mut bullets = vec![
                     ("Opponent".to_string(), prep.player_name.clone()),
-                    ("Your color".to_string(), color_name(prep.our_color).to_string()),
-                    ("Games compiled".to_string(), self.prep_merged_games.len().to_string()),
+                    (
+                        "Your color".to_string(),
+                        color_name(prep.our_color).to_string(),
+                    ),
+                    (
+                        "Games compiled".to_string(),
+                        self.prep_merged_games.len().to_string(),
+                    ),
                 ];
                 if let Some(cp) = &self.prep_clock_profile {
                     bullets.push((
                         "Time trouble (<5m)".to_string(),
-                        format!("{:.0}% ({}/{})", cp.time_trouble_rate_pct, cp.time_trouble_games, cp.games_with_clocks),
+                        format!(
+                            "{:.0}% ({}/{})",
+                            cp.time_trouble_rate_pct, cp.time_trouble_games, cp.games_with_clocks
+                        ),
                     ));
                 }
                 let rows: Vec<Vec<String>> = self
@@ -46496,7 +48164,11 @@ impl App {
                     .iter()
                     .map(|l| {
                         let you = if l.your_score_reliable {
-                            format!("{:.0}% ({}g)", l.your_score_pct.unwrap_or(50.0), l.your_games)
+                            format!(
+                                "{:.0}% ({}g)",
+                                l.your_score_pct.unwrap_or(50.0),
+                                l.your_games
+                            )
                         } else {
                             format!("Low sample ({}g)", l.your_games)
                         };
@@ -46514,7 +48186,11 @@ impl App {
                         && let Ok(pos) = fen.into_position(CastlingMode::Standard)
                     {
                         diagrams.push(crate::print::StudioDiagram {
-                            title: format!("P = {:.1}% · {}g opp", l.reach_prob * 100.0, l.opp_games),
+                            title: format!(
+                                "P = {:.1}% · {}g opp",
+                                l.reach_prob * 100.0,
+                                l.opp_games
+                            ),
                             subtitle: l.san_line.join(" "),
                             solution: l.frontier_reason.to_string(),
                             svg: crate::print::render_board_svg(&pos),
@@ -46530,7 +48206,11 @@ impl App {
                         date: print_date(),
                     },
                     title: format!("Prep Dossier — {}", prep.player_name),
-                    subtitle: format!("You play {} · adaptive frontier up to {} moves", color_name(prep.our_color), self.prep_bg_max_plies / 2),
+                    subtitle: format!(
+                        "You play {} · adaptive frontier up to {} moves",
+                        color_name(prep.our_color),
+                        self.prep_bg_max_plies / 2
+                    ),
                     bullets,
                     table_headers: vec!["Line".into(), "P(hit)".into(), "Opp".into(), "You".into()],
                     table_rows: rows,
@@ -46578,12 +48258,18 @@ impl App {
                         );
                     });
                     if self.prep_bg_lines.is_empty() {
-                        ui.label(RichText::new("No overlapping battleground lines yet.").small().weak());
+                        ui.label(
+                            RichText::new("No overlapping battleground lines yet.")
+                                .small()
+                                .weak(),
+                        );
                     } else {
                         for line in self.prep_bg_lines.clone() {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .small_button(RichText::new(line.san_line.join(" ")).monospace())
+                                    .small_button(
+                                        RichText::new(line.san_line.join(" ")).monospace(),
+                                    )
                                     .clicked()
                                 {
                                     jump_line = Some(line.san_line.clone());
@@ -46601,9 +48287,12 @@ impl App {
                                 if line.your_score_reliable {
                                     let ys = line.your_score_pct.unwrap_or(50.0);
                                     ui.label(
-                                        RichText::new(format!("You {ys:.0}% ({}g)", line.your_games))
-                                            .small()
-                                            .monospace(),
+                                        RichText::new(format!(
+                                            "You {ys:.0}% ({}g)",
+                                            line.your_games
+                                        ))
+                                        .small()
+                                        .monospace(),
                                     );
                                     if let Some(lag) = line.score_lag_pct {
                                         ui.label(
@@ -46627,9 +48316,11 @@ impl App {
                 PrepIntelTab::Drift => {
                     if self.prep_drift_items.is_empty() {
                         ui.label(
-                            RichText::new("No recent repertoire shifts detected (cutoff 2025-01-01).")
-                                .small()
-                                .weak(),
+                            RichText::new(
+                                "No recent repertoire shifts detected (cutoff 2025-01-01).",
+                            )
+                            .small()
+                            .weak(),
                         );
                     } else {
                         for item in self.prep_drift_items.iter().take(8) {
@@ -46770,26 +48461,49 @@ impl App {
                                     }
                                     ui.end_row();
                                     for b in &dossier.players {
-                                        ui.label(RichText::new(b.board_rank.to_string()).monospace().small());
+                                        ui.label(
+                                            RichText::new(b.board_rank.to_string())
+                                                .monospace()
+                                                .small(),
+                                        );
                                         ui.label(RichText::new(&b.name).small().strong());
                                         ui.label(
                                             RichText::new(
-                                                b.elo.map(|e| e.to_string()).unwrap_or_else(|| "—".into()),
+                                                b.elo
+                                                    .map(|e| e.to_string())
+                                                    .unwrap_or_else(|| "—".into()),
                                             )
                                             .monospace()
                                             .small(),
                                         );
                                         ui.label(
-                                            RichText::new(format!("+{}/={}/−{}", b.wins, b.draws, b.losses))
-                                                .monospace()
-                                                .small(),
+                                            RichText::new(format!(
+                                                "+{}/={}/−{}",
+                                                b.wins, b.draws, b.losses
+                                            ))
+                                            .monospace()
+                                            .small(),
                                         );
-                                        let w_top = b.white_openings.first().map(|o| format!("W: {}", o.line_san)).unwrap_or_default();
-                                        let b_top = b.black_vs_e4.first().map(|o| format!("v e4: {}", o.line_san)).unwrap_or_default();
+                                        let w_top = b
+                                            .white_openings
+                                            .first()
+                                            .map(|o| format!("W: {}", o.line_san))
+                                            .unwrap_or_default();
+                                        let b_top = b
+                                            .black_vs_e4
+                                            .first()
+                                            .map(|o| format!("v e4: {}", o.line_san))
+                                            .unwrap_or_default();
                                         ui.label(
-                                            RichText::new([w_top, b_top].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "))
-                                                .small()
-                                                .weak(),
+                                            RichText::new(
+                                                [w_top, b_top]
+                                                    .into_iter()
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · "),
+                                            )
+                                            .small()
+                                            .weak(),
                                         );
                                         if ui.small_button("Prepare").clicked() {
                                             prep_name = Some(b.name.clone());
@@ -46810,7 +48524,10 @@ impl App {
                         b.name.clone(),
                         b.elo.map(|e| e.to_string()).unwrap_or_else(|| "—".into()),
                         format!("{} (+{}/={}/−{})", b.games, b.wins, b.draws, b.losses),
-                        b.white_openings.first().map(|o| o.line_san.clone()).unwrap_or_default(),
+                        b.white_openings
+                            .first()
+                            .map(|o| o.line_san.clone())
+                            .unwrap_or_default(),
                     ]
                 })
                 .collect();
@@ -46824,7 +48541,13 @@ impl App {
                 title: format!("Team Match Dossier — {}", dossier.club_name),
                 subtitle: dossier.event_title,
                 bullets: vec![("Boards scouted".into(), dossier.players.len().to_string())],
-                table_headers: vec!["#".into(), "Player".into(), "Elo".into(), "Record".into(), "Top White".into()],
+                table_headers: vec![
+                    "#".into(),
+                    "Player".into(),
+                    "Elo".into(),
+                    "Record".into(),
+                    "Top White".into(),
+                ],
                 table_rows: rows,
                 diagrams: Vec::new(),
             });
@@ -46846,7 +48569,9 @@ impl App {
                 self.selected_player = Some(idx);
                 self.open_prep_setup(true);
             } else {
-                self.status = format!("No local database entry found for {name} yet — import the league PGN first.");
+                self.status = format!(
+                    "No local database entry found for {name} yet — import the league PGN first."
+                );
             }
         }
         self.team_dossier_open = open;
@@ -46861,13 +48586,33 @@ impl App {
                 .weak(),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.alias_new_canonical).hint_text("Canonical name").desired_width(140.0));
-            ui.add(egui::TextEdit::singleline(&mut self.alias_new_fide).hint_text("FIDE ID").desired_width(90.0));
-            ui.add(egui::TextEdit::singleline(&mut self.alias_new_aliases).hint_text("Aliases (comma-sep)").desired_width(150.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_new_canonical)
+                    .hint_text("Canonical name")
+                    .desired_width(140.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_new_fide)
+                    .hint_text("FIDE ID")
+                    .desired_width(90.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_new_aliases)
+                    .hint_text("Aliases (comma-sep)")
+                    .desired_width(150.0),
+            );
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.alias_new_lichess).hint_text("Lichess handle").desired_width(130.0));
-            ui.add(egui::TextEdit::singleline(&mut self.alias_new_chesscom).hint_text("Chess.com handle").desired_width(130.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_new_lichess)
+                    .hint_text("Lichess handle")
+                    .desired_width(130.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_new_chesscom)
+                    .hint_text("Chess.com handle")
+                    .desired_width(130.0),
+            );
             if ui.button("Save Alias").clicked() {
                 let canonical = self.alias_new_canonical.trim().to_string();
                 if canonical.is_empty() {
@@ -46879,16 +48624,17 @@ impl App {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    self.alias_book.upsert_entry(crate::aliases::PlayerAliasEntry {
-                        canonical_name: canonical.clone(),
-                        fide_id: (!self.alias_new_fide.trim().is_empty())
-                            .then(|| self.alias_new_fide.trim().to_string()),
-                        aliases,
-                        lichess: (!self.alias_new_lichess.trim().is_empty())
-                            .then(|| self.alias_new_lichess.trim().to_string()),
-                        chesscom: (!self.alias_new_chesscom.trim().is_empty())
-                            .then(|| self.alias_new_chesscom.trim().to_string()),
-                    });
+                    self.alias_book
+                        .upsert_entry(crate::aliases::PlayerAliasEntry {
+                            canonical_name: canonical.clone(),
+                            fide_id: (!self.alias_new_fide.trim().is_empty())
+                                .then(|| self.alias_new_fide.trim().to_string()),
+                            aliases,
+                            lichess: (!self.alias_new_lichess.trim().is_empty())
+                                .then(|| self.alias_new_lichess.trim().to_string()),
+                            chesscom: (!self.alias_new_chesscom.trim().is_empty())
+                                .then(|| self.alias_new_chesscom.trim().to_string()),
+                        });
                     match crate::aliases::save_alias_book(&self.alias_book) {
                         Ok(()) => {
                             self.alias_status = format!("Saved alias for {canonical}.");
@@ -46911,10 +48657,19 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&entry.canonical_name).small().strong());
                 if let Some(f) = &entry.fide_id {
-                    ui.label(RichText::new(format!("FIDE {f}")).small().monospace().weak());
+                    ui.label(
+                        RichText::new(format!("FIDE {f}"))
+                            .small()
+                            .monospace()
+                            .weak(),
+                    );
                 }
                 if !entry.aliases.is_empty() {
-                    ui.label(RichText::new(format!("[{}]", entry.aliases.join(", "))).small().weak());
+                    ui.label(
+                        RichText::new(format!("[{}]", entry.aliases.join(", ")))
+                            .small()
+                            .weak(),
+                    );
                 }
                 if let Some(l) = &entry.lichess {
                     ui.label(RichText::new(format!("Li:{l}")).small().monospace());
@@ -46961,10 +48716,8 @@ impl App {
                 self.active_drill_pos = Some(pos);
                 self.active_drill_awaiting_grade = false;
                 self.active_drill_hint_shown = false;
-                self.active_drill_feedback = format!(
-                    "{} to play — find the best move.",
-                    color_name(solver_color)
-                );
+                self.active_drill_feedback =
+                    format!("{} to play — find the best move.", color_name(solver_color));
                 self.orientation = solver_color;
                 self.selected = None;
                 self.targets.clear();
@@ -47055,7 +48808,8 @@ impl App {
                             owner: print_owner(),
                             date: print_date(),
                         };
-                        let slice: Vec<_> = self.drill_deck.cards.iter().take(12).cloned().collect();
+                        let slice: Vec<_> =
+                            self.drill_deck.cards.iter().take(12).cloned().collect();
                         self.print_export_worksheet = Some(crate::print::build_tactical_worksheet(
                             "My Tactical Drills Worksheet",
                             format!("{} card(s) selected from FSRS deck", slice.len()),
@@ -47079,12 +48833,17 @@ impl App {
                         .selected_text(self.drill_import_family.label())
                         .show_ui(ui, |ui| {
                             for fam in StructureFamily::ALL {
-                                ui.selectable_value(&mut self.drill_import_family, fam, fam.label());
+                                ui.selectable_value(
+                                    &mut self.drill_import_family,
+                                    fam,
+                                    fam.label(),
+                                );
                             }
                         });
                     if ui.small_button("+ Import Structure Plans").clicked() {
-                        let cards =
-                            crate::srs_drills::extract_drills_from_structure_plans(self.drill_import_family);
+                        let cards = crate::srs_drills::extract_drills_from_structure_plans(
+                            self.drill_import_family,
+                        );
                         let added = self.drill_deck.upsert_cards(cards);
                         let _ = crate::srs_drills::save_drill_deck(&self.drill_deck);
                         self.active_drill_feedback = format!(
@@ -47106,14 +48865,23 @@ impl App {
                 .show(ui, |ui| {
                     ui.label(RichText::new(&card.context_label).strong());
                     ui.label(
-                        RichText::new(format!("{} · reps {} · lapses {}", card.source.label(), card.reps, card.lapses))
-                            .small()
-                            .weak()
-                            .monospace(),
+                        RichText::new(format!(
+                            "{} · reps {} · lapses {}",
+                            card.source.label(),
+                            card.reps,
+                            card.lapses
+                        ))
+                        .small()
+                        .weak()
+                        .monospace(),
                     );
                     if !self.active_drill_feedback.is_empty() {
                         ui.add_space(3.0);
-                        ui.label(RichText::new(&self.active_drill_feedback).small().color(GOLD));
+                        ui.label(
+                            RichText::new(&self.active_drill_feedback)
+                                .small()
+                                .color(GOLD),
+                        );
                     }
                     if self.active_drill_hint_shown {
                         ui.label(
@@ -47131,7 +48899,8 @@ impl App {
                                 ("3 Good", RecallGrade::Good),
                                 ("4 Easy", RecallGrade::Easy),
                             ] {
-                                let days = crate::srs_drills::preview_fsrs_interval_days(&card, grade);
+                                let days =
+                                    crate::srs_drills::preview_fsrs_interval_days(&card, grade);
                                 let txt = if days == 0 {
                                     format!("{key_lbl} (today)")
                                 } else {
@@ -47239,12 +49008,20 @@ impl App {
     // C6. Live Wall, Standings & Watchlist Desktop Alerts
     // ---------------------------------------------------------------------
 
-    fn draw_mini_board_pos(&self, ui: &mut Ui, pos: &Chess, size: f32) -> egui::Response {
+    fn draw_mini_board_pos_ex(
+        &self,
+        ui: &mut Ui,
+        pos: &Chess,
+        last_move: Option<(Square, Square)>,
+        size: f32,
+    ) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
         let p = ui.painter_at(rect);
         let sq_sz = size / 8.0;
-        let light = Color32::from_rgb(0xC6, 0xCB, 0xD3);
-        let dark = Color32::from_rgb(0x4A, 0x55, 0x68);
+        let light = Color32::from_rgb(0xDF, 0xCF, 0xB8);
+        let dark = Color32::from_rgb(0x9E, 0x7B, 0x56);
+        let hl_light = Color32::from_rgb(0xE8, 0xC8, 0x72);
+        let hl_dark = Color32::from_rgb(0xB8, 0x94, 0x45);
         let board = pos.board();
         for rank_row in 0..8usize {
             for file_col in 0..8usize {
@@ -47260,7 +49037,15 @@ impl App {
                     ),
                     vec2(sq_sz, sq_sz),
                 );
-                p.rect_filled(sq_rect, 0.0, if (rank + file_col) % 2 == 1 { light } else { dark });
+                let is_light = (rank + file_col) % 2 == 1;
+                let is_last = last_move.is_some_and(|(from, to)| from == sq || to == sq);
+                let fill = match (is_light, is_last) {
+                    (true, true) => hl_light,
+                    (false, true) => hl_dark,
+                    (true, false) => light,
+                    (false, false) => dark,
+                };
+                p.rect_filled(sq_rect, 0.0, fill);
                 if let Some(piece) = board.piece_at(sq)
                     && let Some(tex) = self.textures.get(piece)
                 {
@@ -47277,9 +49062,414 @@ impl App {
         resp
     }
 
-    fn live_standings_ui(ui: &mut Ui, title: &str, games: &[Game], id_salt: &str) -> Option<String> {
+    fn render_live_wall_ui(
+        &self,
+        ui: &mut Ui,
+        games_h: f32,
+        open_entry: &mut Option<(crate::live::LiveGameEntry, bool)>,
+        track_player_toggle: &mut Option<String>,
+    ) {
+        let avail_w = ui.available_width().max(260.0);
+        let cols = self
+            .live_wall_cols
+            .unwrap_or_else(|| ((avail_w / 235.0).floor() as usize).clamp(2, 4));
+        let gap = 10.0;
+        let cell_w = ((avail_w - (cols as f32 - 1.0) * gap) / cols as f32).max(165.0);
+        let board_sz = (cell_w - 14.0).clamp(130.0, 240.0);
+        egui::ScrollArea::vertical()
+            .id_salt("live-wall-scroll")
+            .max_height(games_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.live_entries.is_empty() {
+                    ui.label(RichText::new("No live games loaded yet.").small().weak());
+                    return;
+                }
+                egui::Grid::new("live-wall-grid")
+                    .num_columns(cols)
+                    .spacing([gap, gap])
+                    .show(ui, |ui| {
+                        for (i, entry) in self.live_entries.iter().enumerate() {
+                            let display = self.live_preview_cache.get(&entry.id).unwrap_or(entry);
+                            let game_opt = display.game.as_ref().or(entry.game.as_ref());
+                            let (pos, last_move) = game_opt
+                                .and_then(|g| g.nodes.last())
+                                .map(|n| (n.pos.clone(), domain::last_move_squares(n)))
+                                .unwrap_or_default();
+                            let w_watched =
+                                self.live_watchlist.is_player_watched(&display.white.name);
+                            let b_watched =
+                                self.live_watchlist.is_player_watched(&display.black.name);
+                            let either_watched = w_watched || b_watched;
+                            let render_wall_strip =
+                                |ui: &mut Ui,
+                                 player: &crate::live::LivePlayerInfo,
+                                 board_no: Option<u32>,
+                                 status_fallback: Option<&str>| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if let Some(bn) = board_no {
+                                            ui.label(
+                                                RichText::new(format!("#{bn}"))
+                                                    .small()
+                                                    .monospace()
+                                                    .weak(),
+                                            );
+                                        }
+                                        if let Some(t) = player.title {
+                                            paint_gold_title_pill(ui, t.short());
+                                        }
+                                        if let Some(cc) = player
+                                            .country_code
+                                            .as_deref()
+                                            .and_then(country::normalize)
+                                        {
+                                            let (frect, _) = ui.allocate_exact_size(
+                                                vec2(13.0, 9.0),
+                                                Sense::hover(),
+                                            );
+                                            flags::paint_flag(&ui.painter_at(frect), cc, frect);
+                                        }
+                                        let display_name = player
+                                            .real_name
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or(player.name.as_str());
+                                        let clk_txt = player
+                                            .clock
+                                            .map(crate::live::format_live_clock)
+                                            .or_else(|| status_fallback.map(str::to_string));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if let Some(txt) = clk_txt
+                                                    && !txt.is_empty()
+                                                {
+                                                    ui.label(
+                                                        RichText::new(txt)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(if player.clock.is_some() {
+                                                                GOLD
+                                                            } else {
+                                                                MUTED
+                                                            }),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        let rating_txt = player
+                                                            .rating
+                                                            .map(|r| format!(" ({r})"))
+                                                            .unwrap_or_default();
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{display_name}{rating_txt}"
+                                                                ))
+                                                                .small()
+                                                                .strong(),
+                                                            )
+                                                            .truncate()
+                                                            .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                };
+
+                            let card_frame = egui::Frame::new()
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if either_watched { GOLD } else { BORDER },
+                                ))
+                                .corner_radius(6.0)
+                                .inner_margin(6.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(cell_w - 12.0);
+                                    ui.horizontal(|ui| {
+                                        let star_btn = ui
+                                            .small_button(if either_watched {
+                                                "★"
+                                            } else {
+                                                "☆"
+                                            })
+                                            .on_hover_text("Track White or Black player");
+                                        egui::Popup::menu(&star_btn).show(|ui| {
+                                            if ui
+                                                .button(if b_watched {
+                                                    format!("Untrack {}", display.black.name)
+                                                } else {
+                                                    format!("Track {}", display.black.name)
+                                                })
+                                                .clicked()
+                                            {
+                                                *track_player_toggle =
+                                                    Some(display.black.name.clone());
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(if w_watched {
+                                                    format!("Untrack {}", display.white.name)
+                                                } else {
+                                                    format!("Track {}", display.white.name)
+                                                })
+                                                .clicked()
+                                            {
+                                                *track_player_toggle =
+                                                    Some(display.white.name.clone());
+                                                ui.close();
+                                            }
+                                        });
+                                        ui.allocate_ui(
+                                            vec2((cell_w - 42.0).max(80.0), 18.0),
+                                            |ui| {
+                                                render_wall_strip(
+                                                    ui,
+                                                    &display.black,
+                                                    display.board_number,
+                                                    None,
+                                                );
+                                            },
+                                        );
+                                    });
+                                    let b_resp =
+                                        self.draw_mini_board_pos_ex(ui, &pos, last_move, board_sz);
+                                    if display.ongoing {
+                                        let dot_pos = pos2(
+                                            b_resp.rect.right() - 7.0,
+                                            b_resp.rect.top() + 7.0,
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_pos,
+                                            4.0,
+                                            Color32::from_rgb(0x4E, 0xB8, 0x6B),
+                                        );
+                                    }
+                                    if b_resp
+                                        .on_hover_text("Click to open live game on main board")
+                                        .clicked()
+                                    {
+                                        *open_entry = Some((display.clone(), true));
+                                    }
+                                    let status_fb = (!display.ongoing
+                                        && !display.status_text.is_empty())
+                                    .then_some(display.status_text.as_str());
+                                    render_wall_strip(ui, &display.white, None, status_fb);
+                                });
+                            card_frame.response.context_menu(|ui| {
+                                if ui
+                                    .button(if w_watched {
+                                        format!("Untrack White ({})", display.white.name)
+                                    } else {
+                                        format!("Track White ({})", display.white.name)
+                                    })
+                                    .clicked()
+                                {
+                                    *track_player_toggle = Some(display.white.name.clone());
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if b_watched {
+                                        format!("Untrack Black ({})", display.black.name)
+                                    } else {
+                                        format!("Track Black ({})", display.black.name)
+                                    })
+                                    .clicked()
+                                {
+                                    *track_player_toggle = Some(display.black.name.clone());
+                                    ui.close();
+                                }
+                            });
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn news_events_panel_contents(&mut self, ui: &mut Ui) {
+        let mut open_live_tab = false;
+        let mut open_twic_tab = false;
+        let mut refresh_news = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Chess News & Upcoming Tournaments").strong());
+            if ui
+                .add_enabled(!self.news_loading, egui::Button::new("Refresh News"))
+                .clicked()
+            {
+                refresh_news = true;
+            }
+            if ui.button("Live Broadcasts →").clicked() {
+                open_live_tab = true;
+            }
+            if ui.button("TWIC Archives →").clicked() {
+                open_twic_tab = true;
+            }
+            if self.news_loading {
+                ui.spinner();
+            }
+        });
+        ui.separator();
+        let avail_h = ui.available_height().max(260.0);
+        let split_w = ui.available_width().max(520.0);
+        let left_w = (split_w * 0.42).clamp(240.0, 420.0);
+        let right_w = (split_w - left_w - 18.0).max(260.0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(left_w, avail_h), Layout::top_down(Align::Min), |ui| {
+                ui.label(
+                    RichText::new("Live & Upcoming Tournaments")
+                        .strong()
+                        .color(GOLD),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("news-events-upcoming")
+                    .max_height((avail_h - 26.0).max(160.0))
+                    .show(ui, |ui| {
+                        let events: Vec<_> = self
+                            .live_broadcasts
+                            .iter()
+                            .filter(|b| !b.finished && !b.is_past)
+                            .take(20)
+                            .collect();
+                        if events.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No broadcasts loaded yet — open Live Broadcasts to refresh.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                        } else {
+                            for b in events {
+                                let badge = if b.ongoing {
+                                    "● LIVE"
+                                } else {
+                                    "⏱ Upcoming"
+                                };
+                                let when = crate::live::format_expected_start_local(
+                                    b.starts_at_ms,
+                                    b.starts_after_previous,
+                                    now_ms,
+                                );
+                                egui::Frame::new()
+                                    .fill(SURFACE)
+                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .corner_radius(5.0)
+                                    .inner_margin(6.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width((left_w - 18.0).max(180.0));
+                                        ui.label(
+                                            RichText::new(format!("{badge} · {}", b.tour_name))
+                                                .small()
+                                                .strong(),
+                                        );
+                                        if let Some(w) = when {
+                                            ui.label(RichText::new(w).small().weak());
+                                        }
+                                        if let Some(loc) =
+                                            b.location.as_deref().filter(|s| !s.is_empty())
+                                        {
+                                            ui.label(RichText::new(loc).small().weak());
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                vec2(right_w, avail_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.label(RichText::new("Latest Chess News").strong().color(GOLD));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("news-events-headlines")
+                        .max_height((avail_h - 26.0).max(160.0))
+                        .show(ui, |ui| {
+                            if self.news_items.is_empty() && !self.news_loading {
+                                ui.label(
+                                    RichText::new(
+                                        "No headlines loaded yet — click Refresh News above.",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                            for item in &self.news_items {
+                                let meta = match &item.published {
+                                    Some(d) => format!("{} · {d}", item.source),
+                                    None => item.source.clone(),
+                                };
+                                let resp = egui::Frame::new()
+                                    .fill(SURFACE)
+                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .corner_radius(5.0)
+                                    .inner_margin(6.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width((right_w - 20.0).max(180.0));
+                                        ui.label(RichText::new(meta).small().color(GOLD));
+                                        let link = ui.hyperlink_to(
+                                            RichText::new(&item.title).strong(),
+                                            &item.url,
+                                        );
+                                        if let Some(summary) = &item.summary {
+                                            link.on_hover_text(summary);
+                                        }
+                                    });
+                                let _ = resp;
+                                ui.add_space(4.0);
+                            }
+                            if !self.news_errors.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Feed warnings: {}",
+                                        self.news_errors.join(" · ")
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        });
+                },
+            );
+        });
+        if refresh_news {
+            self.fetch_chess_news();
+        }
+        if open_live_tab {
+            self.open_online_hub(OnlineHubTab::LiveBroadcasts);
+        }
+        if open_twic_tab {
+            self.open_online_hub(OnlineHubTab::Twic);
+        }
+    }
+
+    fn live_standings_ui(
+        ui: &mut Ui,
+        title: &str,
+        games: &[Game],
+        id_salt: &str,
+    ) -> Option<String> {
         if games.is_empty() {
-            ui.label(RichText::new("No games loaded for standings yet.").small().weak());
+            ui.label(
+                RichText::new("No games loaded for standings yet.")
+                    .small()
+                    .weak(),
+            );
             return None;
         }
         let mut clicked_player = None;
@@ -47301,7 +49491,10 @@ impl App {
                         for (rank, r) in rows.iter().enumerate() {
                             ui.label(RichText::new(format!("{}", rank + 1)).small().monospace());
                             if ui
-                                .add(egui::Button::new(RichText::new(&r.player).small()).frame(false))
+                                .add(
+                                    egui::Button::new(RichText::new(&r.player).small())
+                                        .frame(false),
+                                )
                                 .on_hover_text("Click to view player profile & Lichess statistics")
                                 .clicked()
                             {
@@ -47314,9 +49507,24 @@ impl App {
                                 .small()
                                 .monospace(),
                             );
-                            ui.label(RichText::new(format!("{:.1}", r.points)).small().monospace().strong());
-                            ui.label(RichText::new(format!("{:.1}", r.buchholz)).small().monospace().weak());
-                            ui.label(RichText::new(format!("{:.1}", r.sb)).small().monospace().weak());
+                            ui.label(
+                                RichText::new(format!("{:.1}", r.points))
+                                    .small()
+                                    .monospace()
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1}", r.buchholz))
+                                    .small()
+                                    .monospace()
+                                    .weak(),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1}", r.sb))
+                                    .small()
+                                    .monospace()
+                                    .weak(),
+                            );
                             ui.label(
                                 RichText::new(
                                     r.tpr.map(|t| t.to_string()).unwrap_or_else(|| "—".into()),
@@ -47404,8 +49612,12 @@ impl App {
             return;
         }
         let opts = EngineOptions {
-            threads: self.engine_threads.clamp(1, self.system_hardware.max_threads()),
-            hash_mb: self.engine_hash_mb.clamp(16, self.system_hardware.max_hash_mb()),
+            threads: self
+                .engine_threads
+                .clamp(1, self.system_hardware.max_threads()),
+            hash_mb: self
+                .engine_hash_mb
+                .clamp(16, self.system_hardware.max_hash_mb()),
             syzygy_path: (!self.syzygy_path.trim().is_empty())
                 .then(|| PathBuf::from(self.syzygy_path.trim())),
         };
@@ -47430,9 +49642,13 @@ impl App {
         self.batch_sweep_results.clear();
         self.batch_sweep_cancel = Some(cancel);
         self.batch_sweep_progress = Some((0, max_g, "Loading games…".to_string()));
-        self.batch_sweep_status = format!("Loading up to {max_g} game(s) for depth {} sweep…", cfg.depth);
+        self.batch_sweep_status = format!(
+            "Loading up to {max_g} game(s) for depth {} sweep…",
+            cfg.depth
+        );
         std::thread::spawn(move || {
-            let lib = active_lib.or_else(|| my_games_path.as_deref().and_then(|p| open_library(p).ok()));
+            let lib =
+                active_lib.or_else(|| my_games_path.as_deref().and_then(|p| open_library(p).ok()));
             let games: Vec<(usize, Game)> = lib
                 .map(|lib| {
                     (0..lib.len().min(max_g))
@@ -47479,7 +49695,10 @@ impl App {
                 Ok(crate::batch_sweep::BatchSweepMsg::GameDone(res)) => {
                     self.batch_sweep_results.push(res);
                 }
-                Ok(crate::batch_sweep::BatchSweepMsg::Finished { completed, cancelled }) => {
+                Ok(crate::batch_sweep::BatchSweepMsg::Finished {
+                    completed,
+                    cancelled,
+                }) => {
                     self.batch_sweep_status = if cancelled {
                         format!("Sweep cancelled after {completed} game(s).")
                     } else {
@@ -47529,8 +49748,16 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Scope:");
-                    ui.radio_value(&mut self.batch_sweep_scope, BatchSweepScope::ActiveDb, "Active DB");
-                    ui.radio_value(&mut self.batch_sweep_scope, BatchSweepScope::MyGames, "My Games");
+                    ui.radio_value(
+                        &mut self.batch_sweep_scope,
+                        BatchSweepScope::ActiveDb,
+                        "Active DB",
+                    );
+                    ui.radio_value(
+                        &mut self.batch_sweep_scope,
+                        BatchSweepScope::MyGames,
+                        "My Games",
+                    );
                     ui.separator();
                     ui.label("Depth:");
                     ui.add(egui::DragValue::new(&mut self.batch_sweep_depth).range(8..=18));
@@ -47551,8 +49778,11 @@ impl App {
                 if !self.batch_sweep_status.is_empty() {
                     ui.label(RichText::new(&self.batch_sweep_status).small().weak());
                 }
-                let total_drills: usize =
-                    self.batch_sweep_results.iter().map(|r| r.drills.len()).sum();
+                let total_drills: usize = self
+                    .batch_sweep_results
+                    .iter()
+                    .map(|r| r.drills.len())
+                    .sum();
                 if total_drills > 0 {
                     if ui
                         .button(format!("+ Send all {total_drills} blunder(s) to My Drills"))
@@ -47577,17 +49807,31 @@ impl App {
                                 for r in &self.batch_sweep_results {
                                     ui.label(RichText::new(&r.label).small());
                                     ui.label(
-                                        RichText::new(format!("{:.0}/{:.0}", r.white_acpl, r.black_acpl))
-                                            .small()
-                                            .monospace(),
+                                        RichText::new(format!(
+                                            "{:.0}/{:.0}",
+                                            r.white_acpl, r.black_acpl
+                                        ))
+                                        .small()
+                                        .monospace(),
                                     );
-                                    ui.label(RichText::new(format!("p{}", r.book_exit_ply)).small().monospace());
                                     ui.label(
-                                        RichText::new(format!("{} / {} / {}", r.inaccuracies, r.mistakes, r.blunders))
+                                        RichText::new(format!("p{}", r.book_exit_ply))
                                             .small()
                                             .monospace(),
                                     );
-                                    ui.label(RichText::new(r.drills.len().to_string()).small().monospace());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} / {} / {}",
+                                            r.inaccuracies, r.mistakes, r.blunders
+                                        ))
+                                        .small()
+                                        .monospace(),
+                                    );
+                                    ui.label(
+                                        RichText::new(r.drills.len().to_string())
+                                            .small()
+                                            .monospace(),
+                                    );
                                     ui.end_row();
                                 }
                             });
@@ -47638,6 +49882,7 @@ impl eframe::App for App {
         self.poll_my_games_sync();
         self.poll_my_games_import();
         self.poll_live_hub();
+        self.poll_chess_news();
         self.poll_index();
         self.poll_tree_index();
         self.poll_player_directory();
@@ -47925,10 +50170,16 @@ impl eframe::App for App {
                             bottom: make_badge(bottom_name, bottom_color),
                             show_clocks: false,
                         };
-                        let counter = format!(
-                            "Puzzle #{} · Rated {} · {state_lbl}",
-                            session.puzzle.id, session.puzzle.rating
-                        );
+                        let hide_rating = session.status == crate::puzzles::PuzzleStatus::Solving
+                            && !self.puzzle_stats.prefs.show_rating_while_solving;
+                        let counter = if hide_rating {
+                            format!("Puzzle #{} · {state_lbl}", session.puzzle.id)
+                        } else {
+                            format!(
+                                "Puzzle #{} · Rated {} · {state_lbl}",
+                                session.puzzle.id, session.puzzle.rating
+                            )
+                        };
                         (Some(meta), Some(counter), ori, Vec::new())
                     } else if let Some((game, disp_node, is_hover_overlay)) =
                         self.active_display_game_and_node()
@@ -48214,6 +50465,17 @@ impl eframe::App for App {
                     let top_champion = champions::champion(&meta.top.name, self.champion_lineage);
                     let bottom_champion =
                         champions::champion(&meta.bottom.name, self.champion_lineage);
+                    let mat_delta = self
+                        .show_material_counter
+                        .then(|| compute_material_delta(&meta.pos));
+                    let mat_for_color = |color: Color| -> Option<(&[crate::chess::Role], i32)> {
+                        let d = mat_delta.as_ref()?;
+                        let (extra, bal) = match color {
+                            Color::White => (d.white_extra.as_slice(), d.white_balance.max(0)),
+                            Color::Black => (d.black_extra.as_slice(), (-d.white_balance).max(0)),
+                        };
+                        (!extra.is_empty() || bal > 0).then_some((extra, bal))
+                    };
                     let top_action = player_strip(
                         ui,
                         side,
@@ -48223,6 +50485,8 @@ impl eframe::App for App {
                         self.photo_size,
                         top_champion,
                         None,
+                        mat_for_color(meta.top.color),
+                        Some(&self.textures),
                     );
                     ui.add_space(2.0);
                     let create_bord_state = || {
@@ -48289,6 +50553,8 @@ impl eframe::App for App {
                         self.photo_size,
                         bottom_champion,
                         move_counter_text.as_deref(),
+                        mat_for_color(meta.bottom.color),
+                        Some(&self.textures),
                     );
                     if top_action.photo_clicked {
                         self.photo_viewer = Some(meta.top.name.clone());
@@ -48410,6 +50676,82 @@ impl eframe::App for App {
                         )
                         .weak(),
                     );
+                    if self.show_news_on_launch {
+                        if !self.news_fetched_once && !self.news_loading {
+                            self.fetch_chess_news();
+                        }
+                        if self.live_broadcasts.is_empty() && self.live_rx.is_none() {
+                            self.fetch_live_entries();
+                        }
+                        ui.add_space(20.0);
+                        let card_w = (avail.x - 48.0).clamp(280.0, 620.0);
+                        let mut open_news_hub = false;
+                        let mut hide_news = false;
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(6.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.set_max_width(card_w);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Today in Chess").strong().color(GOLD));
+                                    if self.news_loading {
+                                        ui.spinner();
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Hide on launch").clicked() {
+                                            hide_news = true;
+                                        }
+                                        if ui.small_button("Open News & Events Hub").clicked() {
+                                            open_news_hub = true;
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                                let upcoming: Vec<_> = self
+                                    .live_broadcasts
+                                    .iter()
+                                    .filter(|b| !b.finished && !b.is_past)
+                                    .take(4)
+                                    .collect();
+                                if !upcoming.is_empty() {
+                                    ui.label(RichText::new("Tournaments").small().strong());
+                                    for b in upcoming {
+                                        let prefix = if b.ongoing { "● LIVE" } else { "⏱" };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{prefix} {}", b.tour_name))
+                                                    .small(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                                if !self.news_items.is_empty() {
+                                    ui.label(RichText::new("Headlines").small().strong());
+                                    for item in self.news_items.iter().take(5) {
+                                        ui.hyperlink_to(
+                                            RichText::new(format!(
+                                                "[{}] {}",
+                                                item.source, item.title
+                                            ))
+                                            .small(),
+                                            &item.url,
+                                        );
+                                    }
+                                }
+                            });
+                        if open_news_hub {
+                            self.open_online_hub(OnlineHubTab::NewsEvents);
+                        }
+                        if hide_news {
+                            self.show_news_on_launch = false;
+                            self.settings_show_news_on_launch = false;
+                            self.save_display_prefs();
+                        }
+                    }
                 }
             });
         });
@@ -48450,6 +50792,8 @@ impl eframe::App for App {
         self.pending_open_dialog(&ctx);
         self.in_place_save_dialog(&ctx);
         self.save_database_dialog(&ctx);
+        self.pending_leave_edited_game_dialog(&ctx);
+        self.pending_changes_dialog(&ctx);
         self.close_confirmation_dialog(&ctx);
         self.close_shelf_confirmation_dialog(&ctx);
         self.correspondence_download_dialog(&ctx);
@@ -48632,6 +50976,8 @@ fn player_strip(
     _photo_size: PhotoSize,
     champion: Option<&'static champions::Champion>,
     move_counter: Option<&str>,
+    material: Option<(&[crate::chess::Role], i32)>,
+    textures: Option<&PieceTextures>,
 ) -> PlayerStripAction {
     let avatar_px = 28.0;
     let height = 36.0;
@@ -48832,6 +51178,69 @@ fn player_strip(
             rect.center().y - counter_galley.size().y / 2.0,
         );
         painter.galley(counter_pos, counter_galley, MUTED);
+    }
+
+    if let Some((extra_roles, balance)) = material
+        && let Some(texs) = textures
+        && (!extra_roles.is_empty() || balance > 0)
+    {
+        let right_edge = if show_clock {
+            rect.right() - 102.0
+        } else {
+            rect.right() - 8.0
+        };
+        let bal_text = (balance > 0).then(|| format!("+{balance}"));
+        let bal_galley = bal_text
+            .as_ref()
+            .map(|t| painter.layout_no_wrap(t.clone(), FontId::monospace(11.5), TEXT));
+        let bal_w = bal_galley.as_ref().map_or(0.0, |g| g.size().x + 4.0);
+        let icon_sz = 15.0;
+        let mut icons_w = 0.0f32;
+        for (i, &role) in extra_roles.iter().enumerate() {
+            if i == 0 {
+                icons_w += icon_sz;
+            } else if extra_roles[i - 1] == role {
+                icons_w += 8.0;
+            } else {
+                icons_w += 13.0;
+            }
+        }
+        let total_w = icons_w + bal_w;
+        let min_x = if move_counter.is_some() {
+            rect.center().x + 56.0
+        } else {
+            (rect.left() + 180.0).min(right_edge - total_w)
+        };
+        let start_x = (right_edge - total_w).max(min_x);
+        if start_x + total_w <= right_edge + 2.0 {
+            let mut x = start_x;
+            let icon_y = rect.center().y - icon_sz * 0.5;
+            for (i, &role) in extra_roles.iter().enumerate() {
+                if i > 0 {
+                    x += if extra_roles[i - 1] == role {
+                        8.0
+                    } else {
+                        13.0
+                    };
+                }
+                let piece = crate::chess::Piece {
+                    color: player.color,
+                    role,
+                };
+                if let Some(tex) = texs.get(piece) {
+                    painter.image(
+                        tex.id(),
+                        Rect::from_min_size(pos2(x, icon_y), vec2(icon_sz, icon_sz)),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+            if let Some(g) = bal_galley {
+                let bx = start_x + icons_w + if icons_w > 0.0 { 3.0 } else { 0.0 };
+                painter.galley(pos2(bx, rect.center().y - g.size().y * 0.5), g, TEXT);
+            }
+        }
     }
 
     if show_clock {
@@ -50273,10 +52682,17 @@ fn compact_text_tag(
         if is_site && label.clicked() {
             let site = game.header("Site").unwrap_or("").trim();
             if !pgn_tag_is_empty(site) {
-                open_browser_url(ui.ctx(), &map_search_url(site));
+                let target = site_direct_url(site).unwrap_or_else(|| map_search_url(site));
+                open_browser_url(ui.ctx(), &target);
             }
         }
-        label.on_hover_text(if is_site {
+        let site_for_tip = is_site
+            .then(|| game.header("Site").unwrap_or("").trim())
+            .filter(|s| !pgn_tag_is_empty(s));
+        let site_is_url = site_for_tip.is_some_and(|s| site_direct_url(s).is_some());
+        label.on_hover_text(if is_site && site_is_url {
+            "Click to open this game link in your browser"
+        } else if is_site {
             "Click to search this venue on OpenStreetMap in your browser"
         } else {
             name
@@ -50300,12 +52716,19 @@ fn compact_text_tag(
             if is_site {
                 let site = value.trim();
                 let has_site = !pgn_tag_is_empty(site);
+                let direct_url = has_site.then(|| site_direct_url(site)).flatten();
+                let (icon, tip) = if direct_url.is_some() {
+                    ("🌐", "Open game link in your browser")
+                } else {
+                    ("🗺", "Search this venue on OpenStreetMap in your browser")
+                };
                 if ui
-                    .add_enabled(has_site, egui::Button::new("🗺").small())
-                    .on_hover_text("Search this venue on OpenStreetMap in your browser")
+                    .add_enabled(has_site, egui::Button::new(icon).small())
+                    .on_hover_text(tip)
                     .clicked()
                 {
-                    open_browser_url(ui.ctx(), &map_search_url(site));
+                    let target = direct_url.unwrap_or_else(|| map_search_url(site));
+                    open_browser_url(ui.ctx(), &target);
                 }
             }
         } else {
@@ -50709,6 +53132,74 @@ fn url_encode_query(text: &str) -> String {
         }
     }
     out
+}
+
+/// Extract `(raw_handle, Some(real_name))` from display labels formatted as
+/// `"DrNykterstein (Magnus Carlsen)"`. Ignores parenthetical ratings/titles/numbers.
+fn parse_online_display_name(display: &str) -> (String, Option<String>) {
+    let trimmed = display.trim();
+    if let Some(stripped) = trimmed.strip_suffix(')')
+        && let Some((handle, inner)) = stripped.rsplit_once(" (")
+    {
+        let handle = handle.trim();
+        let inner = inner.trim();
+        let looks_like_name = !handle.is_empty()
+            && !inner.is_empty()
+            && inner.chars().any(char::is_alphabetic)
+            && !inner
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'+' || b == b'-');
+        if looks_like_name {
+            return (handle.to_string(), Some(inner.to_string()));
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Detect whether a PGN `Site` value is a web URL or bare domain rather than a
+/// physical venue, returning the normalized URL to open directly in a browser.
+fn site_direct_url(site: &str) -> Option<String> {
+    let trimmed = site.trim();
+    if trimmed.is_empty() || trimmed == "?" || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    if lower.starts_with("www.") {
+        return Some(format!("https://{trimmed}"));
+    }
+    let host = lower.split(['/', '?', '#']).next().unwrap_or(&lower);
+    let (_, tld) = host.rsplit_once('.')?;
+    let is_web_tld = matches!(
+        tld,
+        "com"
+            | "org"
+            | "net"
+            | "io"
+            | "gg"
+            | "tv"
+            | "eu"
+            | "de"
+            | "fr"
+            | "uk"
+            | "ru"
+            | "ch"
+            | "nl"
+            | "es"
+            | "it"
+            | "pl"
+            | "chess"
+            | "app"
+            | "dev"
+            | "live"
+            | "club"
+    );
+    if is_web_tld && !host.starts_with('.') {
+        return Some(format!("https://{trimmed}"));
+    }
+    None
 }
 
 /// Search URL for the PGN `Site` tag. OpenStreetMap needs no API key and keeps
@@ -52695,6 +55186,58 @@ fn paint_peak_crown_icon(ui: &mut Ui) {
     }
 }
 
+fn paint_games_icon(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let box_rect = rect.shrink(1.5);
+        let half = box_rect.width() * 0.5;
+        let light = Color32::from_rgb(0x9A, 0xA3, 0xB2);
+        let dark = Color32::from_rgb(0x3A, 0x41, 0x4D);
+        p.rect_filled(
+            Rect::from_min_size(box_rect.min, vec2(half, half)),
+            0.0,
+            light,
+        );
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(box_rect.min.x + half, box_rect.min.y),
+                vec2(half, half),
+            ),
+            0.0,
+            dark,
+        );
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(box_rect.min.x, box_rect.min.y + half),
+                vec2(half, half),
+            ),
+            0.0,
+            dark,
+        );
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(box_rect.min.x + half, box_rect.min.y + half),
+                vec2(half, half),
+            ),
+            0.0,
+            light,
+        );
+        p.rect_stroke(box_rect, 1.0, Stroke::new(0.8, BORDER), StrokeKind::Outside);
+    }
+}
+
+fn paint_score_icon(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let c = rect.center();
+        let tint = GOLD;
+        p.circle_stroke(c, 4.4, Stroke::new(1.1, tint));
+        p.circle_filled(c, 1.6, tint);
+    }
+}
+
 fn moves_label(n: usize) -> String {
     if n == 1 {
         "1 move".to_string()
@@ -53488,7 +56031,10 @@ fn game_row(
             visuals.weak_text_color()
         };
         painter.text(
-            pos2(rect.left() + if split_grip { 9.0 } else { 3.5 }, rect.center().y),
+            pos2(
+                rect.left() + if split_grip { 9.0 } else { 3.5 },
+                rect.center().y,
+            ),
             Align2::CENTER_CENTER,
             "⋮",
             FontId::proportional(if split_grip { 15.0 } else { 11.0 }),
@@ -56170,8 +58716,8 @@ fn filter_positional_target_candidates(
 
     for fam in StructureFamily::ALL {
         for &preset in fam.presets() {
-            let override_name = search::find_custom_override(custom_presets, preset)
-                .map(|ov| ov.name.clone());
+            let override_name =
+                search::find_custom_override(custom_presets, preset).map(|ov| ov.name.clone());
             let display_label = override_name.as_deref().unwrap_or_else(|| preset.label());
             let hay_label = fold_search_text(display_label);
             let hay_full = fold_search_text(&format!(
@@ -57016,7 +59562,18 @@ mod tests {
                 tc_note: Some("Time control: 45' + 30\"".to_string()),
                 color: Color::White,
             };
-            let _ = player_strip(ui, 480.0, &par_badge, true, None, PhotoSize::Small, None, None);
+            let _ = player_strip(
+                ui,
+                480.0,
+                &par_badge,
+                true,
+                None,
+                PhotoSize::Small,
+                None,
+                None,
+                None,
+                None,
+            );
         });
         for shape in output.shapes {
             if let egui::Shape::Text(t) = shape.shape {
@@ -57377,6 +59934,8 @@ mod tests {
             active_puzzle: None,
             puzzle_queue: VecDeque::new(),
             puzzle_theme: crate::puzzles::PuzzleTheme::default(),
+            puzzle_settings_open: false,
+            puzzle_streak: crate::puzzles::PuzzleStreakRun::default(),
             puzzle_rx: None,
             puzzle_loading: false,
             puzzle_status: String::new(),
@@ -57541,6 +60100,17 @@ mod tests {
             show_nav_buttons: false,
             touch_mode: TouchMode::Auto,
             touch_detected: false,
+            touch_hardware_detected: false,
+            confirm_leave_edited_game: false,
+            pending_leave_edited_game: None,
+            pending_changes_dialog_open: false,
+            show_material_counter: true,
+            show_news_on_launch: false,
+            news_items: Vec::new(),
+            news_errors: Vec::new(),
+            news_loading: false,
+            news_fetched_once: false,
+            news_rx: None,
             board_draw_mode: None,
             show_pgn_tags: true,
             header_card_expanded: true,
@@ -57609,6 +60179,15 @@ mod tests {
             live_player_stats_rx: None,
             live_player_stats_cache: HashMap::new(),
             live_last_refresh: None,
+            live_list_last_refresh: None,
+            live_list_silent_refresh: false,
+            live_wall_hide_sidebar: false,
+            live_wall_cols: None,
+            live_tracked_input: String::new(),
+            live_tracked_matches: Vec::new(),
+            live_tracked_poll_rx: None,
+            live_tracked_last_poll: None,
+            live_tracked_expanded: false,
             live_avatar_cache: HashMap::new(),
             live_avatar_rx: None,
             live_avatar_tx: mpsc::channel().0,
@@ -57927,6 +60506,9 @@ mod tests {
             settings_hover_preview_delay_ms: 500,
             settings_show_nav_buttons: false,
             settings_touch_mode: TouchMode::Auto,
+            settings_confirm_leave_edited_game: false,
+            settings_show_material_counter: true,
+            settings_show_news_on_launch: false,
             settings_show_player_photos: true,
             settings_show_empty_pgn_tags: false,
             settings_online_reference: false,
@@ -61519,7 +64101,10 @@ mod tests {
             match_exact_builtin_target("carlsbad custom override", &custom),
             Some(StructurePreset::CarlsbadAny)
         );
-        assert_eq!(match_exact_builtin_target("My Sicilian Bind", &custom), None);
+        assert_eq!(
+            match_exact_builtin_target("My Sicilian Bind", &custom),
+            None
+        );
     }
 
     #[test]
@@ -61881,6 +64466,8 @@ mod tests {
                 PhotoSize::Small,
                 None,
                 Some("move 14 / 35"),
+                None,
+                None,
             );
             assert!(!action.photo_clicked);
             assert!(!action.name_clicked);
@@ -61906,7 +64493,18 @@ mod tests {
                 tc_note: None,
                 color: Color::White,
             };
-            let _ = player_strip(ui, 560.0, &badge, true, None, PhotoSize::Small, None, None);
+            let _ = player_strip(
+                ui,
+                560.0,
+                &badge,
+                true,
+                None,
+                PhotoSize::Small,
+                None,
+                None,
+                None,
+                None,
+            );
             strip_rect = ui.min_rect();
         });
         output.textures_delta.clear();
@@ -63346,7 +65944,10 @@ mod tests {
         app.apply_medal_toggle_to_slots(&[slot], MedalMenuAction::Toggle(db_medals::BEST_GAME));
         let cur = app.current.as_ref().unwrap();
         assert_eq!(cur.mainline_len(), 1);
-        assert_eq!(db_medals::from_game(cur) & db_medals::BEST_GAME, db_medals::BEST_GAME);
+        assert_eq!(
+            db_medals::from_game(cur) & db_medals::BEST_GAME,
+            db_medals::BEST_GAME
+        );
     }
 
     #[test]
@@ -63430,5 +66031,155 @@ mod tests {
         assert!(app.status.contains("read-only"));
 
         let _ = std::fs::remove_file(&mega_path);
+    }
+
+    #[test]
+    fn site_direct_url_distinguishes_websites_from_physical_venues() {
+        assert_eq!(
+            site_direct_url("https://lichess.org/abcd1234").as_deref(),
+            Some("https://lichess.org/abcd1234")
+        );
+        assert_eq!(
+            site_direct_url("lichess.org/abcd1234").as_deref(),
+            Some("https://lichess.org/abcd1234")
+        );
+        assert_eq!(
+            site_direct_url("www.chess.com/game/live/123").as_deref(),
+            Some("https://www.chess.com/game/live/123")
+        );
+        assert_eq!(
+            site_direct_url("Chess.com").as_deref(),
+            Some("https://Chess.com")
+        );
+        assert_eq!(site_direct_url("Café de la Paix"), None);
+        assert_eq!(site_direct_url("Wijk aan Zee NED"), None);
+        assert_eq!(site_direct_url("St. Louis & Co."), None);
+        assert_eq!(site_direct_url("?"), None);
+    }
+
+    #[test]
+    fn parse_online_display_name_and_wiki_lookup_extract_real_name() {
+        assert_eq!(
+            parse_online_display_name("DrNykterstein (Magnus Carlsen)"),
+            (
+                "DrNykterstein".to_string(),
+                Some("Magnus Carlsen".to_string())
+            )
+        );
+        assert_eq!(
+            parse_online_display_name("Carlsen (2850)"),
+            ("Carlsen (2850)".to_string(), None)
+        );
+        let mut app = test_app();
+        let p_idx = app.players.ensure_player("DrNykterstein (Magnus Carlsen)");
+        let summary = app.players.get(p_idx).unwrap().clone();
+        assert_eq!(app.wiki_lookup_name(&summary), "Magnus Carlsen");
+    }
+
+    #[test]
+    fn compute_material_delta_handles_balanced_and_imbalanced_positions() {
+        let start = Chess::default();
+        let d0 = compute_material_delta(&start);
+        assert!(d0.white_extra.is_empty());
+        assert!(d0.black_extra.is_empty());
+        assert_eq!(d0.white_balance, 0);
+
+        // White Q vs Black R+B+P (9 vs 9 => equal balance, surplus icons on both sides)
+        let q_vs_rbp: Chess = "4k3/8/8/8/8/8/rbp5/3QK3 w - - 0 1"
+            .parse::<crate::chess::Fen>()
+            .unwrap()
+            .into_position(crate::chess::CastlingMode::Standard)
+            .unwrap();
+        let d1 = compute_material_delta(&q_vs_rbp);
+        assert_eq!(d1.white_extra, vec![crate::chess::Role::Queen]);
+        assert_eq!(
+            d1.black_extra,
+            vec![
+                crate::chess::Role::Rook,
+                crate::chess::Role::Bishop,
+                crate::chess::Role::Pawn
+            ]
+        );
+        assert_eq!(d1.white_balance, 0);
+
+        // White up a knight (+3)
+        let n_up: Chess = "4k3/8/8/8/8/8/8/3NK3 w - - 0 1"
+            .parse::<crate::chess::Fen>()
+            .unwrap()
+            .into_position(crate::chess::CastlingMode::Standard)
+            .unwrap();
+        let d2 = compute_material_delta(&n_up);
+        assert_eq!(d2.white_extra, vec![crate::chess::Role::Knight]);
+        assert!(d2.black_extra.is_empty());
+        assert_eq!(d2.white_balance, 3);
+    }
+
+    #[test]
+    fn eval_bar_ignores_db_aggregate_winrate_before_real_eval() {
+        let mut app = test_app();
+        let temp_pgn =
+            std::env::temp_dir().join(format!("brett-no-dbagg-{}.pgn", std::process::id()));
+        let mut pgn_text = String::new();
+        for i in 0..8 {
+            pgn_text.push_str(&format!(
+                "[Event \"T{i}\"]\n[White \"W{i}\"]\n[Black \"B{i}\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n"
+            ));
+        }
+        std::fs::write(&temp_pgn, pgn_text).unwrap();
+        let idx = position::PositionIndex::build_cached(
+            &temp_pgn,
+            position::BuildOptions::default(),
+            |_| {},
+        )
+        .unwrap();
+        app.index = Some(idx);
+        app.goto(0);
+        app.cloud = None;
+        app.bar_cloud_cache.clear();
+        app.cached_analyses.clear();
+        assert!(
+            app.current_board_eval().is_none(),
+            "opening DB aggregate must not fabricate a +1 eval bar jump"
+        );
+        let _ = std::fs::remove_file(&temp_pgn);
+    }
+
+    #[test]
+    fn opening_live_game_switches_to_moves_and_pauses_active_puzzle() {
+        let mut app = test_app();
+        let pgn = b"[Event \"Lichess Puzzle\"]\n\n1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 *";
+        let g = domain::parse_pgn(pgn).unwrap().remove(0);
+        let pdata = crate::puzzles::PuzzleData {
+            id: "testp".to_string(),
+            rating: 1500,
+            plays: 10,
+            themes: vec!["mateIn1".to_string()],
+            solution_uci: vec!["h5f7".to_string()],
+            start_pos: g.nodes.last().unwrap().pos.clone(),
+            start_fen: "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4"
+                .to_string(),
+            setup_last_move: None,
+            solver_color: Color::White,
+            source_game_id: None,
+            white_label: "W".to_string(),
+            black_label: "B".to_string(),
+        };
+        app.start_puzzle_session(pdata);
+        assert_eq!(app.right_tab, RightTab::Puzzles);
+        assert!(app.puzzle_engine_locked());
+
+        let live_game =
+            domain::parse_pgn(b"[Event \"Live TV\"]\n[White \"A\"]\n[Black \"B\"]\n\n1. d4 d5 *")
+                .unwrap()
+                .remove(0);
+        app.load_ephemeral_live_game(live_game, 2);
+        assert_eq!(app.right_tab, RightTab::Moves);
+        assert!(!app.puzzle_engine_locked());
+        assert!(
+            app.active_puzzle
+                .as_ref()
+                .is_some_and(|p| p.status == crate::puzzles::PuzzleStatus::Solving),
+            "active puzzle should remain paused for resuming later"
+        );
     }
 }

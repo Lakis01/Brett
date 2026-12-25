@@ -30,6 +30,7 @@ pub mod league_import;
 pub mod library;
 pub mod live;
 pub mod my_games;
+pub mod news;
 pub mod online;
 pub mod pgn;
 pub mod photos;

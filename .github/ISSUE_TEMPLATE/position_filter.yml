@@ -9,7 +9,7 @@ body:
 
         **How to export & share your filter:**
         1. Open **Game → Position search… → Board Pattern** and craft your pattern using pieces, `Empty`/`Any` brushes, and `AND` / `OR` / `NONE` clauses.
-        2. Click **Copy JSON** (to paste it below) or **Export JSON…** (to save a `.json` file and drag-and-drop it below).
+        2. For **one filter**, click **Copy JSON** (paste below) or **Export JSON…**. For **multiple saved filters**, click **Export .zip bundle…** under **Custom Presets** and drag-and-drop the `.zip` archive directly onto the field below (GitHub accepts both `.json` and `.zip` up to 25 MB).
         3. Add a brief note on what structure/edge cases your filter targets.
   - type: input
     id: structure_name

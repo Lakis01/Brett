@@ -701,7 +701,8 @@ impl ReviewState {
             if is_bound && has_exact_mpv {
                 return;
             }
-            if (mpv == 1 && (!is_bound || self.last_info.as_ref().is_none_or(|e| e.bound.is_some())))
+            if (mpv == 1
+                && (!is_bound || self.last_info.as_ref().is_none_or(|e| e.bound.is_some())))
                 || self.last_info.is_none()
             {
                 self.last_info = Some(info.clone());
@@ -764,8 +765,7 @@ impl ReviewState {
             (best != "(none)").then(|| best.to_string())
         };
         if let (Some(s1), Some(s2)) = (shallow_pv1.as_ref(), shallow_pv2.as_ref()) {
-            let shallow_best_matches =
-                !s1.pv.is_empty() && s1.pv.first() == best_uci.as_ref();
+            let shallow_best_matches = !s1.pv.is_empty() && s1.pv.first() == best_uci.as_ref();
             let shallow_lead = match (s1.score, s2.score) {
                 (Some(sc1), Some(sc2)) => {
                     let sw1 =
@@ -1681,6 +1681,17 @@ fn classify_time_tag(
 
 /// Summarize a player's clock pacing across their clocked games (no engine needed).
 pub fn summarize_player_clocks(games: &[Game], player_key: &str) -> Option<PlayerClockSummary> {
+    summarize_player_clocks_matching(games, |raw| {
+        crate::players::player_key(raw).as_deref() == Some(player_key)
+    })
+}
+
+/// Summarize a player's clock pacing across games matched by `matches_player`
+/// (supports merged player aliases and linked online handles).
+pub fn summarize_player_clocks_matching<F: Fn(&str) -> bool>(
+    games: &[Game],
+    matches_player: F,
+) -> Option<PlayerClockSummary> {
     let mut clocked_games = 0usize;
     let mut trouble_games = 0usize;
     let mut pct_10 = Vec::new();
@@ -1689,9 +1700,9 @@ pub fn summarize_player_clocks(games: &[Game], player_key: &str) -> Option<Playe
     let mut pct_40 = Vec::new();
     let mut exit_moves: Vec<(u32, f64)> = Vec::new();
 
-    for game in games.iter().take(250) {
-        let is_white = crate::players::player_key(game.white()).as_deref() == Some(player_key);
-        let is_black = crate::players::player_key(game.black()).as_deref() == Some(player_key);
+    for game in games {
+        let is_white = matches_player(game.white());
+        let is_black = matches_player(game.black());
         if !is_white && !is_black {
             continue;
         }
@@ -2311,7 +2322,13 @@ mod tests {
             ReviewKey::new(&other[0], config, 0, "/usr/bin/stockfish", options.clone())
         );
         assert_eq!(
-            ReviewKey::new(game, config, usize::MAX, "/usr/bin/stockfish", options.clone()),
+            ReviewKey::new(
+                game,
+                config,
+                usize::MAX,
+                "/usr/bin/stockfish",
+                options.clone()
+            ),
             ReviewKey::new(
                 game,
                 config,
@@ -2541,6 +2558,23 @@ mod tests {
         let summary = summarize_player_clocks(&games, "carlsen magnus").unwrap();
         assert_eq!(summary.clocked_games, 1);
         assert_eq!(summary.prep_exit_move.map(|(m, _)| m), Some(4));
+
+        let unclocked = crate::domain::parse_pgn(
+            b"[White \"Doe, John\"][Black \"Opponent\"][Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 1-0",
+        )
+        .unwrap()
+        .remove(0);
+        let online_clocked = crate::domain::parse_pgn(
+            br#"[White "JohnOnline"][Black "Rival"][TimeControl "180+2"]
+1. e4 {[%clk 0:03:00]} e5 {[%clk 0:03:00]} 2. Nf3 {[%clk 0:02:58]} Nc6 {[%clk 0:02:58]} 3. Bb5 {[%clk 0:02:55]} a6 {[%clk 0:02:55]} 4. Ba4 {[%clk 0:02:50]} Nf6 {[%clk 0:02:50]} *"#,
+        )
+        .unwrap()
+        .remove(0);
+        let alias_summary = summarize_player_clocks_matching(&[unclocked, online_clocked], |raw| {
+            raw.eq_ignore_ascii_case("Doe, John") || raw.eq_ignore_ascii_case("JohnOnline")
+        })
+        .expect("alias clock summary");
+        assert_eq!(alias_summary.clocked_games, 1);
     }
 
     #[test]

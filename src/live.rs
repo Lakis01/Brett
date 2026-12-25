@@ -423,7 +423,8 @@ fn parse_hm_or_unit_secs(text: &str, default_unit: TimeUnit) -> Option<(u64, Tim
         {
             let mins = leading_u64(after_h).map_or(0, |(m, _)| m);
             return Some((
-                v1.saturating_mul(3600).saturating_add(mins.saturating_mul(60)),
+                v1.saturating_mul(3600)
+                    .saturating_add(mins.saturating_mul(60)),
                 TimeUnit::Minutes,
             ));
         }
@@ -651,7 +652,11 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
     // - "45 min + 30 sec / move"
     // - "2700+30"
     // - "90 + 30"
-    let parts: Vec<&str> = tc.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = tc
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         return None;
     }
@@ -675,8 +680,8 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
         let has_short_m = lower.bytes().any(|b| b == b'm')
             && !lower.contains("move")
             && leading_u64(part).is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Minutes);
-        let has_short_s = leading_u64(part)
-            .is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Seconds);
+        let has_short_s =
+            leading_u64(part).is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Seconds);
 
         if let Some((left, right)) = part.split_once('/') {
             let left_t = left.trim();
@@ -1007,6 +1012,17 @@ pub fn apply_live_metadata_to_game(game: &mut Game, entry: &LiveGameEntry) {
     }
     if !entry.url.is_empty() && game.header("Site").unwrap_or("").trim().is_empty() {
         game.set_header("Site", entry.url.clone());
+    }
+    if is_missing_pgn_date(game.header("Date")) {
+        if let Some(utc) = game
+            .header("UTCDate")
+            .filter(|d| !is_missing_pgn_date(Some(d)))
+            .map(str::to_string)
+        {
+            game.set_header("Date", utc);
+        } else {
+            game.set_header("Date", current_utc_pgn_date());
+        }
     }
     // Ensure final mainline node carries the latest known clock if PGN omitted `[%clk]`
     let (w_clk, b_clk) = extract_latest_clocks(game);
@@ -1590,10 +1606,15 @@ pub fn format_expected_start_with_offset(
             let hours = delta_secs / 3600;
             let minutes = delta_secs % 3600 / 60;
             let prefix = if day_diff == 1 { "Tomorrow " } else { "" };
-            Some(format!("Starts {prefix}{hh_mm} {tz} (in {hours}h {minutes}m)"))
+            Some(format!(
+                "Starts {prefix}{hh_mm} {tz} (in {hours}h {minutes}m)"
+            ))
         } else if delta_secs >= 60 {
             let prefix = if day_diff == 1 { "Tomorrow " } else { "" };
-            Some(format!("Starts {prefix}{hh_mm} {tz} (in {}m)", delta_secs / 60))
+            Some(format!(
+                "Starts {prefix}{hh_mm} {tz} (in {}m)",
+                delta_secs / 60
+            ))
         } else if delta_secs > -3600 {
             Some(format!("Starts shortly ({hh_mm} {tz})"))
         } else {
@@ -1632,7 +1653,9 @@ pub fn format_expected_start_compact_with_offset(
                 month_short_name(month)
             ))
         } else {
-            Some(format!("{year:04}-{month:02}-{date:02} {hour:02}:{minute:02}"))
+            Some(format!(
+                "{year:04}-{month:02}-{date:02} {hour:02}:{minute:02}"
+            ))
         }
     } else if starts_after_previous {
         Some("after prev".to_string())
@@ -2140,7 +2163,9 @@ pub fn fetch_lichess_broadcast_round_games(
         let overlays = parse_broadcast_round_clock_overlay(&meta);
         apply_broadcast_round_overlays(&mut entries, &overlays);
         let tour_tc = parse_broadcast_round_tour_tc(&meta);
-        let tour_tc_struct = tour_tc.as_deref().and_then(|tc| parse_time_control(tc, true));
+        let tour_tc_struct = tour_tc
+            .as_deref()
+            .and_then(|tc| parse_time_control(tc, true));
         let tour_parsed = tour_tc_struct
             .as_ref()
             .and_then(|tc| tc.initial_centis().map(|i| (i, tc.increment_centis())));
@@ -2283,6 +2308,38 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
     out
 }
 
+/// Convert UTC Unix epoch milliseconds to PGN `YYYY.MM.DD`.
+#[must_use]
+pub fn pgn_date_from_epoch_ms(ms: i64) -> Option<String> {
+    if ms < 0 {
+        return None;
+    }
+    let (_, y, m, d, _, _) = offset_parts(ms, 0);
+    if !(1900..=2100).contains(&y) {
+        return None;
+    }
+    Some(format!("{y:04}.{m:02}.{d:02}"))
+}
+
+/// Current UTC date formatted as PGN `YYYY.MM.DD`.
+#[must_use]
+pub fn current_utc_pgn_date() -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    pgn_date_from_epoch_ms(now_ms).unwrap_or_else(|| "????.??.??".to_string())
+}
+
+/// Returns `true` when a PGN `Date` header is absent, blank, or contains `?` wildcards.
+#[must_use]
+pub fn is_missing_pgn_date(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") | Some("?") => true,
+        Some(s) => s.contains('?'),
+    }
+}
+
 /// Parse Lichess JSON game payload (`/game/export/{id}?pgnInJson=true&clocks=true`
 /// or `/api/user/{u}/current-game?pgnInJson=true&clocks=true`).
 pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
@@ -2299,6 +2356,19 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
         .into_iter()
         .next()
         .context("empty Lichess game PGN")?;
+    if is_missing_pgn_date(game.header("Date")) {
+        let resolved_date = game
+            .header("UTCDate")
+            .filter(|d| !is_missing_pgn_date(Some(d)))
+            .map(str::to_string)
+            .or_else(|| {
+                v.get("createdAt")
+                    .and_then(Value::as_i64)
+                    .and_then(pgn_date_from_epoch_ms)
+            })
+            .unwrap_or_else(current_utc_pgn_date);
+        game.set_header("Date", resolved_date);
+    }
     let ongoing = v
         .get("status")
         .and_then(Value::as_str)
@@ -2684,9 +2754,15 @@ pub fn stream_lichess_game(
         (Some(init), inc) => format!("{}+{}", init / 100, inc / 100),
         _ => speed.clone(),
     };
+    let stream_date = header_val
+        .get("createdAt")
+        .and_then(Value::as_i64)
+        .and_then(pgn_date_from_epoch_ms)
+        .unwrap_or_else(current_utc_pgn_date);
     let mut headers = vec![
         ("Event".to_string(), format!("Lichess {speed}")),
         ("Site".to_string(), format!("https://lichess.org/{gid}")),
+        ("Date".to_string(), stream_date),
         ("White".to_string(), white.name.clone()),
         ("Black".to_string(), black.name.clone()),
         ("Result".to_string(), "*".to_string()),
@@ -2728,8 +2804,7 @@ pub fn stream_lichess_game(
                 && let Ok(parsed) = fen.into_position(castling_mode)
             {
                 if is_chess960
-                    || !fen_str
-                        .starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -")
+                    || !fen_str.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -")
                 {
                     headers.push(("SetUp".to_string(), "1".to_string()));
                     headers.push(("FEN".to_string(), fen_str.to_string()));
@@ -3386,7 +3461,14 @@ impl LiveWatchlist {
     #[must_use]
     pub fn is_player_watched(&self, name: &str) -> bool {
         let needle = name.trim();
-        !needle.is_empty() && self.players.iter().any(|p| p.eq_ignore_ascii_case(needle))
+        if needle.is_empty() {
+            return false;
+        }
+        let needle_key = crate::players::player_key(needle);
+        self.players.iter().any(|p| {
+            p.eq_ignore_ascii_case(needle)
+                || (needle_key.is_some() && crate::players::player_key(p) == needle_key)
+        })
     }
 
     pub fn toggle_player(&mut self, name: &str) -> bool {
@@ -3394,7 +3476,11 @@ impl LiveWatchlist {
         if trimmed.is_empty() {
             return false;
         }
-        if let Some(pos) = self.players.iter().position(|p| p.eq_ignore_ascii_case(trimmed)) {
+        let needle_key = crate::players::player_key(trimmed);
+        if let Some(pos) = self.players.iter().position(|p| {
+            p.eq_ignore_ascii_case(trimmed)
+                || (needle_key.is_some() && crate::players::player_key(p) == needle_key)
+        }) {
             self.players.remove(pos);
             false
         } else {
@@ -3598,8 +3684,16 @@ fn percent_encode_path_segment(s: &str) -> String {
             out.push('%');
             let hi = b >> 4;
             let lo = b & 0x0f;
-            out.push(char::from_digit(u32::from(hi), 16).unwrap_or('0').to_ascii_uppercase());
-            out.push(char::from_digit(u32::from(lo), 16).unwrap_or('0').to_ascii_uppercase());
+            out.push(
+                char::from_digit(u32::from(hi), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit(u32::from(lo), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
         }
     }
     out
@@ -3639,10 +3733,7 @@ pub fn parse_lichess_broadcast_player_stats(
         .and_then(Value::as_str)
         .and_then(titles::normalize);
     let rating = v.get("rating").and_then(Value::as_u64).map(|r| r as u32);
-    let fide_id = v
-        .get("fideId")
-        .and_then(Value::as_u64)
-        .filter(|&id| id > 0);
+    let fide_id = v.get("fideId").and_then(Value::as_u64).filter(|&id| id > 0);
     let fed = v
         .get("fed")
         .and_then(Value::as_str)
@@ -3695,7 +3786,11 @@ pub fn parse_lichess_broadcast_player_stats(
         .map(|arr| {
             arr.iter()
                 .filter_map(|tb| {
-                    let code = tb.get("extendedCode").and_then(Value::as_str)?.trim().to_string();
+                    let code = tb
+                        .get("extendedCode")
+                        .and_then(Value::as_str)?
+                        .trim()
+                        .to_string();
                     let description = tb
                         .get("description")
                         .and_then(Value::as_str)
@@ -3730,10 +3825,8 @@ pub fn parse_lichess_broadcast_player_stats(
                         .get("title")
                         .and_then(Value::as_str)
                         .and_then(titles::normalize);
-                    let opponent_rating = opp
-                        .get("rating")
-                        .and_then(Value::as_u64)
-                        .map(|r| r as u32);
+                    let opponent_rating =
+                        opp.get("rating").and_then(Value::as_u64).map(|r| r as u32);
                     let opponent_fide_id = opp
                         .get("fideId")
                         .and_then(Value::as_u64)
@@ -3852,7 +3945,8 @@ pub fn fetch_lichess_broadcast_player_stats(
         ename.eq_ignore_ascii_case(clean_name)
             || (needle_key.is_some() && crate::players::player_key(ename) == needle_key)
     });
-    let item = matched.with_context(|| format!("Player '{clean_name}' not found in broadcast {tid}"))?;
+    let item =
+        matched.with_context(|| format!("Player '{clean_name}' not found in broadcast {tid}"))?;
     let exact_id = item
         .get("fideId")
         .and_then(Value::as_u64)
@@ -3983,6 +4077,178 @@ pub fn fetch_lichess_user_stats(username: &str) -> Result<LiveLichessUserStats> 
     );
     let val = get_json(&url, None)?;
     parse_lichess_user_stats(&val)
+}
+
+/// A live game detected for a tracked player across supported servers
+/// (Lichess Broadcasts, Lichess online games, or Chess.com live).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedLiveMatch {
+    pub player_name: String,
+    pub source: LiveSource,
+    pub game_id: String,
+    pub label: String,
+    pub url: String,
+    pub round_id: Option<String>,
+    pub tour_name: Option<String>,
+}
+
+/// Check Lichess `/api/users/status?ids=...&withGameIds=true` in one request.
+/// Returns `(username, playing_game_id)` for handles currently playing online.
+pub fn fetch_lichess_users_playing_status(handles: &[String]) -> Result<Vec<(String, String)>> {
+    let clean: Vec<String> = handles
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty() && !h.contains(' ') && h.len() <= 30)
+        .take(100)
+        .map(str::to_string)
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "https://lichess.org/api/users/status?ids={}&withGameIds=true",
+        clean.join(",")
+    );
+    let val = get_json(&url, None)?;
+    Ok(parse_lichess_users_playing_status(&val))
+}
+
+#[must_use]
+pub fn parse_lichess_users_playing_status(val: &Value) -> Vec<(String, String)> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(gid) = item
+            .get("playingId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(name) = item
+            .get("name")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        out.push((name.to_string(), gid.to_string()));
+    }
+    out
+}
+
+/// Poll Lichess (broadcasts + user status) first, then Chess.com live as fallback,
+/// to find currently live games for tracked players.
+#[must_use]
+pub fn check_tracked_players_live(
+    watchlist: &LiveWatchlist,
+    broadcasts: &[LiveBroadcastSummary],
+    token: Option<&str>,
+) -> Vec<TrackedLiveMatch> {
+    if watchlist.players.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<TrackedLiveMatch> = Vec::new();
+    let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Lichess Broadcasts (top 6 ongoing tours)
+    for bc in broadcasts.iter().filter(|b| b.ongoing).take(6) {
+        let Ok(games) = fetch_lichess_broadcast_round_games(&bc.round_id, &bc.tour_name, token)
+        else {
+            continue;
+        };
+        for g in games {
+            if !g.ongoing {
+                continue;
+            }
+            for pname in [&g.white.name, &g.black.name] {
+                if watchlist.is_player_watched(pname) {
+                    let pkey = crate::players::player_key(pname)
+                        .unwrap_or_else(|| pname.to_ascii_lowercase());
+                    if matched_keys.insert(pkey) {
+                        matches.push(TrackedLiveMatch {
+                            player_name: pname.clone(),
+                            source: LiveSource::LichessBroadcast,
+                            game_id: g.id.clone(),
+                            label: format!(
+                                "{} vs {} ({})",
+                                g.white.name, g.black.name, bc.tour_name
+                            ),
+                            url: g.url.clone(),
+                            round_id: Some(bc.round_id.clone()),
+                            tour_name: Some(bc.tour_name.clone()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Lichess user handles (preferred over Chess.com)
+    let handles: Vec<String> = watchlist
+        .players
+        .iter()
+        .filter(|p| {
+            !p.contains(' ')
+                && !p.contains(',')
+                && !matched_keys.contains(
+                    &crate::players::player_key(p).unwrap_or_else(|| p.to_ascii_lowercase()),
+                )
+        })
+        .cloned()
+        .collect();
+    if let Ok(playing) = fetch_lichess_users_playing_status(&handles) {
+        for (uname, gid) in playing {
+            let pkey =
+                crate::players::player_key(&uname).unwrap_or_else(|| uname.to_ascii_lowercase());
+            if matched_keys.insert(pkey) {
+                matches.push(TrackedLiveMatch {
+                    player_name: uname.clone(),
+                    source: LiveSource::LichessServer,
+                    game_id: gid.clone(),
+                    label: format!("{uname} playing live on Lichess"),
+                    url: format!("https://lichess.org/{gid}"),
+                    round_id: None,
+                    tour_name: None,
+                });
+            }
+        }
+    }
+
+    // 3. Chess.com live streamers fallback (only for players not already matched on Lichess)
+    let any_remaining = watchlist.players.iter().any(|p| {
+        let k = crate::players::player_key(p).unwrap_or_else(|| p.to_ascii_lowercase());
+        !matched_keys.contains(&k)
+    });
+    if any_remaining && let Ok(cc_games) = fetch_chesscom_live_games(None) {
+        for g in cc_games {
+            if !g.ongoing {
+                continue;
+            }
+            for pname in [&g.white.name, &g.black.name] {
+                if watchlist.is_player_watched(pname) {
+                    let pkey = crate::players::player_key(pname)
+                        .unwrap_or_else(|| pname.to_ascii_lowercase());
+                    if matched_keys.insert(pkey) {
+                        matches.push(TrackedLiveMatch {
+                            player_name: pname.clone(),
+                            source: LiveSource::ChessComLive,
+                            game_id: g.id.clone(),
+                            label: format!("{} vs {} (Chess.com)", g.white.name, g.black.name),
+                            url: g.url.clone(),
+                            round_id: None,
+                            tour_name: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    matches
 }
 
 /// Send a native Linux desktop notification (best-effort via `notify-send`).
@@ -4319,17 +4585,18 @@ mod tests {
 
         // Minimal synthetic TZif v2 payload: v1 empty (1 type UTC+0), v2 with 1 transition -> CET (+3600)
         let mut buf = Vec::new();
-        let write_header = |out: &mut Vec<u8>, version: u8, timecnt: u32, typecnt: u32, charcnt: u32| {
-            out.extend_from_slice(b"TZif");
-            out.push(version);
-            out.extend_from_slice(&[0u8; 15]);
-            out.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
-            out.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
-            out.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
-            out.extend_from_slice(&timecnt.to_be_bytes());
-            out.extend_from_slice(&typecnt.to_be_bytes());
-            out.extend_from_slice(&charcnt.to_be_bytes());
-        };
+        let write_header =
+            |out: &mut Vec<u8>, version: u8, timecnt: u32, typecnt: u32, charcnt: u32| {
+                out.extend_from_slice(b"TZif");
+                out.push(version);
+                out.extend_from_slice(&[0u8; 15]);
+                out.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
+                out.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
+                out.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+                out.extend_from_slice(&timecnt.to_be_bytes());
+                out.extend_from_slice(&typecnt.to_be_bytes());
+                out.extend_from_slice(&charcnt.to_be_bytes());
+            };
         // v1 block: 0 transitions, 1 ttinfo ("UTC\0")
         write_header(&mut buf, b'2', 0, 1, 4);
         buf.extend_from_slice(&0i32.to_be_bytes()); // utoff=0
@@ -4352,7 +4619,10 @@ mod tests {
         buf.extend_from_slice(b"UTC\0CET\0");
 
         assert_eq!(parse_tzif_offset(&buf, 500), Some((0, "UTC".to_string())));
-        assert_eq!(parse_tzif_offset(&buf, 1500), Some((3600, "CET".to_string())));
+        assert_eq!(
+            parse_tzif_offset(&buf, 1500),
+            Some((3600, "CET".to_string()))
+        );
     }
 
     #[test]
@@ -4564,7 +4834,11 @@ mod tests {
                 "40/90' + 30' + 30\"",
             ),
             ("40/5400+30:1800+30", false, "40/90' + 30' + 30\""),
-            ("40/5400:20/1800:900+30", false, "40/90' + 20/30' + 15' + 30\""),
+            (
+                "40/5400:20/1800:900+30",
+                false,
+                "40/90' + 20/30' + 15' + 30\"",
+            ),
             (
                 "40 moves in 90 min f.b. 30 minutes with 30 seconds added per move",
                 true,
@@ -4587,8 +4861,14 @@ mod tests {
             );
         }
 
-        assert_eq!(parse_broadcast_tc_centis("90' + 30\""), Some((540_000, Some(3_000))));
-        assert_eq!(parse_broadcast_tc_centis("90' + 30''"), Some((540_000, Some(3_000))));
+        assert_eq!(
+            parse_broadcast_tc_centis("90' + 30\""),
+            Some((540_000, Some(3_000)))
+        );
+        assert_eq!(
+            parse_broadcast_tc_centis("90' + 30''"),
+            Some((540_000, Some(3_000)))
+        );
 
         let two_stage = parse_time_control("40/5400:20/1800:900+30", false).unwrap();
         assert_eq!(two_stage.next_bonus_after_move(28), Some((40, 1800)));
@@ -4713,9 +4993,7 @@ mod tests {
             Some("kbyPaSJT".to_string())
         );
         assert_eq!(
-            extract_broadcast_tour_id_from_url(
-                "https://lichess.org/broadcast/foo/game-1/1E4rrn8z"
-            ),
+            extract_broadcast_tour_id_from_url("https://lichess.org/broadcast/foo/game-1/1E4rrn8z"),
             None
         );
     }
@@ -4733,9 +5011,21 @@ mod tests {
         assert_eq!(parsed, wl);
 
         let now_ms = 1_700_000_000_000i64;
-        assert!(upcoming_round_notification_due(Some(now_ms + 300_000), now_ms, 600));
-        assert!(!upcoming_round_notification_due(Some(now_ms + 900_000), now_ms, 600));
-        assert!(!upcoming_round_notification_due(Some(now_ms - 5_000), now_ms, 600));
+        assert!(upcoming_round_notification_due(
+            Some(now_ms + 300_000),
+            now_ms,
+            600
+        ));
+        assert!(!upcoming_round_notification_due(
+            Some(now_ms + 900_000),
+            now_ms,
+            600
+        ));
+        assert!(!upcoming_round_notification_due(
+            Some(now_ms - 5_000),
+            now_ms,
+            600
+        ));
         assert!(!upcoming_round_notification_due(None, now_ms, 600));
     }
 
@@ -4748,5 +5038,61 @@ mod tests {
 
         assert_eq!(format_time_control_display("3+2", true), "3' + 2\"");
         assert_eq!(format_time_control_display("180+2", false), "3' + 2\"");
+    }
+
+    #[test]
+    fn populates_live_lichess_date_from_created_at_utc_date_or_today() {
+        assert_eq!(
+            pgn_date_from_epoch_ms(1_797_933_600_000),
+            Some("2026.12.22".to_string())
+        );
+        assert!(is_missing_pgn_date(None));
+        assert!(is_missing_pgn_date(Some("????.??.??")));
+        assert!(!is_missing_pgn_date(Some("2026.12.22")));
+
+        let j_created = json!({
+            "id": "abc123",
+            "status": "started",
+            "speed": "blitz",
+            "createdAt": 1_797_933_600_000i64,
+            "players": {
+                "white": {"user": {"name": "Alice"}, "rating": 2000},
+                "black": {"user": {"name": "Bob"}, "rating": 1950}
+            },
+            "pgn": "[Event \"Rated Blitz\"]\n\n1. e4 e5 *"
+        });
+        let entry = parse_lichess_game_json(&j_created).unwrap();
+        assert_eq!(entry.game.as_ref().unwrap().date(), "2026.12.22");
+
+        let j_utc = json!({
+            "id": "def456",
+            "status": "started",
+            "speed": "rapid",
+            "players": {
+                "white": {"user": {"name": "Alice"}, "rating": 2000},
+                "black": {"user": {"name": "Bob"}, "rating": 1950}
+            },
+            "pgn": "[UTCDate \"2026.12.20\"]\n[Date \"????.??.??\"]\n\n1. d4 d5 *"
+        });
+        let entry_utc = parse_lichess_game_json(&j_utc).unwrap();
+        assert_eq!(entry_utc.game.as_ref().unwrap().date(), "2026.12.20");
+    }
+
+    #[test]
+    fn watchlist_matches_reordered_player_keys_and_parses_lichess_status() {
+        let mut wl = LiveWatchlist::default();
+        assert!(wl.toggle_player("Carlsen, Magnus"));
+        assert!(wl.is_player_watched("Magnus Carlsen"));
+        assert!(wl.is_player_watched("carlsen, magnus"));
+
+        let status = json!([
+            {"id": "drnykterstein", "name": "DrNykterstein", "online": true, "playingId": "xyz789"},
+            {"id": "hikaru", "name": "Hikaru", "online": true}
+        ]);
+        let playing = parse_lichess_users_playing_status(&status);
+        assert_eq!(
+            playing,
+            vec![("DrNykterstein".to_string(), "xyz789".to_string())]
+        );
     }
 }

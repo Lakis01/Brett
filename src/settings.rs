@@ -1579,6 +1579,12 @@ pub struct DisplayPrefs {
     pub show_nav_buttons: bool,
     /// Touch / 2-in-1 UI enhancements mode (`auto`, `on`, or `off`).
     pub touch_mode: TouchMode,
+    /// Ask before explicitly navigating away from an edited game (`select_slot` / live open).
+    pub confirm_leave_edited_game: bool,
+    /// Show net material counter in the board player strips.
+    pub show_material_counter: bool,
+    /// Show a compact News & Upcoming Tournaments card on empty launch.
+    pub show_news_on_launch: bool,
     /// Show the editable PGN-tags card above the move list.
     pub show_pgn_tags: bool,
     /// Expand the very-top game header card above the move list.
@@ -1675,6 +1681,9 @@ impl Default for DisplayPrefs {
             champion_lineage: ChampionLineage::default(),
             show_nav_buttons: false,
             touch_mode: TouchMode::default(),
+            confirm_leave_edited_game: false,
+            show_material_counter: true,
+            show_news_on_launch: false,
             show_pgn_tags: true,
             header_card_expanded: true,
             pgn_tags_card_expanded: true,
@@ -1878,6 +1887,18 @@ impl DisplayPrefs {
             .and_then(Value::as_str)
             .map(TouchMode::from_config)
             .unwrap_or_default();
+        let confirm_leave_edited_game = value
+            .get("confirm_leave_edited_game")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let show_material_counter = value
+            .get("show_material_counter")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let show_news_on_launch = value
+            .get("show_news_on_launch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let show_pgn_tags = value
             .get("show_pgn_tags")
             .and_then(Value::as_bool)
@@ -2089,6 +2110,9 @@ impl DisplayPrefs {
             champion_lineage,
             show_nav_buttons,
             touch_mode,
+            confirm_leave_edited_game,
+            show_material_counter,
+            show_news_on_launch,
             show_pgn_tags,
             header_card_expanded,
             pgn_tags_card_expanded,
@@ -2217,6 +2241,18 @@ impl DisplayPrefs {
         map.insert(
             "touch_mode".to_string(),
             json!(self.touch_mode.config_value()),
+        );
+        map.insert(
+            "confirm_leave_edited_game".to_string(),
+            json!(self.confirm_leave_edited_game),
+        );
+        map.insert(
+            "show_material_counter".to_string(),
+            json!(self.show_material_counter),
+        );
+        map.insert(
+            "show_news_on_launch".to_string(),
+            json!(self.show_news_on_launch),
         );
         map.insert("show_pgn_tags".to_string(), json!(self.show_pgn_tags));
         map.insert(
@@ -2788,6 +2824,105 @@ impl SettingsBundle {
     }
 }
 
+/// Detect whether the host has an integrated or external touchscreen digitizer.
+///
+/// On Linux this parses `/proc/bus/input/devices` for `INPUT_PROP_DIRECT` plus
+/// multitouch position axes (ignoring touchpads and pens). On Windows it queries
+/// `GetSystemMetrics(SM_DIGITIZER)`.
+#[must_use]
+pub fn detect_hardware_touchscreen() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/bus/input/devices")
+            .ok()
+            .is_some_and(|text| parse_proc_bus_input_has_touchscreen(&text))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const SM_DIGITIZER: i32 = 94;
+        const NID_INTEGRATED_TOUCH: i32 = 0x01;
+        const NID_EXTERNAL_TOUCH: i32 = 0x02;
+        const NID_READY: i32 = 0x80;
+        unsafe extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+        }
+        // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query with no pointer arguments.
+        let flags = unsafe { GetSystemMetrics(SM_DIGITIZER) };
+        (flags & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH)) != 0 && (flags & NID_READY) != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn bitmap_has_bit(hex_words: &str, bit: u32) -> bool {
+    let words: Vec<&str> = hex_words.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    let word_bits = 64u32;
+    let word_idx_from_end = (bit / word_bits) as usize;
+    let bit_in_word = bit % word_bits;
+    if word_idx_from_end >= words.len() {
+        return false;
+    }
+    let word_str = words[words.len() - 1 - word_idx_from_end];
+    u64::from_str_radix(word_str, 16)
+        .ok()
+        .is_some_and(|v| (v & (1u64 << bit_in_word)) != 0)
+}
+
+/// Pure parser for Linux `/proc/bus/input/devices` checking for a direct
+/// touchscreen device (`INPUT_PROP_DIRECT` + `ABS_MT_POSITION_X/Y`, or direct
+/// `ABS_X/Y` non-pen touch device).
+#[must_use]
+pub fn parse_proc_bus_input_has_touchscreen(text: &str) -> bool {
+    let mut name = String::new();
+    let mut prop = String::new();
+    let mut abs = String::new();
+    let check = |name: &str, prop: &str, abs: &str| -> bool {
+        if prop.is_empty() || abs.is_empty() {
+            return false;
+        }
+        // INPUT_PROP_DIRECT = bit 1 (0x2); excludes indirect touchpads (PROP=5 = POINTER | BUTTONPAD).
+        let is_direct = bitmap_has_bit(prop, 1);
+        if !is_direct {
+            return false;
+        }
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name.contains("pen")
+            || lower_name.contains("stylus")
+            || lower_name.contains("eraser")
+        {
+            return false;
+        }
+        // ABS_MT_POSITION_X = 53, ABS_MT_POSITION_Y = 54
+        let has_mt_pos = bitmap_has_bit(abs, 53) && bitmap_has_bit(abs, 54);
+        let has_xy = bitmap_has_bit(abs, 0) && bitmap_has_bit(abs, 1);
+        has_mt_pos || (has_xy && lower_name.contains("touch"))
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if check(&name, &prop, &abs) {
+                return true;
+            }
+            name.clear();
+            prop.clear();
+            abs.clear();
+        } else if let Some(rest) = t.strip_prefix("N: Name=") {
+            name = rest.trim_matches('"').to_string();
+        } else if let Some(rest) = t.strip_prefix("B: PROP=") {
+            prop = rest.to_string();
+        } else if let Some(rest) = t.strip_prefix("B: ABS=") {
+            abs = rest.to_string();
+        }
+    }
+    check(&name, &prop, &abs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3042,6 +3177,9 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             champion_lineage: ChampionLineage::Classical,
             show_nav_buttons: true,
             touch_mode: TouchMode::On,
+            confirm_leave_edited_game: true,
+            show_material_counter: false,
+            show_news_on_launch: true,
             show_pgn_tags: false,
             header_card_expanded: false,
             pgn_tags_card_expanded: false,
@@ -3111,6 +3249,9 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
         assert!(DisplayPrefs::default().show_player_photos);
         assert!(!DisplayPrefs::default().show_nav_buttons);
         assert_eq!(DisplayPrefs::default().touch_mode, TouchMode::Auto);
+        assert!(!DisplayPrefs::default().confirm_leave_edited_game);
+        assert!(DisplayPrefs::default().show_material_counter);
+        assert!(!DisplayPrefs::default().show_news_on_launch);
         assert_eq!(
             DisplayPrefs::from_json(r#"{"touch_mode":"on"}"#).touch_mode,
             TouchMode::On
@@ -3408,5 +3549,31 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             SettingsBundle::from_json(r#"{"version":1,"display":{"show_clocks":false}}"#).unwrap();
         assert_eq!(legacy.leagues, LeaguePrefs::default());
         assert!(!legacy.display.show_clocks);
+    }
+
+    #[test]
+    fn detects_hardware_touchscreen_from_proc_bus_input_devices() {
+        let sample = r#"
+I: Bus=0018 Vendor=04f3 Product=31ec Version=0100
+N: Name="ELAN07AF:00 04F3:31EC Touchpad"
+B: PROP=5
+B: ABS=2e0800000000003
+
+I: Bus=0003 Vendor=046d Product=4074 Version=0111
+N: Name="Logitech G305"
+B: PROP=0
+B: ABS=100000000
+
+I: Bus=0018 Vendor=056a Product=4a28 Version=0100
+N: Name="Wacom HID 4A28 Pen"
+B: PROP=2
+B: ABS=1000d000003
+"#;
+        assert!(!parse_proc_bus_input_has_touchscreen(sample));
+
+        let with_touch = format!(
+            "{sample}\nI: Bus=0018 Vendor=056a Product=4a28 Version=0100\nN: Name=\"Wacom HID 4A28 Finger\"\nB: PROP=2\nB: ABS=260800000000003\n"
+        );
+        assert!(parse_proc_bus_input_has_touchscreen(&with_touch));
     }
 }

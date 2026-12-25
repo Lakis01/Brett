@@ -130,8 +130,8 @@ Brett's built-in **position search filters** and **strategic plan illustrations*
 
 1. Open **Game → Position search… → Board Pattern** (or click **Tune in Pattern Editor →** on an existing preset in **Plans & Structures**).
 2. Paint your piece/empty/`Any` constraints, add `OR` / `AND` / `NONE` clauses, and test against your database.
-3. Click **Copy JSON** or **Export JSON…** (or **Export all…** under **Custom Presets**).
-4. Submit your exported JSON via the [Share handcrafted position search filter](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) issue form (or open a Pull Request).
+3. Click **Copy JSON** / **Export JSON…** for a single filter, or **Export .zip bundle…** (recommended for multiple saved filters) / **Export all…** under **Custom Presets**.
+4. Submit your exported `.zip` bundle or `.json` via the [Share handcrafted position search filter](https://github.com/Lakis01/Brett/issues/new?template=position_filter.yml) issue form (drag & drop directly into the form — GitHub accepts both `.json` and `.zip`), or open a Pull Request.
 
 Brett also persists saved custom presets locally in:
 

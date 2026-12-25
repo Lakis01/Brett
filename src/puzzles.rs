@@ -121,6 +121,165 @@ impl PuzzleTheme {
     }
 }
 
+/// Relative difficulty offset requested from Lichess (`easiest`..`hardest`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PuzzleDifficultyOffset {
+    Easiest,
+    Easier,
+    #[default]
+    Normal,
+    Harder,
+    Hardest,
+}
+
+impl PuzzleDifficultyOffset {
+    pub const ALL: [Self; 5] = [
+        Self::Easiest,
+        Self::Easier,
+        Self::Normal,
+        Self::Harder,
+        Self::Hardest,
+    ];
+
+    #[must_use]
+    pub const fn rating_delta(self) -> i32 {
+        match self {
+            Self::Easiest => -600,
+            Self::Easier => -300,
+            Self::Normal => 0,
+            Self::Harder => 300,
+            Self::Hardest => 600,
+        }
+    }
+
+    #[must_use]
+    pub const fn api_value(self) -> &'static str {
+        match self {
+            Self::Easiest => "easiest",
+            Self::Easier => "easier",
+            Self::Normal => "normal",
+            Self::Harder => "harder",
+            Self::Hardest => "hardest",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Easiest => "Easiest (−600)",
+            Self::Easier => "Easier (−300)",
+            Self::Normal => "Normal (±0)",
+            Self::Harder => "Harder (+300)",
+            Self::Hardest => "Hardest (+600)",
+        }
+    }
+
+    #[must_use]
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "easiest" => Self::Easiest,
+            "easier" => Self::Easier,
+            "harder" => Self::Harder,
+            "hardest" => Self::Hardest,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// User-configurable Lichess-style puzzle preferences persisted inside `puzzles.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PuzzlePrefs {
+    pub pause_on_wrong: bool,
+    pub jump_to_next_on_solve: bool,
+    pub show_rating_while_solving: bool,
+    pub rated: bool,
+    pub difficulty_offset: PuzzleDifficultyOffset,
+    pub local_puzzle_csv_path: Option<PathBuf>,
+}
+
+impl Default for PuzzlePrefs {
+    fn default() -> Self {
+        Self {
+            pause_on_wrong: true,
+            jump_to_next_on_solve: false,
+            show_rating_while_solving: true,
+            rated: true,
+            difficulty_offset: PuzzleDifficultyOffset::Normal,
+            local_puzzle_csv_path: None,
+        }
+    }
+}
+
+/// Map a target puzzle rating onto Lichess's 5 relative difficulty bands.
+#[must_use]
+pub fn lichess_difficulty_for_target_rating(target: i32) -> &'static str {
+    if target < 1050 {
+        "easiest"
+    } else if target < 1350 {
+        "easier"
+    } else if target < 1650 {
+        "normal"
+    } else if target < 1950 {
+        "harder"
+    } else {
+        "hardest"
+    }
+}
+
+/// Escalating target rating for Puzzle Streak mode (`score` = solved so far).
+#[must_use]
+pub fn streak_target_rating(score: u32) -> i32 {
+    (800 + (score as i32).saturating_mul(90)).min(2600)
+}
+
+/// State of an in-progress or finished Puzzle Streak run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PuzzleStreakRun {
+    pub active: bool,
+    pub score: u32,
+    pub skip_used: bool,
+    pub failed: bool,
+    pub history: Vec<(String, i32, bool)>,
+}
+
+impl PuzzleStreakRun {
+    #[must_use]
+    pub fn start_new() -> Self {
+        Self {
+            active: true,
+            score: 0,
+            skip_used: false,
+            failed: false,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn record_solved(&mut self, puzzle_id: &str, rating: i32) {
+        if !self.active || self.failed {
+            return;
+        }
+        self.score = self.score.saturating_add(1);
+        self.history.push((puzzle_id.to_string(), rating, true));
+    }
+
+    pub fn record_failed(&mut self, puzzle_id: &str, rating: i32) {
+        if !self.active {
+            return;
+        }
+        self.failed = true;
+        self.active = false;
+        self.history.push((puzzle_id.to_string(), rating, false));
+    }
+
+    pub fn use_skip(&mut self) -> bool {
+        if !self.active || self.skip_used || self.failed {
+            return false;
+        }
+        self.skip_used = true;
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PuzzleData {
     pub id: String,
@@ -163,6 +322,8 @@ pub struct ActivePuzzleSession {
     pub assisted: bool,
     pub rating_applied: bool,
     pub rating_delta: Option<i32>,
+    pub missed_once: bool,
+    pub wrong_attempt_san: Option<String>,
     pub move_history_san: Vec<String>,
     pub feedback: String,
 }
@@ -184,12 +345,22 @@ impl ActivePuzzleSession {
             assisted: false,
             rating_applied: false,
             rating_delta: None,
+            missed_once: false,
+            wrong_attempt_san: None,
             move_history_san: Vec::new(),
             feedback: prompt.to_string(),
         }
     }
 
     pub fn try_solver_move(&mut self, mv: Move) -> PuzzleMoveOutcome {
+        self.try_solver_move_with_pause(mv, false)
+    }
+
+    pub fn try_solver_move_with_pause(
+        &mut self,
+        mv: Move,
+        pause_on_wrong: bool,
+    ) -> PuzzleMoveOutcome {
         if self.status != PuzzleStatus::Solving {
             return PuzzleMoveOutcome::Ignored;
         }
@@ -206,10 +377,18 @@ impl ActivePuzzleSession {
         // Accept either the canonical Lichess solution move OR any immediate checkmate.
         let is_correct = played_uci == expected_uci || next_pos.is_checkmate();
         if !is_correct {
-            self.status = PuzzleStatus::Failed;
-            self.feedback = format!("{san} is not the strongest move.");
+            self.missed_once = true;
+            self.wrong_attempt_san = Some(san.clone());
+            if pause_on_wrong {
+                self.feedback =
+                    format!("{san} is not the best move — try again or Reveal solution.");
+            } else {
+                self.status = PuzzleStatus::Failed;
+                self.feedback = format!("{san} is not the strongest move.");
+            }
             return PuzzleMoveOutcome::Wrong;
         }
+        self.wrong_attempt_san = None;
 
         self.current_pos = next_pos;
         self.last_move = mv.from().map(|from| (from, mv.to()));
@@ -316,6 +495,8 @@ pub struct PuzzleStats {
     pub failed: u32,
     pub streak: u32,
     pub best_streak: u32,
+    pub best_streak_run: u32,
+    pub prefs: PuzzlePrefs,
     pub solved_ids: Vec<String>,
 }
 
@@ -327,6 +508,8 @@ impl Default for PuzzleStats {
             failed: 0,
             streak: 0,
             best_streak: 0,
+            best_streak_run: 0,
+            prefs: PuzzlePrefs::default(),
             solved_ids: Vec::new(),
         }
     }
@@ -368,6 +551,40 @@ impl PuzzleStats {
             .get("best_streak")
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
+        let best_streak_run = value
+            .get("best_streak_run")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let prefs_val = value.get("prefs").unwrap_or(&Value::Null);
+        let prefs = PuzzlePrefs {
+            pause_on_wrong: prefs_val
+                .get("pause_on_wrong")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            jump_to_next_on_solve: prefs_val
+                .get("jump_to_next_on_solve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            show_rating_while_solving: prefs_val
+                .get("show_rating_while_solving")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            rated: prefs_val
+                .get("rated")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            difficulty_offset: prefs_val
+                .get("difficulty_offset")
+                .and_then(Value::as_str)
+                .map(PuzzleDifficultyOffset::from_config)
+                .unwrap_or_default(),
+            local_puzzle_csv_path: prefs_val
+                .get("local_puzzle_csv_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        };
         let solved_ids = value
             .get("solved_ids")
             .and_then(Value::as_array)
@@ -384,6 +601,8 @@ impl PuzzleStats {
             failed,
             streak,
             best_streak: best_streak.max(streak),
+            best_streak_run,
+            prefs,
             solved_ids,
         }
     }
@@ -396,6 +615,15 @@ impl PuzzleStats {
             "failed": self.failed,
             "streak": self.streak,
             "best_streak": self.best_streak,
+            "best_streak_run": self.best_streak_run,
+            "prefs": {
+                "pause_on_wrong": self.prefs.pause_on_wrong,
+                "jump_to_next_on_solve": self.prefs.jump_to_next_on_solve,
+                "show_rating_while_solving": self.prefs.show_rating_while_solving,
+                "rated": self.prefs.rated,
+                "difficulty_offset": self.prefs.difficulty_offset.api_value(),
+                "local_puzzle_csv_path": self.prefs.local_puzzle_csv_path.as_ref().map(|p| p.display().to_string()),
+            },
             "solved_ids": self.solved_ids,
         }))
         .unwrap_or_default()
@@ -495,6 +723,152 @@ pub fn fetch_puzzle_batch(theme: PuzzleTheme, nb: usize) -> Result<Vec<PuzzleDat
     );
     let val = get_json(&url)?;
     parse_puzzle_batch_value(&val)
+}
+
+/// Fetch a batch of puzzles adaptively targeted around `target_rating`,
+/// using Lichess's unauthenticated `difficulty=` band and sorting closest first.
+pub fn fetch_puzzle_batch_adaptive(
+    theme: PuzzleTheme,
+    nb: usize,
+    target_rating: i32,
+    exclude_ids: &[String],
+) -> Result<Vec<PuzzleData>> {
+    let count = nb.clamp(1, 20);
+    let diff = lichess_difficulty_for_target_rating(target_rating);
+    let url = format!(
+        "https://lichess.org/api/puzzle/batch/{}?nb={count}&difficulty={diff}",
+        theme.api_angle()
+    );
+    let val = get_json(&url)?;
+    let mut items = parse_puzzle_batch_value(&val)?;
+    items.retain(|p| !exclude_ids.iter().any(|id| id == &p.id));
+    if items.is_empty() {
+        items = parse_puzzle_batch_value(&val)?;
+    }
+    items.sort_by_key(|p| (p.rating - target_rating).abs());
+    Ok(items)
+}
+
+/// Parse one row from the official CC0 Lichess puzzle CSV dump:
+/// `PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,Themes,GameUrl,...`
+#[must_use]
+pub fn parse_lichess_csv_line(line: &str) -> Option<PuzzleData> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("PuzzleId,") {
+        return None;
+    }
+    let cols: Vec<&str> = trimmed.split(',').collect();
+    if cols.len() < 8 {
+        return None;
+    }
+    let id = cols[0].trim().to_string();
+    let fen_str = cols[1].trim();
+    let moves: Vec<&str> = cols[2].split_whitespace().collect();
+    if id.is_empty() || moves.len() < 2 {
+        return None;
+    }
+    let rating = cols[3].trim().parse::<i32>().ok()?.clamp(400, 3500);
+    let plays = cols[6].trim().parse::<u64>().unwrap_or(0);
+    let themes: Vec<String> = cols[7].split_whitespace().map(str::to_string).collect();
+    let source_game_id = cols
+        .get(8)
+        .map(|u| u.trim())
+        .filter(|u| !u.is_empty())
+        .and_then(|u| u.rsplit('/').next())
+        .map(|s| s.split('#').next().unwrap_or(s).to_string());
+
+    let fen = Fen::from_str(fen_str).ok()?;
+    let before_setup = fen.into_position(CastlingMode::Standard).ok()?;
+    let (setup_mv, start_pos, _) = play_uci(&before_setup, moves[0])?;
+    let setup_last_move = setup_mv.from().map(|from| (from, setup_mv.to()));
+    let solution_uci: Vec<String> = moves[1..].iter().map(|s| (*s).to_string()).collect();
+    if !is_uci_legal(&start_pos, &solution_uci[0]) {
+        return None;
+    }
+    let start_fen = Fen::from_position(&start_pos, EnPassantMode::Legal).to_string();
+    let solver_color = start_pos.turn();
+    Some(PuzzleData {
+        id,
+        rating,
+        plays,
+        themes,
+        solution_uci,
+        start_pos,
+        start_fen,
+        setup_last_move,
+        solver_color,
+        source_game_id,
+        white_label: "White".to_string(),
+        black_label: "Black".to_string(),
+    })
+}
+
+/// Stream matching puzzles from a local Lichess CC0 CSV file around `target_rating`.
+pub fn load_puzzles_from_local_csv(
+    path: &std::path::Path,
+    theme: PuzzleTheme,
+    target_rating: i32,
+    tolerance: i32,
+    limit: usize,
+    exclude_ids: &[String],
+) -> Result<Vec<PuzzleData>> {
+    use std::io::{BufRead as _, BufReader};
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening local puzzle CSV {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let wanted_theme = (theme != PuzzleTheme::Mix).then(|| theme.api_angle());
+    let max_scan = 60_000usize;
+    let mut exact = Vec::new();
+    let mut wider = Vec::new();
+    let cap = limit.clamp(1, 24);
+    for (idx, line_res) in reader.lines().enumerate() {
+        if idx >= max_scan || exact.len() >= cap * 3 {
+            break;
+        }
+        let Ok(line) = line_res else {
+            continue;
+        };
+        // Fast pre-filter before chess position parsing
+        if let Some(t) = wanted_theme
+            && !line.contains(t)
+        {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let Some(id) = cols.next() else {
+            continue;
+        };
+        if id == "PuzzleId" || exclude_ids.iter().any(|e| e == id) {
+            continue;
+        }
+        let Some(rating_i32) = cols.nth(2).and_then(|r| r.trim().parse::<i32>().ok()) else {
+            continue;
+        };
+        let diff = (rating_i32 - target_rating).abs();
+        if diff > tolerance.max(250) * 2 {
+            continue;
+        }
+        let Some(parsed) = parse_lichess_csv_line(&line) else {
+            continue;
+        };
+        if let Some(t) = wanted_theme
+            && !parsed.themes.iter().any(|pt| pt == t)
+        {
+            continue;
+        }
+        if diff <= tolerance {
+            exact.push(parsed);
+        } else if wider.len() < cap * 2 {
+            wider.push(parsed);
+        }
+    }
+    let mut out = if exact.is_empty() { wider } else { exact };
+    out.sort_by_key(|p| (p.rating - target_rating).abs());
+    out.truncate(cap);
+    if out.is_empty() {
+        bail!("No matching puzzles found in {}", path.display());
+    }
+    Ok(out)
 }
 
 pub fn parse_puzzle_batch_value(val: &Value) -> Result<Vec<PuzzleData>> {
@@ -800,5 +1174,56 @@ mod tests {
         // Unassisted fail reduces rating
         let loss = stats.record_outcome("p3", 1400, false, false);
         assert!(loss < 0);
+    }
+
+    #[test]
+    fn adaptive_difficulty_streak_pause_on_wrong_and_csv_parser_work() {
+        assert_eq!(lichess_difficulty_for_target_rating(800), "easiest");
+        assert_eq!(lichess_difficulty_for_target_rating(1200), "easier");
+        assert_eq!(lichess_difficulty_for_target_rating(1500), "normal");
+        assert_eq!(lichess_difficulty_for_target_rating(1800), "harder");
+        assert_eq!(lichess_difficulty_for_target_rating(2200), "hardest");
+
+        assert_eq!(streak_target_rating(0), 800);
+        assert!(streak_target_rating(10) > streak_target_rating(0));
+        assert_eq!(streak_target_rating(50), 2600);
+
+        let mut run = PuzzleStreakRun::start_new();
+        assert!(run.use_skip());
+        assert!(!run.use_skip());
+        run.record_solved("p1", 800);
+        assert_eq!(run.score, 1);
+        run.record_failed("p2", 890);
+        assert!(!run.active);
+        assert!(run.failed);
+
+        let data = parse_puzzle_object(&sample_payload()).unwrap();
+        let mut paused = ActivePuzzleSession::new(data);
+        let wrong = UciMove::from_ascii(b"h5e5")
+            .unwrap()
+            .to_move(&paused.current_pos)
+            .unwrap();
+        assert_eq!(
+            paused.try_solver_move_with_pause(wrong, true),
+            PuzzleMoveOutcome::Wrong
+        );
+        assert_eq!(paused.status, PuzzleStatus::Solving);
+        assert!(paused.missed_once);
+        let winning = UciMove::from_ascii(b"h5f7")
+            .unwrap()
+            .to_move(&paused.current_pos)
+            .unwrap();
+        assert_eq!(
+            paused.try_solver_move_with_pause(winning, true),
+            PuzzleMoveOutcome::Solved
+        );
+
+        let csv = "00sHx,r6k/pp2r2p/4Rp1Q/3p4/8/1N1P2R1/PqP2bPP/7K b - - 0 24,f2g3 e6e7 b2b1 b3c1 b1c1 h6c1,1760,80,83,72,crushing hangingPiece long middlegame,https://lichess.org/787zsVup/black#48,";
+        let parsed = parse_lichess_csv_line(csv).expect("valid csv puzzle");
+        assert_eq!(parsed.id, "00sHx");
+        assert_eq!(parsed.rating, 1760);
+        assert_eq!(parsed.solver_color, Color::White);
+        assert_eq!(parsed.solution_uci[0], "e6e7");
+        assert_eq!(parsed.setup_last_move, Some((Square::F2, Square::G3)));
     }
 }

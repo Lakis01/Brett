@@ -551,10 +551,7 @@ impl CustomStructurePreset {
             .get("opposite_colored_bishops")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let queenless = v
-            .get("queenless")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let queenless = v.get("queenless").and_then(Value::as_bool).unwrap_or(false);
         let min_consecutive_plies = v
             .get("min_consecutive_plies")
             .and_then(Value::as_u64)
@@ -4174,10 +4171,9 @@ impl EndgameFilter {
                     return false;
                 }
             }
-            EndgamePreset::QueenVsThreeMinors
-                if minor_count(effective_b) != 3 => {
-                    return false;
-                }
+            EndgamePreset::QueenVsThreeMinors if minor_count(effective_b) != 3 => {
+                return false;
+            }
             _ => {}
         }
         let a_pawns_mask = board.colored_pieces_mask(effective_a, Role::Pawn);
@@ -4780,7 +4776,9 @@ impl CompiledPattern {
         if self.has_board_pattern {
             let board = pos.board();
             let turn = pos.turn();
-            let norm_ok = self.primary.matches_with_stm(&board, turn, self.mode, ignore_stm)
+            let norm_ok = self
+                .primary
+                .matches_with_stm(&board, turn, self.mode, ignore_stm)
                 && self.extra_clauses.iter().all(|c| c.matches(&board));
             let flip_ok = self.mirrored.as_ref().is_some_and(|m| {
                 m.matches_with_stm(&board, turn, self.mode, ignore_stm)
@@ -4842,7 +4840,10 @@ impl CompiledPattern {
                 }
             }
             if let Some(req_color) = self.require_bishop_pair {
-                let norm_ok = board.colored_pieces_mask(req_color, Role::Bishop).count_ones() >= 2;
+                let norm_ok = board
+                    .colored_pieces_mask(req_color, Role::Bishop)
+                    .count_ones()
+                    >= 2;
                 let flip_ok = self.ignore_color_flip
                     && board
                         .colored_pieces_mask(req_color.other(), Role::Bishop)
@@ -5454,7 +5455,11 @@ pub fn compute_hit_stats(
             player,
             games,
             score_pct: (sum / games as f32) * 100.0,
-            avg_elo: if ec > 0 { (es / u64::from(ec)) as u32 } else { 0 },
+            avg_elo: if ec > 0 {
+                (es / u64::from(ec)) as u32
+            } else {
+                0
+            },
         })
         .collect();
     top_specialists.sort_by(|a, b| {
@@ -5479,7 +5484,12 @@ pub fn compute_hit_stats(
             let Some(&next_idx) = ml.get(hit.matched_ply) else {
                 continue;
             };
-            let Some(san) = game.nodes.get(next_idx).and_then(|n| n.mv.as_ref()).map(|m| m.san.as_str()) else {
+            let Some(san) = game
+                .nodes
+                .get(next_idx)
+                .and_then(|n| n.mv.as_ref())
+                .map(|m| m.san.as_str())
+            else {
                 continue;
             };
             if san.is_empty() {
@@ -6382,6 +6392,114 @@ fn hit_from_headers(
     }
 }
 
+/// Standard IEEE 802.3 CRC-32 checksum used by ZIP archives.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Build a standard Deflate-compressed `.zip` archive in memory without extra crates.
+pub fn build_zip_archive(files: &[(&str, &[u8])]) -> anyhow::Result<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write as _;
+
+    struct EntryRec {
+        name: String,
+        crc: u32,
+        comp_len: u32,
+        uncomp_len: u32,
+        local_offset: u32,
+    }
+    let mut out = Vec::new();
+    let mut recs = Vec::with_capacity(files.len());
+
+    for &(name, data) in files {
+        let local_offset =
+            u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("ZIP archive exceeds 4 GiB"))?;
+        let crc = crc32_ieee(data);
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data)?;
+        let compressed = enc.finish()?;
+        let comp_len = u32::try_from(compressed.len())
+            .map_err(|_| anyhow::anyhow!("compressed entry exceeds 4 GiB"))?;
+        let uncomp_len =
+            u32::try_from(data.len()).map_err(|_| anyhow::anyhow!("entry exceeds 4 GiB"))?;
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| anyhow::anyhow!("ZIP entry name too long: {name}"))?;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&8u16.to_le_bytes()); // method: Deflate
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&compressed);
+
+        recs.push(EntryRec {
+            name: name.to_string(),
+            crc,
+            comp_len,
+            uncomp_len,
+            local_offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(out.len())
+        .map_err(|_| anyhow::anyhow!("ZIP central directory offset overflow"))?;
+    for rec in &recs {
+        let name_bytes = rec.name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&8u16.to_le_bytes()); // method: Deflate
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&rec.crc.to_le_bytes());
+        out.extend_from_slice(&rec.comp_len.to_le_bytes());
+        out.extend_from_slice(&rec.uncomp_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        out.extend_from_slice(&rec.local_offset.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+    }
+    let cd_size = (out.len() as u32).saturating_sub(cd_offset);
+    let count = u16::try_from(recs.len())
+        .map_err(|_| anyhow::anyhow!("too many entries for standard ZIP"))?;
+
+    // End of central directory record
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk num
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd disk num
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7156,8 +7274,7 @@ mod tests {
             Some(StructurePreset::GrunfeldCenter)
         );
         assert_eq!(
-            find_custom_override(&parsed, StructurePreset::GrunfeldCenter)
-                .map(|p| p.name.as_str()),
+            find_custom_override(&parsed, StructurePreset::GrunfeldCenter).map(|p| p.name.as_str()),
             Some("Classic Grünfeld Exchange")
         );
     }
@@ -7645,12 +7762,18 @@ mod tests {
         q_streak.min_ply = 1;
         q_streak.min_consecutive_plies = 3;
         let hits_3 = search_library(lib.as_ref(), &q_streak, 50, |_, _, _| {}, &cancel);
-        assert_eq!(hits_3.iter().map(|h| h.game_index).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            hits_3.iter().map(|h| h.game_index).collect::<Vec<_>>(),
+            vec![1]
+        );
 
         q_streak.min_consecutive_plies = 1;
         let hits_all_qless = search_library(lib.as_ref(), &q_streak, 50, |_, _, _| {}, &cancel);
         assert_eq!(
-            hits_all_qless.iter().map(|h| h.game_index).collect::<Vec<_>>(),
+            hits_all_qless
+                .iter()
+                .map(|h| h.game_index)
+                .collect::<Vec<_>>(),
             vec![1, 2]
         );
 
@@ -7690,5 +7813,26 @@ mod tests {
         assert_eq!(parsed, vec![preset]);
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn build_zip_archive_produces_valid_crc_and_deflate_bundle() {
+        let json_bytes = br#"{"name":"Test"}"#;
+        let readme_bytes = b"Upload this zip on GitHub Issues.";
+        let zip = build_zip_archive(&[
+            ("brett-custom-filters.json", json_bytes),
+            ("README.txt", readme_bytes),
+        ])
+        .expect("zip build");
+        assert_eq!(&zip[0..4], &[0x50, 0x4B, 0x03, 0x04]);
+        // EOCD signature appears near the end.
+        assert!(zip.windows(4).any(|w| w == [0x50, 0x4B, 0x05, 0x06]));
+        // Verify CRC32 matches standard IEEE test vector ("123456789" -> 0xCBF43926).
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        // Verify local header decompression via twic ZIP extractor when entry ends in .pgn.
+        let pgn_zip =
+            build_zip_archive(&[("sample.pgn", b"[Event \"T\"]\n\n1. e4 e5 *\n")]).unwrap();
+        let extracted = crate::twic::extract_pgn_from_zip(&pgn_zip).expect("extract zip");
+        assert!(String::from_utf8_lossy(&extracted).contains("1. e4 e5"));
     }
 }

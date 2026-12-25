@@ -5,13 +5,23 @@
 </p>
 
 <p align="center">
-  <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="https://github.com/Lakis01/Brett/issues/new?template=feature_request.yml">Suggest a Feature</a> ·
-  <a href="https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml">Report a Bug</a> ·
-  <a href="#dependencies">Dependencies</a> ·
-  <a href="https://github.com/Lakis01/Brett/releases">Releases</a> ·
-  <a href="LICENSE">MIT License</a>
+  <a href="https://github.com/Lakis01/Brett/releases"><img src="https://img.shields.io/github/v/release/Lakis01/Brett?style=flat-square&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Lakis01/Brett/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lakis01/Brett/release.yml?style=flat-square&label=Release%20Build" alt="Release Build Status"></a>
+  <a href="https://github.com/Lakis01/Brett/releases"><img src="https://img.shields.io/github/downloads/Lakis01/Brett/total?style=flat-square&label=Downloads" alt="Total Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Lakis01/Brett?style=flat-square" alt="License"></a>
+  <a href="#dependencies"><img src="https://img.shields.io/badge/Rust-1.97%2B%20(2024)-orange?style=flat-square&logo=rust" alt="Rust MSRV"></a>
+  <a href="#platform-support"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Win%20%2F%20macOS%20(exp)-blue?style=flat-square" alt="Supported Platforms"></a>
 </p>
+
+<p align="center">
+  <a href="ROADMAP.md">Roadmap</a> ·
+  <a href="https://github.com/Lakis01/Brett/releases">Releases</a> ·
+  <a href="#dependencies">Dependencies</a> ·
+  <a href="https://github.com/Lakis01/Brett/issues/new?template=feature_request.yml">Suggest a Feature</a> ·
+  <a href="https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml">Report a Bug</a>
+</p>
+
+> **Releases & Dependencies at a Glance:** Prebuilt packages (Linux `.AppImage`, `.deb`, `.flatpak`, `.tar.gz`, experimental Windows `.zip`, and macOS `.dmg`) live on **[GitHub Releases](https://github.com/Lakis01/Brett/releases)**. Built on a pure-Rust, zero-GPL permissive stack (`eframe`/`egui`, `cozy-chess`, `rusqlite`, `memmap2`, `rayon`, `ureq`) with optional runtime integrations for Stockfish / `lc0`, Typst PDF export, and `libnotify` desktop alerts — see **[Dependencies](#dependencies)** for full build & runtime details.
 
 Brett is a free, open-source pure-Rust chess preparation and database suite.
 It is built for opening preparation, multi-source opponent scouting,
@@ -691,7 +701,7 @@ never writes to the source database.
 | `src/print/` | Backend-neutral print document, SVG board diagrams, Typst renderer and bundle writer |
 | `src/app.rs` | egui application, tabs, preparation flow, `Operate`-mode UI cards |
 | `src/ui/fonts.rs` | Embedded DejaVu Sans fallback for chess symbols |
-| `docs/` | Data safety, position-index format, preparation model, SCID/CBH readers, provenance audit, photo provenance, backlog |
+| `docs/` | Data safety, position-index format, preparation model, SCID/CBH readers, provenance audit, photo provenance |
 
 ## Roadmap
 
