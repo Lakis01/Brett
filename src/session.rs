@@ -762,7 +762,7 @@ impl GameList {
                 remaining.push(slot);
             }
         }
-        let insert_at = before_count.min(remaining.len());
+        let insert_at = insertion_index.saturating_sub(before_count).min(remaining.len());
         remaining.splice(insert_at..insert_at, moving);
         let changed = remaining
             .iter()
@@ -1709,5 +1709,22 @@ mod tests {
         assert_eq!(unique[1].header("White"), Some("Keymer, Vincent"));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn move_slots_downward_places_item_at_expected_index() {
+        let mut list = GameList::empty();
+        let ids: Vec<usize> = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|w| {
+                let mut g = Game::default();
+                g.set_header("White", w.to_string());
+                list.insert_game(g, None)
+            })
+            .collect();
+        // Move slot 0 ("A") to insertion index 3 (before "D"): expected ["B", "C", "A", "D"].
+        list.move_slots(&[ids[0]], 3);
+        let order: Vec<usize> = (0..list.len()).filter_map(|i| list.id_at(i)).collect();
+        assert_eq!(order, vec![ids[1], ids[2], ids[0], ids[3]]);
     }
 }

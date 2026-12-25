@@ -445,14 +445,49 @@ pub fn fetch_explorer_since(
     since_year: u32,
     since_month: u32,
 ) -> Result<Explorer, String> {
+    let token = lichess_token.map(str::trim).filter(|t| !t.is_empty());
+    if matches!(explorer_source, ExplorerSource::Lichess) && token.is_none() {
+        return Err("Lichess API token required for full Lichess explorer trends.".to_string());
+    }
+    if let Some(wait) = cloud_eval_cooldown_remaining() {
+        return Err(format!(
+            "Lichess explorer rate-limited (retry in {}s)",
+            wait.as_secs().max(1)
+        ));
+    }
     let agent = ureq::AgentBuilder::new()
         .user_agent(USER_AGENT)
+        .timeout_connect(Duration::from_secs(10))
         .timeout(REQUEST_TIMEOUT)
         .build();
-    let token = lichess_token.map(str::trim).filter(|t| !t.is_empty());
     let url = explorer_since_url(fen, explorer_source, since_year, since_month);
-    let text = get_text(&agent, &url, token)
-        .map_err(|err| format!("querying Lichess explorer with since: {err:#}"))?;
+    let text = match agent
+        .get(&url)
+        .set("Accept", "application/json")
+        .set("Accept-Language", "en-US,en;q=0.9")
+    {
+        req => {
+            let req = if let Some(t) = token {
+                req.set("Authorization", &format!("Bearer {t}"))
+            } else {
+                req
+            };
+            match req.call() {
+                Ok(resp) => resp
+                    .into_string()
+                    .map_err(|err| format!("reading Lichess explorer response: {err}")),
+                Err(ureq::Error::Status(429, resp)) => {
+                    let wait = parse_retry_after_seconds(resp.header("retry-after"));
+                    note_cloud_eval_cooldown(wait);
+                    Err(format!(
+                        "Lichess explorer rate-limited (HTTP 429; retry in {}s)",
+                        wait.as_secs().max(1)
+                    ))
+                }
+                Err(err) => Err(format!("querying Lichess explorer with since: {err}")),
+            }
+        }
+    }?;
     parse_explorer(&text).map_err(|err| format!("parsing explorer response: {err:#}"))
 }
 
@@ -711,18 +746,28 @@ pub(crate) fn parse_explorer(text: &str) -> Result<Explorer> {
     let white = value.get("white").and_then(Value::as_u64).unwrap_or(0);
     let draws = value.get("draws").and_then(Value::as_u64).unwrap_or(0);
     let black = value.get("black").and_then(Value::as_u64).unwrap_or(0);
-    let opening = value.get("opening").map(|opening| ExplorerOpening {
-        eco: opening
-            .get("eco")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name: opening
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    });
+    let opening = value
+        .get("opening")
+        .and_then(Value::as_object)
+        .and_then(|opening| {
+            let eco = opening
+                .get("eco")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let name = opening
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if eco.is_empty() && name.is_empty() {
+                None
+            } else {
+                Some(ExplorerOpening { eco, name })
+            }
+        });
     let moves = value
         .get("moves")
         .and_then(Value::as_array)

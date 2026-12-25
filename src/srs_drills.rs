@@ -117,7 +117,7 @@ pub fn review_fsrs_card(card: &mut DrillCard, grade: RecallGrade, today_day: u64
     };
     card.difficulty = (card.difficulty + d_delta).clamp(1.0, 10.0);
 
-    let next_stability = if card.reps == 0 || card.stability <= 0.0 {
+    let next_stability = if card.stability <= 0.0 || (card.reps == 0 && card.lapses == 0) {
         match grade {
             RecallGrade::Again => 0.4,
             RecallGrade::Hard => 1.0,

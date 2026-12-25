@@ -292,33 +292,40 @@ fn sort_tablebase_moves(moves: &mut [TablebaseMove]) {
             .cmp(&a.wdl.rank())
             .then_with(|| match a.wdl {
                 TablebaseWdl::Win | TablebaseWdl::CursedWin => {
-                    // Prefer immediate checkmate, then smallest positive DTZ/DTM.
+                    // Prefer immediate checkmate, then zeroing moves (root DTZ = 1),
+                    // then smallest child DTZ/DTM.
                     b.checkmate
                         .cmp(&a.checkmate)
+                        .then_with(|| b.zeroing.cmp(&a.zeroing))
                         .then_with(|| {
                             a.dtz
-                                .map(i32::abs)
-                                .unwrap_or(i32::MAX)
-                                .cmp(&b.dtz.map(i32::abs).unwrap_or(i32::MAX))
+                                .map(i32::unsigned_abs)
+                                .unwrap_or(u32::MAX)
+                                .cmp(&b.dtz.map(i32::unsigned_abs).unwrap_or(u32::MAX))
                         })
                         .then_with(|| {
                             a.dtm
-                                .map(i32::abs)
-                                .unwrap_or(i32::MAX)
-                                .cmp(&b.dtm.map(i32::abs).unwrap_or(i32::MAX))
+                                .map(i32::unsigned_abs)
+                                .unwrap_or(u32::MAX)
+                                .cmp(&b.dtm.map(i32::unsigned_abs).unwrap_or(u32::MAX))
                         })
                 }
                 TablebaseWdl::Loss | TablebaseWdl::BlessedLoss => {
-                    // Maximize resistance (largest DTZ/DTM).
-                    b.dtz
-                        .map(i32::abs)
-                        .unwrap_or(0)
-                        .cmp(&a.dtz.map(i32::abs).unwrap_or(0))
+                    // Maximize resistance: non-zeroing defenses first (preserve
+                    // the 50-move clock), then largest DTZ/DTM.
+                    a.zeroing
+                        .cmp(&b.zeroing)
+                        .then_with(|| {
+                            b.dtz
+                                .map(i32::unsigned_abs)
+                                .unwrap_or(0)
+                                .cmp(&a.dtz.map(i32::unsigned_abs).unwrap_or(0))
+                        })
                         .then_with(|| {
                             b.dtm
-                                .map(i32::abs)
+                                .map(i32::unsigned_abs)
                                 .unwrap_or(0)
-                                .cmp(&a.dtm.map(i32::abs).unwrap_or(0))
+                                .cmp(&a.dtm.map(i32::unsigned_abs).unwrap_or(0))
                         })
                 }
                 TablebaseWdl::Draw => b.stalemate.cmp(&a.stalemate),

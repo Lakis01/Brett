@@ -34,6 +34,8 @@ pub enum WhiteScore {
     Cp(i32),
     /// Moves to mate (`+3` = White mates in 3, `-3` = Black mates in 3).
     Mate(i32),
+    /// Terminal checkmate on the board.
+    Checkmate { winner: Color },
 }
 
 impl WhiteScore {
@@ -45,6 +47,9 @@ impl WhiteScore {
         };
         match score {
             Score::Cp(cp) => Self::Cp(cp.saturating_mul(sign)),
+            Score::Mate(0) => Self::Checkmate {
+                winner: turn.other(),
+            },
             Score::Mate(mate) => Self::Mate(mate.saturating_mul(sign)),
         }
     }
@@ -57,11 +62,19 @@ impl WhiteScore {
                 let multiplier = -0.00368208;
                 50.0 + 50.0 * (2.0 / (1.0 + (multiplier * clamped).exp()) - 1.0)
             }
+            Self::Checkmate {
+                winner: Color::White,
+            } => 100.0,
+            Self::Checkmate {
+                winner: Color::Black,
+            } => 0.0,
             Self::Mate(mate) => {
-                if mate >= 0 {
+                if mate > 0 {
                     100.0
-                } else {
+                } else if mate < 0 {
                     0.0
+                } else {
+                    50.0
                 }
             }
         }
@@ -82,6 +95,12 @@ impl WhiteScore {
             Self::Cp(cp) if cp > 0 => format!("+{:.2}", cp as f64 / 100.0),
             Self::Cp(cp) if cp < 0 => format!("{:.2}", cp as f64 / 100.0),
             Self::Cp(_) => "0.00".to_string(),
+            Self::Checkmate {
+                winner: Color::White,
+            } => "#0".to_string(),
+            Self::Checkmate {
+                winner: Color::Black,
+            } => "#-0".to_string(),
             Self::Mate(mate) => format!("#{mate}"),
         }
     }
@@ -162,8 +181,14 @@ impl BoardEval {
             WhiteScore::Cp(cp) if cp > 0 => format!("White +{:.2}", cp as f64 / 100.0),
             WhiteScore::Cp(cp) if cp < 0 => format!("Black +{:.2}", (-cp) as f64 / 100.0),
             WhiteScore::Cp(_) => "Equal (0.00)".to_string(),
+            WhiteScore::Checkmate {
+                winner: Color::White,
+            } => "White wins by checkmate".to_string(),
+            WhiteScore::Checkmate {
+                winner: Color::Black,
+            } => "Black wins by checkmate".to_string(),
             WhiteScore::Mate(mate) if mate > 0 => format!("White mates in {mate}"),
-            WhiteScore::Mate(mate) => format!("Black mates in {}", -mate),
+            WhiteScore::Mate(mate) => format!("Black mates in {}", mate.unsigned_abs()),
         };
         let source = match (self.source, self.depth) {
             (EvalSource::Local, d) if d > 0 => format!("local engine d{d}"),
@@ -312,5 +337,18 @@ mod tests {
             Some(cdb),
             "chessdb.cn should outrank raw DB winrate aggregate"
         );
+    }
+
+    #[test]
+    fn mate_zero_maps_to_checkmate_winner_from_side_to_move() {
+        let black_mated = WhiteScore::from_side_to_move(Score::Mate(0), Color::Black);
+        assert_eq!(black_mated, WhiteScore::Checkmate { winner: Color::White });
+        assert_eq!(black_mated.win_percent(), 100.0);
+        assert_eq!(black_mated.label(), "#0");
+
+        let white_mated = WhiteScore::from_side_to_move(Score::Mate(0), Color::White);
+        assert_eq!(white_mated, WhiteScore::Checkmate { winner: Color::Black });
+        assert_eq!(white_mated.win_percent(), 0.0);
+        assert_eq!(white_mated.label(), "#-0");
     }
 }

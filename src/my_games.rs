@@ -1156,17 +1156,34 @@ fn db_supports_game_variant(path: &Path, game: &Game) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let is_std_variant = variant.is_empty()
+        || matches!(
+            variant.as_str(),
+            "standard" | "chess" | "normal" | "classical" | "classic"
+        );
+    let is_960_variant = variant.contains("960") || variant.contains("fischer");
+    let is_from_pos = variant == "from position" || variant == "fromposition";
     let root = &game.nodes[0].pos;
-    if root.castling_mode().is_chess960() {
-        return variant.is_empty() || variant.contains("960") || variant.contains("fischer");
+    match ext.as_str() {
+        "si4" => !root.castling_mode().is_chess960() && is_std_variant,
+        "cbh" => {
+            if root.castling_mode().is_chess960() {
+                variant.is_empty() || is_960_variant
+            } else {
+                is_std_variant || is_960_variant
+            }
+        }
+        "2cbh" => {
+            if is_960_variant {
+                root.castling_mode().is_chess960()
+            } else if root.castling_mode().is_chess960() {
+                variant.is_empty()
+            } else {
+                is_std_variant || is_from_pos
+            }
+        }
+        _ => true,
     }
-    variant.is_empty()
-        || variant == "standard"
-        || variant == "chess"
-        || variant == "from position"
-        || variant == "fromposition"
-        || variant.contains("960")
-        || variant.contains("fischer")
 }
 
 /// Fetch games for all enabled Lichess / Chess.com / ChessABC accounts in `config`,

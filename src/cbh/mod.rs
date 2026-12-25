@@ -1049,7 +1049,13 @@ pub(crate) fn parse_classic_guiding_record(
     })?;
     let mut at = 8usize; // past total_len + [3,0] + title_count
     let title_count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
-    let mut titles = Vec::with_capacity(title_count);
+    let max_titles = bytes.len().saturating_sub(at) / 4;
+    if title_count > max_titles {
+        bail!(
+            "ChessBase text record at {offset} declares {title_count} titles exceeding record size"
+        );
+    }
+    let mut titles = Vec::with_capacity(title_count.min(1024));
     for _ in 0..title_count {
         let chunk = bytes
             .get(at..at + 4)
@@ -1076,7 +1082,13 @@ pub(crate) fn parse_classic_guiding_record(
         .with_context(|| format!("ChessBase text block count at {offset}+{at} is truncated"))?;
     let block_count = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
     at += 4;
-    let mut blocks = Vec::with_capacity(block_count);
+    let max_blocks = bytes.len().saturating_sub(at) / 5;
+    if block_count > max_blocks {
+        bail!(
+            "ChessBase text record at {offset} declares {block_count} blocks exceeding record size"
+        );
+    }
+    let mut blocks = Vec::with_capacity(block_count.min(1024));
     for _ in 0..block_count {
         let lang = bytes
             .get(at)

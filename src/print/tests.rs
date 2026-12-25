@@ -628,8 +628,12 @@ fn print_studio_presets_write_typst_and_svg_bundles() {
         title: "Prep Dossier — Alpha".to_string(),
         subtitle: "White vs Sicilian".to_string(),
         bullets: vec![("Games".to_string(), "42".to_string())],
-        table_headers: vec!["Line".to_string(), "P(hit)".to_string()],
-        table_rows: vec![vec!["1. e4 c5 2. Nf3".to_string(), "18.5%".to_string()]],
+        table_headers: vec!["#".to_string(), "Line".to_string(), "P(hit)".to_string()],
+        table_rows: vec![vec![
+            "1".to_string(),
+            "1. e4 c5 2. Nf3".to_string(),
+            "18.5%".to_string(),
+        ]],
         diagrams: vec![crate::print::StudioDiagram {
             title: "Battleground 1".to_string(),
             subtitle: "1. e4 c5".to_string(),
@@ -641,7 +645,10 @@ fn print_studio_presets_write_typst_and_svg_bundles() {
     let d_bundle = crate::print::typst::write_prep_dossier_bundle(&d_typ, &dossier).unwrap();
     assert!(d_bundle.source.exists());
     assert_eq!(d_bundle.diagrams.len(), 1);
-    assert!(std::fs::read_to_string(&d_bundle.source).unwrap().contains("Prep Dossier"));
+    let d_src = std::fs::read_to_string(&d_bundle.source).unwrap();
+    assert!(d_src.contains("Prep Dossier"));
+    assert!(!d_src.contains("[*#*]"));
+    assert!(d_src.contains("[#text(weight: \"bold\", \"#\")]"));
 
     // 2. Tactical Worksheet
     let card = crate::srs_drills::DrillCard::new(
@@ -657,7 +664,10 @@ fn print_studio_presets_write_typst_and_svg_bundles() {
     let w_bundle = crate::print::typst::write_tactical_worksheet_bundle(&w_typ, &ws).unwrap();
     assert!(w_bundle.source.exists());
     assert_eq!(w_bundle.diagrams.len(), 1);
-    assert!(std::fs::read_to_string(&w_bundle.source).unwrap().contains("Answer Key"));
+    let w_src = std::fs::read_to_string(&w_bundle.source).unwrap();
+    assert!(w_src.contains("Answer Key"));
+    assert!(!w_src.contains("[*#*]"));
+    assert!(w_src.contains("[#text(weight: \"bold\", \"#\")]"));
 
     // 3. Structure Handout
     let handout = crate::print::build_structure_handout(crate::search::StructureFamily::Carlsbad, meta);

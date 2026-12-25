@@ -479,6 +479,9 @@ impl<R: Read> Reader<R> {
                         }
                     }
                 }
+                b'}' => {
+                    self.next_byte()?;
+                }
                 b'$' => {
                     self.next_byte()?;
                     let mut val = 0u32;
@@ -731,5 +734,20 @@ fn normalize_castling(text: &str) -> String {
         format!("O-O{rest}")
     } else {
         text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::parse_pgn;
+
+    #[test]
+    fn stray_closing_brace_does_not_abort_movetext() {
+        let games =
+            parse_pgn(b"[Event \"StrayBrace\"]\n[Result \"1-0\"]\n\n1. e4 } e5 2. Nf3 Nc6 1-0\n")
+                .unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].mainline_len(), 4);
+        assert_eq!(games[0].result(), "1-0");
     }
 }

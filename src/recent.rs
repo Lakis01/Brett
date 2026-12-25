@@ -670,7 +670,14 @@ pub fn trends_from_window_counts(
             buckets,
         });
     }
-    position_trend_map(&stats, config)
+    let mut map = position_trend_map(&stats, config);
+    for trend in map.values_mut() {
+        trend.buckets.clear();
+        if trend.badge == Some(TrendBadge::Revival) {
+            trend.badge = Some(TrendBadge::Rising);
+        }
+    }
+    map
 }
 
 fn align_move_stat(stat: &mut MoveStat, new_q: u32) {

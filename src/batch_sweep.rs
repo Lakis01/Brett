@@ -118,10 +118,23 @@ pub fn summarize_sweep_evals(
             continue;
         };
         let mover = parent.pos.turn();
+        let best_uci = best_ucis
+            .iter()
+            .find(|(n, _)| *n == prev_node)
+            .map(|(_, u)| u.as_str())
+            .filter(|u| !u.is_empty() && *u != "(none)");
+        let played_is_best = best_uci.is_some_and(|best| {
+            child
+                .mv
+                .as_ref()
+                .is_some_and(|m| m.uci.eq_ignore_ascii_case(best))
+        });
         // Clamp extreme positions so mating swings don't distort ACPL wildly.
         let p_clamped = prev_cp.clamp(-1000, 1000);
         let c_clamped = curr_cp.clamp(-1000, 1000);
-        let loss = if mover == Color::White {
+        let loss = if played_is_best {
+            0
+        } else if mover == Color::White {
             (p_clamped - c_clamped).max(0)
         } else {
             (c_clamped - p_clamped).max(0)
@@ -152,9 +165,9 @@ pub fn summarize_sweep_evals(
 
         let want_side = (mover == Color::White && want_w) || (mover == Color::Black && want_b);
         if want_side
+            && !played_is_best
             && loss >= config.mistake_cp
-            && let Some((_, best_uci)) = best_ucis.iter().find(|(n, _)| *n == prev_node)
-            && !best_uci.is_empty()
+            && let Some(best_uci) = best_uci
         {
             let fen = Fen::from_position(&parent.pos, EnPassantMode::Legal).to_string();
             let id = format!("sweep:{white}:{black}:{curr_node}:{best_uci}");
@@ -162,7 +175,7 @@ pub fn summarize_sweep_evals(
                 id,
                 DrillSource::MyGamesBlunder,
                 fen,
-                vec![best_uci.clone()],
+                vec![best_uci.to_string()],
                 mover,
                 format!("{white} vs {black} · ply {child_ply} (played {child_san}?)"),
             );
@@ -323,13 +336,20 @@ pub fn run_batch_sweep(
                 }
                 match engine.try_recv() {
                     Some(EngineEvent::Info { request, info }) if request == req => {
-                        if let Some(sc) = info.score {
+                        if let Some(sc) = info.score
+                            && (info.bound.is_none() || last_cp.is_none())
+                        {
                             last_cp = Some(score_white_cp(sc, turn).round() as i32);
                         }
                     }
                     Some(EngineEvent::BestMove { request, best, .. }) if request == req => {
                         best_mv = best;
                         break;
+                    }
+                    Some(EngineEvent::Error(msg)) => {
+                        let _ = tx.send(BatchSweepMsg::Error(msg));
+                        ctx.request_repaint();
+                        return;
                     }
                     Some(EngineEvent::Exited) => {
                         let _ = tx.send(BatchSweepMsg::Finished {
@@ -347,7 +367,7 @@ pub fn run_batch_sweep(
             }
             if let Some(cp) = last_cp {
                 white_cps.push((node_idx, cp));
-                if !best_mv.is_empty() {
+                if !best_mv.is_empty() && best_mv != "(none)" {
                     best_ucis.push((node_idx, best_mv));
                 }
             }

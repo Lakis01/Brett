@@ -122,12 +122,17 @@ pub fn parse_engine_identity(name: &str) -> ParsedEngineVersion {
 
     if family == EngineFamily::Stockfish {
         // Look for 8-digit date pattern YYYYMMDD (e.g. dev-YYYYMMDD, git-YYYYMMDD, sf_YYYYMMDD)
-        for i in 0..=lower.len().saturating_sub(8) {
-            let prev_digit = i > 0 && lower.as_bytes()[i - 1].is_ascii_digit();
-            let next_digit = i + 8 < lower.len() && lower.as_bytes()[i + 8].is_ascii_digit();
+        let lower_bytes = lower.as_bytes();
+        for i in 0..=lower_bytes.len().saturating_sub(8) {
+            if lower_bytes.len() < 8 {
+                break;
+            }
+            let prev_digit = i > 0 && lower_bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 8 < lower_bytes.len() && lower_bytes[i + 8].is_ascii_digit();
             if !prev_digit && !next_digit {
-                let sub = &lower[i..i + 8];
-                if sub.chars().all(|c| c.is_ascii_digit())
+                let win = &lower_bytes[i..i + 8];
+                if win.iter().all(u8::is_ascii_digit)
+                    && let Ok(sub) = std::str::from_utf8(win)
                     && let Ok(d) = sub.parse::<u32>()
                     && ymd_to_days(d).is_some()
                 {
@@ -306,7 +311,29 @@ impl AnalysisDb {
             .with_context(|| format!("configuring busy_timeout at {}", path.display()))?;
 
         // WAL mode enables fast non-blocking reads and concurrent transactions.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Retry briefly when another connection races the initial WAL switch.
+        let mut last_wal_err = None;
+        for attempt in 0..5 {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => {
+                    last_wal_err = None;
+                    break;
+                }
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if matches!(
+                        e.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && attempt < 4 =>
+                {
+                    last_wal_err = Some(rusqlite::Error::SqliteFailure(e, None));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if let Some(err) = last_wal_err {
+            return Err(err.into());
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         conn.execute_batch(
@@ -331,6 +358,17 @@ impl AnalysisDb {
             CREATE INDEX IF NOT EXISTS idx_pos_family ON position_analysis(pos_hash, engine_family);",
         )?;
 
+        Ok(Self { conn })
+    }
+
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening analysis database read-only at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .with_context(|| format!("configuring busy_timeout at {}", path.display()))?;
         Ok(Self { conn })
     }
 
@@ -445,22 +483,22 @@ impl AnalysisDb {
         incoming.quality_score = quality_score;
         incoming.analyzed_at = analyzed_at;
 
-        // Check if an existing entry exists for (pos_hash, engine_family, multipv)
-        let mut check_stmt = self.conn.prepare(
-            "SELECT engine_name, depth, quality_score FROM position_analysis
-             WHERE pos_hash = ?1 AND engine_family = ?2 AND multipv = ?3",
-        )?;
-
-        let existing =
-            check_stmt.query_row(params![hash_i64, family_str, analysis.multipv], |row| {
-                let name: String = row.get(0)?;
-                let depth: u32 = row.get(1)?;
-                let quality: f64 = row.get(2)?;
-                Ok((name, depth, quality))
-            });
-
-        match existing {
-            Ok((existing_name, existing_depth, existing_quality)) => {
+        let tx = self.conn.transaction()?;
+        if supersede_older {
+            let existing_rows: Vec<(String, u32, f64)> = {
+                let mut check_stmt = tx.prepare(
+                    "SELECT engine_name, depth, quality_score FROM position_analysis
+                     WHERE pos_hash = ?1 AND engine_family = ?2 AND multipv = ?3
+                     ORDER BY quality_score DESC, depth DESC",
+                )?;
+                let iter = check_stmt.query_map(
+                    params![hash_i64, family_str, analysis.multipv],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                iter.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut to_delete = Vec::new();
+            for (existing_name, existing_depth, existing_quality) in existing_rows {
                 let existing_mock = CachedAnalysis {
                     pos_hash: analysis.pos_hash,
                     fen: analysis.fen.clone(),
@@ -478,24 +516,41 @@ impl AnalysisDb {
                     quality_score: existing_quality,
                     analyzed_at: 0,
                 };
-
-                if !should_supersede(&incoming, &existing_mock, supersede_older) {
+                if existing_name == analysis.engine_name && incoming.depth < existing_depth {
                     return Ok(false);
                 }
-
+                if !should_supersede(&incoming, &existing_mock, true) {
+                    return Ok(false);
+                }
                 if existing_name != analysis.engine_name {
-                    self.conn.execute(
-                        "DELETE FROM position_analysis WHERE pos_hash = ?1 AND engine_family = ?2 AND multipv = ?3 AND engine_name = ?4",
-                        params![hash_i64, family_str, analysis.multipv, existing_name],
-                    )?;
+                    to_delete.push(existing_name);
                 }
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {}
-            Err(err) => return Err(err.into()),
+            for old_name in to_delete {
+                tx.execute(
+                    "DELETE FROM position_analysis WHERE pos_hash = ?1 AND engine_family = ?2 AND multipv = ?3 AND engine_name = ?4",
+                    params![hash_i64, family_str, analysis.multipv, old_name],
+                )?;
+            }
+        } else {
+            let existing_depth = tx
+                .prepare(
+                    "SELECT depth FROM position_analysis
+                     WHERE pos_hash = ?1 AND engine_family = ?2 AND multipv = ?3 AND engine_name = ?4",
+                )?
+                .query_row(
+                    params![hash_i64, family_str, analysis.multipv, analysis.engine_name],
+                    |row| row.get::<_, u32>(0),
+                );
+            match existing_depth {
+                Ok(d) if incoming.depth < d => return Ok(false),
+                Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
 
         let pv_str = analysis.pv.join(" ");
-        self.conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO position_analysis (
                 pos_hash, fen, engine_family, engine_name, multipv, depth, seldepth,
                 score_cp, score_mate, nodes, time_ms, nps, pv, quality_score, analyzed_at
@@ -518,6 +573,7 @@ impl AnalysisDb {
                 analyzed_at as i64,
             ],
         )?;
+        tx.commit()?;
 
         Ok(true)
     }
@@ -553,9 +609,13 @@ impl AnalysisDb {
     /// Import positions from another SQLite analysis database file,
     /// merging all non-conflicting entries or superseding where quality is higher.
     pub fn import_from(&mut self, source_path: &Path, heuristic_supersede: bool) -> Result<usize> {
-        let source_db = AnalysisDb::open_at(source_path)?;
+        let source_conn = Connection::open_with_flags(
+            source_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = source_conn.busy_timeout(Duration::from_secs(5));
         let mut count = 0;
-        let mut stmt = source_db.conn.prepare(
+        let mut stmt = source_conn.prepare(
             "SELECT pos_hash, fen, engine_family, engine_name, multipv, depth, seldepth,
                     score_cp, score_mate, nodes, time_ms, nps, pv, quality_score, analyzed_at
              FROM position_analysis",
@@ -678,7 +738,11 @@ impl AnalysisDebouncer {
         if self.buffered.is_empty() {
             None
         } else {
-            Some(self.buffered.values().cloned().collect())
+            let batch: Vec<CachedAnalysis> = self.buffered.values().cloned().collect();
+            self.buffered.clear();
+            self.current_pos_hash = None;
+            self.last_persisted_depth = 0;
+            Some(batch)
         }
     }
 }
@@ -746,13 +810,13 @@ impl AnalysisCacheHandle {
     }
 
     pub fn query_position(&self, pos_hash: u64) -> Vec<CachedAnalysis> {
-        AnalysisDb::open_at(&self.path)
+        AnalysisDb::open_read_only(&self.path)
             .and_then(|db| db.get_position(pos_hash))
             .unwrap_or_default()
     }
 
     pub fn count_positions(&self) -> usize {
-        AnalysisDb::open_at(&self.path)
+        AnalysisDb::open_read_only(&self.path)
             .and_then(|db| db.count_positions())
             .unwrap_or(0)
     }
@@ -1247,5 +1311,25 @@ mod tests {
         let _ = std::fs::remove_file(&db1_path);
         let _ = std::fs::remove_file(&export_path);
         let _ = std::fs::remove_file(&db2_path);
+    }
+
+    #[test]
+    fn debouncer_flush_resets_state_and_non_supersede_keeps_distinct_names() {
+        let mut debouncer = AnalysisDebouncer::new();
+        let now = std::time::Instant::now();
+        let e1 = sample_analysis(99, EngineFamily::Stockfish, "Stockfish 17", 1, 22, 10, &["e2e4"]);
+        assert!(debouncer.push(e1.clone(), now).is_some());
+        let _ = debouncer.flush();
+        // After flush, pushing the same hash and depth again must not be suppressed.
+        assert!(debouncer.push(e1, now).is_some());
+
+        let db_path = test_db_path("coexist_same_family");
+        let mut db = AnalysisDb::open_at(&db_path).unwrap();
+        let a = sample_analysis(42, EngineFamily::Stockfish, "Stockfish 16", 1, 20, 10, &["e2e4"]);
+        let b = sample_analysis(42, EngineFamily::Stockfish, "Stockfish 17", 1, 18, 12, &["d2d4"]);
+        assert!(db.store(&a, false).unwrap());
+        assert!(db.store(&b, false).unwrap());
+        assert_eq!(db.get_position(42).unwrap().len(), 2);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

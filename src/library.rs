@@ -357,11 +357,10 @@ pub fn eco_code_to_str(code: u16) -> Option<String> {
 }
 
 pub(crate) fn parse_year_header(date: &str) -> u16 {
-    let trimmed = date.trim();
-    if trimmed.len() < 4 {
-        return 0;
-    }
-    trimmed[..4].parse::<u16>().unwrap_or(0)
+    date.trim()
+        .get(..4)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
 }
 
 pub(crate) fn parse_date_num(date: &str) -> u32 {
@@ -1228,7 +1227,7 @@ impl Visitor for PgnMainlineScanVisitor<'_> {
             return ControlFlow::Continue(());
         }
         if matches!(san_plus.san, San::Null) {
-            match mt.pos.clone().swap_turn() {
+            match mt.pos.play_null_move() {
                 Ok(after) => mt.pos = after,
                 Err(_) => {
                     mt.stopped = true;

@@ -76,6 +76,7 @@ pub struct TwoCbhAccelerator {
     path: PathBuf,
     backing: Arc<Backing>,
     block_count: usize,
+    legacy_u32_counts: bool,
 }
 
 #[derive(Debug)]
@@ -194,10 +195,37 @@ impl TwoCbhAccelerator {
                 bytes.len()
             );
         }
+        let legacy_u32_counts = {
+            let mut saw_u32_only = false;
+            let mut saw_u64_exclusive = false;
+            let scan_blocks = block_count.min(1024);
+            for id in 0..scan_blocks {
+                let at = LGD_HEADER_LEN + id * LGD_BLOCK_LEN;
+                let Some(blk) = bytes.get(at..at + LGD_BLOCK_LEN) else {
+                    break;
+                };
+                if le_u64(&blk[184..192]) != 0 || le_u64(&blk[192..200]) != 0 {
+                    saw_u64_exclusive = true;
+                    break;
+                }
+                let start1 = le_u64(&blk[8..16]);
+                if start1 != u64::MAX {
+                    let lo32 = le_u32(&blk[164..168]);
+                    if lo32 != 0 {
+                        saw_u32_only = true;
+                    } else if le_u64(&blk[168..176]) != 0 {
+                        saw_u64_exclusive = true;
+                        break;
+                    }
+                }
+            }
+            saw_u32_only && !saw_u64_exclusive
+        };
         Ok(Self {
             path,
             backing: Arc::new(backing),
             block_count,
+            legacy_u32_counts,
         })
     }
 
@@ -229,17 +257,17 @@ impl TwoCbhAccelerator {
             bail!("2LGD role {role} is outside 1..=4");
         }
         let block = self.block(u64::from(entity_id))?;
-        let count_u64 = le_u64(&block[160 + role * 8..160 + role * 8 + 8]);
-        let count = if count_u64 != 0 {
-            u32::try_from(count_u64).unwrap_or(u32::MAX)
-        } else {
+        let start = le_u64(&block[role * 8..role * 8 + 8]);
+        let end = le_u64(&block[80 + role * 8..80 + role * 8 + 8]);
+        let count = if start == u64::MAX {
+            0
+        } else if self.legacy_u32_counts {
             le_u32(&block[160 + role * 4..160 + role * 4 + 4])
+        } else {
+            let count_u64 = le_u64(&block[160 + role * 8..160 + role * 8 + 8]);
+            u32::try_from(count_u64).unwrap_or(u32::MAX)
         };
-        Ok(DirEntry {
-            start: le_u64(&block[role * 8..role * 8 + 8]),
-            end: le_u64(&block[80 + role * 8..80 + role * 8 + 8]),
-            count,
-        })
+        Ok(DirEntry { start, end, count })
     }
 
     /// Decode the posting list for one `(entity_id, role)` pair as game
@@ -266,15 +294,22 @@ impl TwoCbhAccelerator {
             if last < first {
                 bail!("2LGD inline range {first}..={last} is inverted");
             }
-            if u64::from(entry.count) != u64::from(last - first) + 1 {
+            let run_len = u64::from(last - first) + 1;
+            if u64::from(entry.count) != run_len {
                 bail!(
                     "2LGD inline range {first}..={last} disagrees with count {}",
                     entry.count
                 );
             }
+            if run_len > 100_000_000 {
+                bail!("2LGD inline range length {run_len} exceeds sanity cap");
+            }
             return Ok((first..=last).collect());
         }
-        let mut out = Vec::with_capacity(entry.count as usize);
+        if entry.count > 100_000_000 {
+            bail!("2LGD posting list count {} exceeds sanity cap", entry.count);
+        }
+        let mut out = Vec::with_capacity((entry.count as usize).min(65_536));
         let mut seen = HashSet::new();
         let mut cur = entry.start;
         for _ in 0..self.block_count + 1 {
@@ -302,6 +337,13 @@ impl TwoCbhAccelerator {
                     let last = (second & ID_MASK) as u32;
                     if last < first {
                         bail!("2LGD range {first}..={last} is inverted");
+                    }
+                    let run_len = u64::from(last - first) + 1;
+                    if (out.len() as u64).saturating_add(run_len) > u64::from(entry.count) {
+                        bail!(
+                            "2LGD range {first}..={last} exceeds declared count {}",
+                            entry.count
+                        );
                     }
                     out.extend(first..=last);
                     i += 2;
@@ -461,10 +503,22 @@ impl TwoCbhAccelerator {
                 };
                 inline.insert((entity, role), (first, last, ids.len() as u32));
             } else {
-                let chunks: Vec<Vec<u64>> = tokens
-                    .chunks(LGD_MAX_VALUES_PER_BLOCK)
-                    .map(|chunk| chunk.to_vec())
-                    .collect();
+                let mut chunks: Vec<Vec<u64>> = Vec::new();
+                let mut cur: Vec<u64> = Vec::new();
+                let mut i = 0;
+                while i < tokens.len() {
+                    let is_range = tokens[i] & RANGE_FLAG != 0 && i + 1 < tokens.len();
+                    let step = if is_range { 2 } else { 1 };
+                    if !cur.is_empty() && cur.len() + step > LGD_MAX_VALUES_PER_BLOCK {
+                        chunks.push(cur);
+                        cur = Vec::new();
+                    }
+                    cur.extend_from_slice(&tokens[i..i + step]);
+                    i += step;
+                }
+                if !cur.is_empty() {
+                    chunks.push(cur);
+                }
                 *overflow_needed += chunks.len();
                 chained.insert((entity, role), (0, 0, ids.len() as u32, chunks));
             }

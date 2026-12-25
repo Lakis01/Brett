@@ -57,6 +57,13 @@ pub enum Score {
     Mate(i32),
 }
 
+/// Bound indicator emitted alongside an aspiration-window UCI score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreBound {
+    Lower,
+    Upper,
+}
+
 /// One `info` line from the engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineInfo {
@@ -65,6 +72,7 @@ pub struct EngineInfo {
     /// 1-based MultiPV index.
     pub multipv: usize,
     pub score: Option<Score>,
+    pub bound: Option<ScoreBound>,
     /// UCI moves, best first.
     pub pv: Vec<String>,
     pub nodes: Option<u64>,
@@ -516,7 +524,7 @@ fn write_line(stdin: &mut ChildStdin, line: &str) -> bool {
 
 /// Parse a UCI `info` line. Returns `None` for informational/irrelevant lines.
 pub fn parse_info(line: &str) -> Option<EngineInfo> {
-    let mut fields = line.split_whitespace();
+    let mut fields = line.split_whitespace().peekable();
     if fields.next() != Some("info") {
         return None;
     }
@@ -531,6 +539,7 @@ pub fn parse_info(line: &str) -> Option<EngineInfo> {
             continue;
         }
         match field {
+            "string" => break,
             "depth" => info.depth = parse_u32(fields.next())?,
             "seldepth" => info.seldepth = parse_u32(fields.next()),
             "multipv" => info.multipv = parse_u32(fields.next())? as usize,
@@ -546,8 +555,17 @@ pub fn parse_info(line: &str) -> Option<EngineInfo> {
                     "mate" => Some(Score::Mate(value)),
                     _ => None,
                 };
-                // Some engines append `lowerbound`/`upperbound` here. It does
-                // not change the numeric value shown to the user.
+                match fields.peek().copied() {
+                    Some("lowerbound") => {
+                        info.bound = Some(ScoreBound::Lower);
+                        let _ = fields.next();
+                    }
+                    Some("upperbound") => {
+                        info.bound = Some(ScoreBound::Upper);
+                        let _ = fields.next();
+                    }
+                    _ => {}
+                }
             }
             "pv" => in_pv = true,
             _ => {}

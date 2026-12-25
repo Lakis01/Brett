@@ -533,17 +533,11 @@ fn format_review_eval(score: Option<Score>, turn: Color) -> String {
     let Some(score) = score else {
         return "—".to_string();
     };
-    let white_score = match (score, turn) {
-        (Score::Cp(cp), Color::White) => Score::Cp(cp),
-        (Score::Cp(cp), Color::Black) => Score::Cp(cp.saturating_neg()),
-        (Score::Mate(m), Color::White) => Score::Mate(m),
-        (Score::Mate(m), Color::Black) => Score::Mate(m.saturating_neg()),
-    };
+    let white_score = crate::eval::WhiteScore::from_side_to_move(score, turn);
     match white_score {
-        Score::Mate(m) if m > 0 => format!("#{m}"),
-        Score::Mate(m) => format!("#-{abs}", abs = m.unsigned_abs()),
-        Score::Cp(cp) if cp > 0 => format!("+{:.2}", cp as f64 / 100.0),
-        Score::Cp(cp) => format!("{:.2}", cp as f64 / 100.0),
+        crate::eval::WhiteScore::Cp(_)
+        | crate::eval::WhiteScore::Mate(_)
+        | crate::eval::WhiteScore::Checkmate { .. } => white_score.label(),
     }
 }
 

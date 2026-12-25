@@ -1276,6 +1276,7 @@ pub fn append_games_to_2cbh(target_cbh: &Path, games: &[Game]) -> Result<TwoCbhW
         &batch_path,
         TwoCbhWriteOptions {
             allow_annotation_loss: true,
+            write_brett_annotations_sidecar: true,
             ..Default::default()
         },
         games.iter().cloned().map(Ok),
@@ -1371,6 +1372,46 @@ pub fn merge_updates_into_2cbh(
     let initial_cbg_end = cbg_end;
     let initial_cba_end = cba_end;
     let initial_slots = cbh_slots;
+    let initial_cbh_len = fs::metadata(&target_cbh_path)
+        .map(|m| m.len())
+        .unwrap_or(initial_slots as u64 * RECORD_SIZE as u64);
+    let initial_cbg_file_len = fs::metadata(&target_cbg_path)
+        .map(|m| m.len())
+        .unwrap_or(initial_cbg_end);
+    let initial_cba_file_len = fs::metadata(&target_cba_path)
+        .map(|m| m.len())
+        .unwrap_or(initial_cba_end);
+    let initial_lid_len = fs::metadata(&target_lid_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    // Declared BEFORE opening writers so Rust's reverse drop order drops/flushes
+    // the BufWriters first and then truncates all four files back on error.
+    struct MergeRollbackGuard {
+        files: [(PathBuf, u64); 4],
+        committed: bool,
+    }
+    impl Drop for MergeRollbackGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                for (path, orig_len) in &self.files {
+                    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+                        let _ = file.set_len(*orig_len);
+                        let _ = file.sync_all();
+                    }
+                }
+            }
+        }
+    }
+    let mut rollback = MergeRollbackGuard {
+        files: [
+            (target_cbh_path.clone(), initial_cbh_len),
+            (target_cbg_path.clone(), initial_cbg_file_len),
+            (target_cba_path.clone(), initial_cba_file_len),
+            (target_lid_path.clone(), initial_lid_len),
+        ],
+        committed: false,
+    };
 
     let mut cbh_file = OpenOptions::new()
         .read(true)
@@ -1404,6 +1445,7 @@ pub fn merge_updates_into_2cbh(
     lid_state.pad_initial(&mut lid_file)?;
 
     let mut appended_games = 0usize;
+    let mut appended_annotations = super::BrettAnnotationMap::new();
     {
         let mut sink = MergeSink {
             lid_state: &mut lid_state,
@@ -1416,6 +1458,7 @@ pub fn merge_updates_into_2cbh(
             cba_offset: &mut cba_end,
             cbh_slots: &mut cbh_slots,
             appended_games: &mut appended_games,
+            appended_annotations: &mut appended_annotations,
         };
 
         for source in update_sources {
@@ -1463,6 +1506,36 @@ pub fn merge_updates_into_2cbh(
     lid_state.write_header_counts(&mut lid_file)?;
     lid_file.flush()?;
     drop(lid_file);
+    rollback.committed = true;
+
+    if !appended_annotations.is_empty() {
+        let ann_path = core_path(&stem, ".brettann");
+        let mut merged = super::load_brettann_sidecar(&sibling(&stem, ".brettann"))
+            .map(|arc| (*arc).clone())
+            .unwrap_or_default();
+        merged.extend(appended_annotations);
+        let ann_tmp = temp_path(
+            &ann_path,
+            &format!(
+                "{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ),
+        );
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let raw = super::serialize_brett_annotations(&merged);
+        encoder.write_all(&raw)?;
+        let compressed = encoder.finish()?;
+        if let Err(err) = fs::write(&ann_tmp, &compressed).and_then(|()| fs::rename(&ann_tmp, &ann_path)) {
+            let _ = fs::remove_file(&ann_tmp);
+            return Err(err).with_context(|| {
+                format!("updating annotation sidecar {}", ann_path.display())
+            });
+        }
+    }
 
     if appended_games > 0 {
         let lcd = sibling(&stem, ".2lcd");
@@ -1497,6 +1570,7 @@ struct MergeSink<'a> {
     cba_offset: &'a mut u64,
     cbh_slots: &'a mut usize,
     appended_games: &'a mut usize,
+    appended_annotations: &'a mut super::BrettAnnotationMap,
 }
 
 #[derive(Clone, Debug)]
@@ -2019,6 +2093,7 @@ fn merge_2cbh_source(src_cbh: &Path, sink: &mut MergeSink<'_>) -> Result<()> {
     let src_cbg_path = core_path(&src_stem, ".2cbg");
     let src_cba_path = core_path(&src_stem, ".2cba");
     let src_lid_path = core_path(&src_stem, ".2lid");
+    let src_annotations = super::load_brettann_sidecar(&sibling(&src_stem, ".brettann"));
 
     let cbh = map_readonly(&src_cbh_path, "source 2CBH")?;
     let cbg = map_readonly(&src_cbg_path, "source 2CBG")?;
@@ -2168,6 +2243,12 @@ fn merge_2cbh_source(src_cbh: &Path, sink: &mut MergeSink<'_>) -> Result<()> {
         new_rec[0x38..0x3c].copy_from_slice(&source_id.to_le_bytes());
         new_rec[0x40..0x48].copy_from_slice(&white_team.to_le_bytes());
         new_rec[0x48..0x50].copy_from_slice(&black_team.to_le_bytes());
+        let new_rec_id = *sink.cbh_slots as u32;
+        if let Some(ann_map) = src_annotations.as_deref()
+            && let Some(items) = ann_map.get(&(slot as u32))
+        {
+            sink.appended_annotations.insert(new_rec_id, items.clone());
+        }
         sink.cbh_writer.write_all(&new_rec)?;
         *sink.cbh_slots += 1;
         *sink.appended_games += 1;

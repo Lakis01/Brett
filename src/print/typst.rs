@@ -619,7 +619,7 @@ pub fn write_prep_dossier_bundle(path: &Path, doc: &super::PrepDossierDoc) -> Re
         let hdr = doc
             .table_headers
             .iter()
-            .map(|h| format!("[*{}*]", h.replace('[', "(").replace(']', ")")))
+            .map(|h| format!("[#text(weight: \"bold\", {})]", typst_string(h)))
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!("  {hdr},\n"));
@@ -684,7 +684,7 @@ pub fn write_tactical_worksheet_bundle(
     }
     out.push_str(")\n#pagebreak()\n");
     out.push_str("#text(size: 14pt, weight: \"bold\")[Answer Key]\n#v(0.5em)\n");
-    out.push_str("#table(\n  columns: (auto, 1fr, auto),\n  stroke: 0.4pt + luma(195),\n  inset: 5pt,\n  [*#*], [*Position*], [*Solution*],\n");
+    out.push_str("#table(\n  columns: (auto, 1fr, auto),\n  stroke: 0.4pt + luma(195),\n  inset: 5pt,\n  [#text(weight: \"bold\", \"#\")], [*Position*], [*Solution*],\n");
     for (i, d) in doc.items.iter().enumerate() {
         out.push_str(&format!(
             "  [{}], [#text({})], [#text(weight: \"bold\", {})],\n",

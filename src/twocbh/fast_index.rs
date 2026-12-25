@@ -44,7 +44,7 @@ where
             VARIATION | START | START_960 => continue,
             0 => {
                 current_pos = current_pos
-                    .swap_turn()
+                    .play_null_move()
                     .context("null move leaves the side to move in check")?;
                 ply += 1;
                 if !visitor(ply, &current_pos) || ply >= max_ply {
@@ -92,7 +92,7 @@ where
             VARIATION | START | START_960 => continue,
             0 => {
                 current_pos = current_pos
-                    .swap_turn()
+                    .play_null_move()
                     .context("null move leaves the side to move in check")?;
                 plies += 1;
             }

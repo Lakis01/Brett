@@ -79,11 +79,18 @@ impl Default for CbhWriteOptions {
     }
 }
 
+fn companion_path(stem: &Path, ext: &str) -> PathBuf {
+    let mut name = stem.as_os_str().to_owned();
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
+}
+
 /// Return the core companion file paths (`.cbh`, `.cbg`, `.cba`, `.cbp`,
 /// `.cbt`, `.cbc`, `.cbs`) for a `.cbh` path or bare stem.
 pub fn core_companion_files(path: &Path) -> [PathBuf; 7] {
     let stem = normalize_stem(path);
-    CORE_EXTENSIONS.map(|ext| stem.with_extension(ext))
+    CORE_EXTENSIONS.map(|ext| companion_path(&stem, ext))
 }
 
 /// Return all existing classic CBH companion files sharing `path`'s stem.
@@ -195,14 +202,14 @@ impl CbhWriter {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         );
-        let cbh_tmp = temp_path(&stem.with_extension("cbh"), &unique);
-        let cbg_tmp = temp_path(&stem.with_extension("cbg"), &unique);
-        let cba_tmp = temp_path(&stem.with_extension("cba"), &unique);
-        let cbp_tmp = temp_path(&stem.with_extension("cbp"), &unique);
-        let cbt_tmp = temp_path(&stem.with_extension("cbt"), &unique);
-        let cbc_tmp = temp_path(&stem.with_extension("cbc"), &unique);
-        let cbs_tmp = temp_path(&stem.with_extension("cbs"), &unique);
-        let cbj_tmp = temp_path(&stem.with_extension("cbj"), &unique);
+        let cbh_tmp = temp_path(&companion_path(&stem, "cbh"), &unique);
+        let cbg_tmp = temp_path(&companion_path(&stem, "cbg"), &unique);
+        let cba_tmp = temp_path(&companion_path(&stem, "cba"), &unique);
+        let cbp_tmp = temp_path(&companion_path(&stem, "cbp"), &unique);
+        let cbt_tmp = temp_path(&companion_path(&stem, "cbt"), &unique);
+        let cbc_tmp = temp_path(&companion_path(&stem, "cbc"), &unique);
+        let cbs_tmp = temp_path(&companion_path(&stem, "cbs"), &unique);
+        let cbj_tmp = temp_path(&companion_path(&stem, "cbj"), &unique);
 
         let guard = TempGuard {
             paths: vec![
@@ -499,19 +506,19 @@ impl CbhWriter {
         }
 
         let mut staged = vec![
-            (&self.cbg_tmp, self.stem.with_extension("cbg")),
-            (&self.cba_tmp, self.stem.with_extension("cba")),
-            (&self.cbp_tmp, self.stem.with_extension("cbp")),
-            (&self.cbt_tmp, self.stem.with_extension("cbt")),
-            (&self.cbc_tmp, self.stem.with_extension("cbc")),
-            (&self.cbs_tmp, self.stem.with_extension("cbs")),
+            (&self.cbg_tmp, companion_path(&self.stem, "cbg")),
+            (&self.cba_tmp, companion_path(&self.stem, "cba")),
+            (&self.cbp_tmp, companion_path(&self.stem, "cbp")),
+            (&self.cbt_tmp, companion_path(&self.stem, "cbt")),
+            (&self.cbc_tmp, companion_path(&self.stem, "cbc")),
+            (&self.cbs_tmp, companion_path(&self.stem, "cbs")),
         ];
         if need_wide {
-            staged.push((&self.cbj_tmp, self.stem.with_extension("cbj")));
+            staged.push((&self.cbj_tmp, companion_path(&self.stem, "cbj")));
         }
         // Install .cbh last so readers never observe a new header before its
         // companion files are in place.
-        staged.push((&self.cbh_tmp, self.stem.with_extension("cbh")));
+        staged.push((&self.cbh_tmp, companion_path(&self.stem, "cbh")));
 
         let mut total_bytes = 0u64;
         for (tmp, _) in &staged {

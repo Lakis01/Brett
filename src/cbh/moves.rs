@@ -468,7 +468,7 @@ impl Walker<'_> {
         let before = self.game.nodes[self.current].pos.clone();
         let after = before
             .clone()
-            .swap_turn()
+            .play_null_move()
             .context("null move leaves the side to move in check")?;
         let ply = Ply {
             san: "--".to_string(),
@@ -695,7 +695,7 @@ pub(super) fn square(file: u8, rank: u8) -> Square {
     Square::from_coords(File::new(u32::from(file)), Rank::new(u32::from(rank)))
 }
 
-fn step(from: Square, file_delta: i8, rank_delta: i8) -> Square {
+pub(super) fn step(from: Square, file_delta: i8, rank_delta: i8) -> Square {
     let file = ((from.file().to_u32() as i8 + file_delta) & 7) as u8;
     let rank = ((from.rank().to_u32() as i8 + rank_delta) & 7) as u8;
     square(file, rank)

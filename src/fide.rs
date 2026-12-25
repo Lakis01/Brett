@@ -69,7 +69,9 @@ fn extract_block_text(html: &str, class_marker: &str) -> Option<String> {
     let rest = &html[marker_pos..];
     let tag_gt = rest.find('>')? + 1;
     let body = &rest[tag_gt..];
-    let block_end = body.find("</div>").unwrap_or_else(|| body.len().min(512));
+    let block_end = body
+        .find("</div>")
+        .unwrap_or_else(|| body.floor_char_boundary(body.len().min(512)));
     let raw = &body[..block_end];
     let mut cleaned = String::with_capacity(raw.len());
     let mut in_tag = false;
@@ -91,7 +93,9 @@ fn extract_block_text(html: &str, class_marker: &str) -> Option<String> {
 fn extract_block_rating(html: &str, class_marker: &str) -> Option<u16> {
     let marker_pos = html.find(class_marker)?;
     let rest = &html[marker_pos..];
-    let block_end = rest.find("</div>").unwrap_or_else(|| rest.len().min(512));
+    let block_end = rest
+        .find("</div>")
+        .unwrap_or_else(|| rest.floor_char_boundary(rest.len().min(512)));
     let block = &rest[..block_end];
     let p_open = block.find("<p>")? + 3;
     let after_p = &block[p_open..];

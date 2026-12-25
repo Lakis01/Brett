@@ -239,7 +239,11 @@ pub fn find_battlegrounds(
             }
             // Fallback when neither repertoire nor user book covers this node.
             if next_moves.is_empty() && st.san_line.len() < 4 {
-                let opp_stats = opp_book.moves_for_color(key, our_color.other());
+                let opp_stats = opp_book.filtered_replies(
+                    key,
+                    our_color.other(),
+                    &crate::players::PrepFilterConfig::default(),
+                );
                 let top_moves: Vec<_> = opp_stats.into_iter().take(2).collect();
                 let total: f64 = top_moves.iter().map(|m| f64::from(m.games)).sum();
                 if total > 0.0 {
@@ -560,8 +564,21 @@ pub fn analyze_clock_profile(games: &[Game], player_keys: &[String]) -> Option<C
             .unwrap_or(0.0);
         let inc_secs = game
             .header("TimeControl")
-            .and_then(|tc| tc.split('+').nth(1))
-            .and_then(|s| s.trim().parse::<f32>().ok())
+            .and_then(|tc| tc.split(':').next())
+            .and_then(|stage| stage.split('+').nth(1))
+            .and_then(|s| {
+                let trimmed = s.trim();
+                let prefix_len = trimmed
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                    .count();
+                if prefix_len == 0 {
+                    None
+                } else {
+                    trimmed[..prefix_len].parse::<f32>().ok()
+                }
+            })
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0);
 
         let mut prev_clk: Option<f32> = None;

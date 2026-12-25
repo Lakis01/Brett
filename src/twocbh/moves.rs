@@ -155,8 +155,7 @@ impl Parser<'_> {
                 0 => {
                     let before = game.nodes[current].pos.clone();
                     let after = before
-                        .clone()
-                        .swap_turn()
+                        .play_null_move()
                         .context("null move leaves the side to move in check")?;
                     let ply = Ply {
                         san: "--".to_string(),

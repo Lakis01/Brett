@@ -86,6 +86,7 @@ struct ScidWriter {
     name_tmp: PathBuf,
     game_tmp: PathBuf,
     index_tmp: PathBuf,
+    entries_tmp: PathBuf,
     game_file: Option<BufWriter<File>>,
     entries_file: Option<BufWriter<File>>,
     names: [NameTable; 4],
@@ -161,6 +162,7 @@ impl ScidWriter {
             name_tmp,
             game_tmp,
             index_tmp,
+            entries_tmp,
             game_file: Some(BufWriter::new(game_file)),
             entries_file: Some(BufWriter::new(entries_file)),
             names: std::array::from_fn(|_| NameTable::default()),
@@ -369,6 +371,7 @@ impl ScidWriter {
         .context("writing the SCID index")?;
 
         drop(entries_file);
+        let _ = fs::remove_file(&self.entries_tmp);
         let game_file = self
             .game_file
             .take()
@@ -962,12 +965,22 @@ impl MoveEncoder<'_> {
             let Some(&main) = children.first() else {
                 break;
             };
+            let before_lists = if children.len() > 1 {
+                Some(lists.clone())
+            } else {
+                None
+            };
             self.encode_node_move(main, &pos, &mut lists)?;
 
             for &variation in &children[1..] {
                 self.out.push(13);
                 self.counts.variations += 1;
-                self.encode_variation(variation, &pos, lists.clone(), depth + 1)?;
+                self.encode_variation(
+                    variation,
+                    &pos,
+                    before_lists.as_ref().expect("saved pre-move lists").clone(),
+                    depth + 1,
+                )?;
             }
 
             current = main;
@@ -1695,5 +1708,32 @@ mod tests {
         .unwrap();
         let error = write_database(&path, "960", games.into_iter().map(Ok)).unwrap_err();
         assert!(error.to_string().contains("Chess960"));
+    }
+
+    #[test]
+    fn variation_after_capture_round_trips_through_scid_library() {
+        let dir = TempDir::new();
+        let path = dir.path();
+        let pgn = br#"[Event "VarTest"]
+[Site "Test"]
+[Date "2026.10.27"]
+[Round "1"]
+[White "A"]
+[Black "B"]
+[Result "1-0"]
+
+1. e4 d5 2. exd5 Qxd5 (2... Nf6 3. d4 Nxd5) 3. Nc3 Qa5 1-0
+"#;
+        let games = parse_pgn(pgn).unwrap();
+        write_database(&path, "var", games.into_iter().map(Ok)).unwrap();
+        let lib = crate::scid::ScidLibrary::open(path).unwrap();
+        let loaded = lib.load(0).unwrap();
+        assert_eq!(loaded.mainline_len(), 6);
+        // After 2. exd5 (node 3), Black has both Qxd5 and Nf6.
+        let after_exd5 = loaded.mainline()[2];
+        assert_eq!(loaded.nodes[after_exd5].children.len(), 2);
+        let nf6 = loaded.nodes[after_exd5].children[1];
+        assert_eq!(loaded.nodes[nf6].mv.as_ref().unwrap().san, "Nf6");
+        assert_eq!(loaded.nodes[nf6].children.len(), 1);
     }
 }

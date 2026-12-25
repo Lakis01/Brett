@@ -216,14 +216,24 @@ pub fn extract_pgn_from_zip(bytes: &[u8]) -> Result<Vec<u8>> {
             bail!("ZIP entry '{name}' payload extends past archive end");
         }
         let payload = &bytes[data_start..data_end];
+        const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+        let remaining = MAX_DECOMPRESSED_BYTES.saturating_sub(out.len());
         let mut entry_bytes = Vec::new();
         match method {
-            0 => entry_bytes.extend_from_slice(payload),
+            0 => {
+                if payload.len() > remaining {
+                    bail!("ZIP archive exceeds {MAX_DECOMPRESSED_BYTES} byte extraction limit");
+                }
+                entry_bytes.extend_from_slice(payload);
+            }
             8 => {
-                let mut decoder = DeflateDecoder::new(payload);
+                let mut decoder = DeflateDecoder::new(payload).take((remaining + 1) as u64);
                 decoder
                     .read_to_end(&mut entry_bytes)
                     .with_context(|| format!("decompressing '{name}'"))?;
+                if entry_bytes.len() > remaining {
+                    bail!("ZIP entry '{name}' exceeds {MAX_DECOMPRESSED_BYTES} byte extraction limit");
+                }
             }
             other => bail!("Unsupported ZIP compression method {other} for '{name}'"),
         }
@@ -472,11 +482,11 @@ pub fn parse_twic_index_html(html: &str) -> Vec<TwicIssue> {
         // Look inside surrounding <tr>...</tr> if present for release date.
         let tr_start = lower[..pos]
             .rfind("<tr")
-            .unwrap_or_else(|| pos.saturating_sub(240));
+            .unwrap_or_else(|| lower.floor_char_boundary(pos.saturating_sub(240)));
         let tr_end = lower[pos..]
             .find("</tr>")
             .map(|r| pos + r + 5)
-            .unwrap_or_else(|| (pos + 240).min(html.len()));
+            .unwrap_or_else(|| html.ceil_char_boundary((pos + 240).min(html.len())));
         let row_slice = &html[tr_start..tr_end];
         let date_pair = parse_date_hint(row_slice);
         out.push(TwicIssue {
@@ -796,9 +806,15 @@ pub fn fetch_twic_index_cached(force_refresh: bool) -> Result<Vec<TwicIssue>> {
     if fs::create_dir_all(&dir).is_ok()
         && let Ok(bytes) = serde_json::to_vec(&payload)
     {
-        let tmp = dir.join(format!("index.json.tmp.{}", std::process::id()));
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("index.json.tmp.{}.{seq}", std::process::id()));
         if fs::write(&tmp, &bytes).is_ok() {
-            let _ = fs::rename(&tmp, &cache_path);
+            if fs::rename(&tmp, &cache_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
     Ok(issues)
@@ -829,9 +845,18 @@ pub fn download_twic_issue_cached(issue_num: u32) -> Result<Vec<Game>> {
     };
     let parsed = parse_pgn(&pgn_bytes).with_context(|| format!("parsing PGN from {url}"))?;
     if !parsed.is_empty() && fs::create_dir_all(&dir).is_ok() {
-        let tmp = dir.join(format!("twic{issue_num}.pgn.tmp.{}", std::process::id()));
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            "twic{issue_num}.pgn.tmp.{}.{seq}",
+            std::process::id()
+        ));
         if fs::write(&tmp, &pgn_bytes).is_ok() {
-            let _ = fs::rename(&tmp, &pgn_path);
+            if fs::rename(&tmp, &pgn_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
     Ok(parsed)

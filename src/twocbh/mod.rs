@@ -230,7 +230,7 @@ pub(crate) fn collect_brett_annotations(game: &Game) -> Vec<BrettNodeAnnotation>
     out
 }
 
-fn load_brettann_sidecar(path: &Path) -> Option<Arc<BrettAnnotationMap>> {
+pub(super) fn load_brettann_sidecar(path: &Path) -> Option<Arc<BrettAnnotationMap>> {
     if !path.is_file() {
         return None;
     }
@@ -1119,7 +1119,7 @@ impl TwoCbhLibrary {
         }
         // Fallback: match event entity ids first, then scan raw `.2cbh` records
         // without allocating headers (bounded so large unindexed DBs never stall the UI).
-        let bound = self.entity_bound();
+        let bound = self.names.entity_count();
         let mut matching_events = std::collections::HashSet::new();
         for entity in 0..bound as u32 {
             let (place, title) = self.names.event(entity);
@@ -1137,7 +1137,7 @@ impl TwoCbhLibrary {
         let mut out = Vec::new();
         for entry in &self.entries {
             if let Ok(record) = self.file.record(entry.id) {
-                let event_id = le_u32(&record[0x10..0x14]);
+                let event_id = le_u32(&record[0x28..0x2c]);
                 if matching_events.contains(&event_id) {
                     out.push(entry.id);
                 }
@@ -1719,7 +1719,7 @@ impl GameLibrary for TwoCbhLibrary {
     }
 
     fn filter(&self, needle: &str) -> Vec<usize> {
-        crate::library::filter_games(&self.games, needle)
+        TwoCbhLibrary::filter(self, needle)
     }
 
     fn tournament_categories(&self) -> Option<Vec<MegaTournamentCategory>> {
@@ -2334,7 +2334,7 @@ fn text_lang_info(lang_id: u32) -> (&'static str, &'static str) {
 pub fn html_has_readable_text(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     let mut i = 0usize;
-    while i < html.len() {
+    'outer: while i < html.len() {
         let b = html.as_bytes()[i];
         if b == b'<' {
             for skip in ["<head", "<style", "<script", "<!--"] {
@@ -2347,7 +2347,7 @@ pub fn html_has_readable_text(html: &str) -> bool {
                     };
                     if let Some(end_rel) = lower[i..].find(close) {
                         i += end_rel + close.len();
-                        break;
+                        continue 'outer;
                     }
                     return false;
                 }

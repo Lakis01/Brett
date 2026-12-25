@@ -111,8 +111,8 @@ impl ReviewKey {
     ) -> Self {
         let mainline = game.mainline();
         let book_plies = book_plies.min(mainline.len());
-        let positions = mainline
-            .into_iter()
+        let positions = std::iter::once(0usize)
+            .chain(mainline)
             .map(|node| {
                 let position = &game.nodes[node].pos;
                 (
@@ -474,7 +474,13 @@ impl ReviewState {
             self.next += 1;
         }
         if self.next >= self.positions.len() {
-            self.running = false;
+            if self.two_pass_enabled && !self.in_deepen_pass {
+                self.in_deepen_pass = true;
+                self.build_deepen_queue();
+            }
+            if !self.in_deepen_pass || self.deepen_queue.is_empty() {
+                self.running = false;
+            }
         }
         hits
     }
@@ -687,10 +693,20 @@ impl ReviewState {
     pub fn note_info(&mut self, request: u64, info: EngineInfo) {
         if self.request == Some(request) {
             let mpv = info.multipv.max(1);
-            if mpv == 1 || self.last_info.is_none() {
+            let is_bound = info.bound.is_some();
+            let has_exact_mpv = self
+                .last_infos
+                .get(&mpv)
+                .is_some_and(|existing| existing.bound.is_none());
+            if is_bound && has_exact_mpv {
+                return;
+            }
+            if (mpv == 1 && (!is_bound || self.last_info.as_ref().is_none_or(|e| e.bound.is_some())))
+                || self.last_info.is_none()
+            {
                 self.last_info = Some(info.clone());
             }
-            if info.depth <= 2 {
+            if info.depth <= 2 && !is_bound {
                 self.shallow_infos.insert(mpv, info.clone());
             }
             self.last_infos.insert(mpv, info);
@@ -1513,19 +1529,26 @@ fn parse_time_control_header(tc: Option<&str>) -> (Option<f64>, f64) {
     else {
         return (None, 0.0);
     };
-    let stage = raw.split(':').next().unwrap_or(raw);
+    let mut stages = raw.split(':');
+    let stage = stages.next().unwrap_or(raw);
     let after_moves = stage.rsplit('/').next().unwrap_or(stage);
     let mut parts = after_moves.split('+');
     let base = parts
         .next()
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|&b| b > 0.0);
-    let inc = parts
+        .filter(|&b| b.is_finite() && b > 0.0);
+    let mut inc = parts
         .next()
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(0.0)
-        .max(0.0);
-    (base, inc)
+        .filter(|&v| v.is_finite() && v >= 0.0);
+    if inc.is_none() {
+        inc = stages.find_map(|st| {
+            st.split_once('+')
+                .and_then(|(_, right)| right.trim().parse::<f64>().ok())
+                .filter(|&v| v.is_finite() && v >= 0.0)
+        });
+    }
+    (base, inc.unwrap_or(0.0))
 }
 
 fn time_trouble_threshold_secs(initial_secs: Option<f64>) -> f64 {
@@ -1902,7 +1925,7 @@ pub fn explain_move(mov: &MoveReview) -> Option<String> {
             format!("Allows forced mate in {m}")
         } else if let Some(Score::Mate(m)) = mov.eval_before
             && m > 0
-            && !matches!(mov.eval_after, Some(Score::Mate(n)) if n < 0)
+            && !matches!(mov.eval_after, Some(Score::Mate(n)) if n <= 0)
         {
             format!("Missed forced mate in {m}")
         } else if let (Some(wb), Some(wa)) = (mov.win_before, mov.win_after) {

@@ -180,7 +180,7 @@ fn lifespan_years_from_texts(description: &str, extract: &str) -> (Option<i32>, 
         .iter()
         .filter_map(|verb| extract.to_ascii_lowercase().find(verb))
         .min()
-        .unwrap_or_else(|| extract.len().min(180));
+        .unwrap_or_else(|| extract.floor_char_boundary(extract.len().min(180)));
     let lead = &extract[..lead_limit];
     let mut rest = lead;
     while let Some(open) = rest.find('(') {
@@ -256,7 +256,9 @@ fn title_awards_from_texts(description: &str, extract: &str) -> Vec<TitleAward> 
     };
     let extract_award_year = |text: &str, match_end: usize| -> Option<i32> {
         let rest = &text[match_end..];
-        let sentence_end = rest.find(['.', ';', '\n']).unwrap_or(rest.len()).min(64);
+        let sentence_end = rest.floor_char_boundary(
+            rest.find(['.', ';', '\n']).unwrap_or(rest.len()).min(64),
+        );
         let window = &rest[..sentence_end];
         let mut search_from = 0;
         while let Some(rel) = window[search_from..].find("in ") {
@@ -1091,8 +1093,10 @@ fn country_period_from_value(value: &Value) -> Option<CountryPeriod> {
 }
 
 fn year_range_after(text: &str, marker: &str) -> Option<(i32, i32)> {
-    let start = text.to_lowercase().find(&marker.to_lowercase())? + marker.len();
-    let tail = &text[start..];
+    let lower = text.to_lowercase();
+    let marker_lower = marker.to_lowercase();
+    let start = lower.find(&marker_lower)? + marker_lower.len();
+    let tail = &lower[start..];
     let open = tail.find('(')?;
     let close = tail[open + 1..].find(')')? + open + 1;
     let range = &tail[open + 1..close];
@@ -1103,8 +1107,10 @@ fn year_range_after(text: &str, marker: &str) -> Option<(i32, i32)> {
 }
 
 fn year_after(text: &str, marker: &str) -> Option<i32> {
-    let start = text.to_lowercase().find(&marker.to_lowercase())? + marker.len();
-    let digits: String = text[start..]
+    let lower = text.to_lowercase();
+    let marker_lower = marker.to_lowercase();
+    let start = lower.find(&marker_lower)? + marker_lower.len();
+    let digits: String = lower[start..]
         .trim_start()
         .chars()
         .take_while(|ch| ch.is_ascii_digit())
@@ -1310,26 +1316,49 @@ fn country_periods_from_texts(description: &str, extract: &str) -> Vec<CountryPe
     if lower.contains("nazi germany")
         && let Some((start, end)) = year_range_after(extract, "Nazi Germany")
     {
-        periods = vec![
-            CountryPeriod {
-                code: "EST".to_string(),
-                start_year: None,
-                end_year: Some(1940),
-                context: None,
-            },
-            CountryPeriod {
-                code: "GER".to_string(),
-                start_year: Some(start),
-                end_year: Some(end),
-                context: Some("Nazi Germany".to_string()),
-            },
-            CountryPeriod {
-                code: "URS".to_string(),
-                start_year: Some(end),
-                end_year: Some(1975),
-                context: None,
-            },
-        ];
+        let has_est_and_urs = (periods.iter().any(|p| p.code == "EST")
+            && periods.iter().any(|p| p.code == "URS"))
+            || (lower.contains("estonian") && lower.contains("soviet"));
+        if has_est_and_urs {
+            periods = vec![
+                CountryPeriod {
+                    code: "EST".to_string(),
+                    start_year: None,
+                    end_year: Some(1940),
+                    context: None,
+                },
+                CountryPeriod {
+                    code: "GER".to_string(),
+                    start_year: Some(start),
+                    end_year: Some(end),
+                    context: Some("Nazi Germany".to_string()),
+                },
+                CountryPeriod {
+                    code: "URS".to_string(),
+                    start_year: Some(end),
+                    end_year: Some(1975),
+                    context: None,
+                },
+            ];
+        } else {
+            let mut annotated = false;
+            for p in &mut periods {
+                if p.code == "GER" {
+                    p.start_year.get_or_insert(start);
+                    p.end_year.get_or_insert(end);
+                    p.context = Some("Nazi Germany".to_string());
+                    annotated = true;
+                }
+            }
+            if !annotated {
+                periods.push(CountryPeriod {
+                    code: "GER".to_string(),
+                    start_year: Some(start),
+                    end_year: Some(end),
+                    context: Some("Nazi Germany".to_string()),
+                });
+            }
+        }
     }
 
     let (born, died) = lifespan_years_from_texts(description, extract);
@@ -2016,7 +2045,23 @@ impl Cache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        fs::write(path, self.to_json()).with_context(|| format!("writing {}", path.display()))
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.{}.{seq}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("wiki"),
+            std::process::id(),
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        if let Err(err) = fs::write(&tmp_path, self.to_json()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("writing {}", tmp_path.display()));
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("renaming {} to {}", tmp_path.display(), path.display()));
+        }
+        Ok(())
     }
 
     fn trim(&mut self) {

@@ -191,7 +191,7 @@ pub fn import(
         fs::create_dir_all(parent)
             .with_context(|| format!("creating online import cache {}", parent.display()))?;
     }
-    fs::write(&path, body.as_bytes())
+    write_file_atomic(&path, body.as_bytes())
         .with_context(|| format!("writing imported games to {}", path.display()))?;
 
     Ok(ImportResult {
@@ -299,6 +299,9 @@ pub fn fetch_player_games_filtered_with_token(
                             if !fresh.is_empty() {
                                 fresh.extend(merged);
                                 merged = fresh;
+                                write_games_cache(&cache_path, &merged).unwrap_or_else(|err| {
+                                    tracing::warn!("writing Lichess cache: {err:#}")
+                                });
                             }
                         }
                         Ok(_) => {}
@@ -307,8 +310,6 @@ pub fn fetch_player_games_filtered_with_token(
                         }
                     }
                 }
-                write_games_cache(&cache_path, &merged)
-                    .unwrap_or_else(|err| tracing::warn!("writing Lichess cache: {err:#}"));
                 merged
             } else if max_games == usize::MAX || max_games > 500 {
                 // Full unfiltered history (paged at 10000) populates cache.
@@ -1010,7 +1011,7 @@ pub fn candidate_matches_query(query: &str, candidate_name: &str) -> bool {
             .cloned()
             .collect();
 
-        let (cand_surname, cand_given_tokens) = if let Some((head, tail)) =
+        let (cand_surname, cand_given_tokens, alt_cand) = if let Some((head, tail)) =
             candidate_name.split_once(',')
         {
             let s = normalized_name_tokens(head).join("");
@@ -1026,12 +1027,10 @@ pub fn candidate_matches_query(query: &str, candidate_name: &str) -> bool {
                     }
                 })
                 .collect();
-            (s, g)
+            (s, g, None)
         } else {
-            let c_tokens = normalized_name_tokens(candidate_name);
-            let s = c_tokens.first().cloned().unwrap_or_default();
-            let g = if c_tokens.len() > 1 {
-                c_tokens[1..]
+            let strip_titles = |slice: &[String]| -> Vec<String> {
+                slice
                     .iter()
                     .filter(|t| {
                         !["dr", "prof", "ing", "mag", "dipl", "jr", "sr"].contains(&t.as_str())
@@ -1045,42 +1044,65 @@ pub fn candidate_matches_query(query: &str, candidate_name: &str) -> bool {
                         }
                     })
                     .collect()
+            };
+            let c_tokens = normalized_name_tokens(candidate_name);
+            let s_first = c_tokens.first().cloned().unwrap_or_default();
+            let g_rest = if c_tokens.len() > 1 {
+                strip_titles(&c_tokens[1..])
             } else {
                 Vec::new()
             };
-            (s, g)
+            let alt = if c_tokens.len() > 1 {
+                let s_last = c_tokens.last().cloned().unwrap_or_default();
+                let g_init = strip_titles(&c_tokens[..c_tokens.len() - 1]);
+                Some((s_last, g_init))
+            } else {
+                None
+            };
+            (s_first, g_rest, alt)
         };
 
-        let surname_matches = query_surname == cand_surname
-            || cand_surname.split_whitespace().any(|t| t == query_surname)
-            || token_match(&query_surname, &cand_surname).is_some_and(|s| s >= 0.8);
-        if !surname_matches {
-            return false;
-        }
-
-        if !query_given_tokens.is_empty() && !cand_given_tokens.is_empty() {
-            let given_matches = query_given_tokens.iter().any(|q_g| {
-                cand_given_tokens.iter().any(|c_g| {
-                    if q_g == c_g {
-                        return true;
-                    }
-                    if (q_g.chars().count() == 1 && c_g.starts_with(q_g))
-                        || (c_g.chars().count() == 1 && q_g.starts_with(c_g))
-                    {
-                        return true;
-                    }
-                    if let (Some(q_first), Some(c_first)) = (q_g.chars().next(), c_g.chars().next())
-                        && q_first == c_first
-                        && (q_g.chars().count() == 1 || c_g.chars().count() == 1)
-                    {
-                        return true;
-                    }
-                    token_match(q_g, c_g).is_some_and(|s| s >= 0.75)
-                })
-            });
-            if !given_matches {
+        let pair_matches = |c_surname: &str, c_given: &[String]| -> bool {
+            let surname_matches = query_surname == c_surname
+                || c_surname.split_whitespace().any(|t| t == query_surname)
+                || token_match(&query_surname, c_surname).is_some_and(|s| s >= 0.8);
+            if !surname_matches {
                 return false;
             }
+            if !query_given_tokens.is_empty() && !c_given.is_empty() {
+                let given_matches = query_given_tokens.iter().any(|q_g| {
+                    c_given.iter().any(|c_g| {
+                        if q_g == c_g {
+                            return true;
+                        }
+                        if (q_g.chars().count() == 1 && c_g.starts_with(q_g))
+                            || (c_g.chars().count() == 1 && q_g.starts_with(c_g))
+                        {
+                            return true;
+                        }
+                        if let (Some(q_first), Some(c_first)) =
+                            (q_g.chars().next(), c_g.chars().next())
+                            && q_first == c_first
+                            && (q_g.chars().count() == 1 || c_g.chars().count() == 1)
+                        {
+                            return true;
+                        }
+                        token_match(q_g, c_g).is_some_and(|s| s >= 0.75)
+                    })
+                });
+                if !given_matches {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if !pair_matches(&cand_surname, &cand_given_tokens)
+            && !alt_cand
+                .as_ref()
+                .is_some_and(|(s, g)| pair_matches(s, g))
+        {
+            return false;
         }
     }
 
@@ -1855,23 +1877,37 @@ pub fn online_cache_dir() -> PathBuf {
     cache_root().join("online")
 }
 
+fn sanitize_cache_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
+        "invalid".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Lichess incremental cache: unfiltered full history, newest first.
 pub fn lichess_cache_path(username: &str) -> PathBuf {
     online_cache_dir()
         .join("lichess")
-        .join(format!("{}.pgn", username.trim().to_lowercase()))
+        .join(format!("{}.pgn", sanitize_cache_segment(username)))
 }
 
 /// Chess.com per-month cache directory for one user.
 pub fn chesscom_cache_dir(username: &str) -> PathBuf {
     online_cache_dir()
         .join("chesscom")
-        .join(username.trim().to_lowercase())
+        .join(sanitize_cache_segment(username))
 }
 
 /// One immutable (or current/previous) month archive file.
 pub fn chesscom_cache_path(username: &str, year_month: &str) -> PathBuf {
-    chesscom_cache_dir(username).join(format!("{year_month}.pgn"))
+    chesscom_cache_dir(username).join(format!("{}.pgn", sanitize_cache_segment(year_month)))
 }
 
 /// Total bytes used by the online game cache.
@@ -1911,6 +1947,9 @@ pub fn cached_game_count(source: OnlineSource, username: &str) -> usize {
         };
         // `[Event ` starts every game in our caches.
         text.matches("[Event ").count()
+    }
+    if validate_query(source, username).is_err() {
+        return 0;
     }
     match source {
         OnlineSource::Lichess => count_pgn_file(&lichess_cache_path(username)),
@@ -2000,11 +2039,17 @@ fn parse_ymd(text: &str) -> Option<(i64, u32, u32)> {
     if parts.len() != 3 {
         return None;
     }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
+    let y: i64 = parts[0].parse().ok()?;
+    let m: u32 = parts[1].parse().ok()?;
+    let d: u32 = parts[2].parse().ok()?;
+    if !(1900..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    if civil_from_days(days) != (y, m, d) {
+        return None;
+    }
+    Some((y, m, d))
 }
 
 fn parse_hms(text: &str) -> Option<(u32, u32, u32)> {
@@ -2013,9 +2058,12 @@ fn parse_hms(text: &str) -> Option<(u32, u32, u32)> {
     if parts.is_empty() {
         return Some((0, 0, 0));
     }
-    let h = parts.first().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let m = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
-    let s = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+    let h: u32 = parts.first()?.parse().ok()?;
+    let m: u32 = parts.get(1).map(|p| p.parse().ok()).unwrap_or(Some(0))?;
+    let s: u32 = parts.get(2).map(|p| p.parse().ok()).unwrap_or(Some(0))?;
+    if h > 23 || m > 59 || s > 59 {
+        return None;
+    }
     Some((h, m, s))
 }
 
@@ -2031,11 +2079,13 @@ pub fn game_timestamp_ms(game: &domain::Game) -> Option<u64> {
         .and_then(parse_hms)
         .unwrap_or((0, 0, 0));
     let days = days_from_civil(y, m, d);
-    let secs = days * 86_400 + hh as i64 * 3600 + mm as i64 * 60 + ss as i64;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hh as i64 * 3600 + mm as i64 * 60 + ss as i64)?;
     if secs < 0 {
         None
     } else {
-        Some((secs as u64) * 1000)
+        (secs as u64).checked_mul(1000)
     }
 }
 
@@ -2144,6 +2194,27 @@ fn fetch_lichess_games_paged(
     Ok(collected)
 }
 
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{seq}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("online"),
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing temp file {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!("renaming {} to {}", tmp.display(), path.display())
+        });
+    }
+    Ok(())
+}
+
 fn write_games_cache(path: &std::path::Path, games: &[domain::Game]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -2153,7 +2224,7 @@ fn write_games_cache(path: &std::path::Path, games: &[domain::Game]) -> Result<(
     for game in games {
         text.push_str(&crate::pgn::game_to_pgn(game));
     }
-    fs::write(path, text.as_bytes())
+    write_file_atomic(path, text.as_bytes())
         .with_context(|| format!("writing online cache to {}", path.display()))?;
     Ok(())
 }

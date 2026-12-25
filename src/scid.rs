@@ -183,8 +183,10 @@ impl ScidLibrary {
             .and_then(|file| unsafe { Mmap::map(&file) }.ok());
 
         // Best-effort `.brettacc` CSR sidecar for O(1) event/player lookups.
+        // Never write into the database directory on open; auto-built sidecars
+        // live under `$XDG_CACHE_HOME/brett/scid/`.
         let accelerator = ScidAccelerator::load(path).ok().flatten().or_else(|| {
-            let sidecar = ScidAccelerator::path_for(path);
+            let sidecar = ScidAccelerator::cache_path_for(path);
             let library = ScidLibrary {
                 path: path.to_path_buf(),
                 name_path: name_path.clone(),
@@ -564,7 +566,7 @@ impl GameLibrary for ScidLibrary {
                     let decoded = decode_move(&cur_pos, &cur_lists, val, bytes, &mut cursor)?;
                     let (next_pos, next_lists) = match decoded.special {
                         Special::Null => {
-                            let next = cur_pos.clone().swap_turn().context("illegal null move")?;
+                            let next = cur_pos.play_null_move().context("illegal null move")?;
                             (next, cur_lists.clone())
                         }
                         Special::Castle(kingside) => {
@@ -752,7 +754,6 @@ fn parse_namebase(bytes: &[u8]) -> Result<Names> {
         if count == 0 {
             continue;
         }
-        let mut list: Vec<String> = Vec::with_capacity(count);
         let id_width = if count >= 65536 { 3 } else { 2 };
         let freq_width = if max_freq[kind] >= 65536 {
             3
@@ -761,9 +762,20 @@ fn parse_namebase(bytes: &[u8]) -> Result<Names> {
         } else {
             1
         };
+        let min_entry_bytes = id_width + freq_width + 1;
+        let max_possible = bytes.len().saturating_sub(cursor) / min_entry_bytes;
+        if count > max_possible {
+            bail!(
+                "SCID namebase count {count} for kind {kind} exceeds remaining bytes"
+            );
+        }
+        let mut list: Vec<String> = Vec::with_capacity(count.min(65_536));
         let mut previous: Vec<u8> = Vec::new();
         for i in 0..count {
             let id = read_width(bytes, &mut cursor, id_width)? as usize;
+            if id >= count {
+                bail!("SCID namebase id {id} out of bounds for count {count}");
+            }
             let _freq = read_width(bytes, &mut cursor, freq_width)?;
             let length = *bytes.get(cursor).context("truncated name length")? as usize;
             cursor += 1;
@@ -1330,8 +1342,7 @@ fn parse_fen(fen: &str) -> Result<Chess> {
 
 fn add_null_move(game: &mut Game, parent: usize, parent_pos: &Chess) -> Result<usize> {
     let after = parent_pos
-        .clone()
-        .swap_turn()
+        .play_null_move()
         .context("illegal null move")?;
     let id = game.nodes.len();
     game.nodes.push(Node {

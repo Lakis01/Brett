@@ -190,7 +190,7 @@ pub fn from_site_tag(site: Option<&str>) -> Option<Country> {
     if tokens.is_empty() {
         return None;
     }
-    for take in 1..=tokens.len().min(3) {
+    for take in (1..=tokens.len().min(3)).rev() {
         let candidate = tokens[tokens.len() - take..].join(" ");
         if candidate.chars().count() == 2 {
             continue;

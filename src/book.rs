@@ -602,6 +602,9 @@ fn abk_entry(mmap: &Mmap, index: usize) -> Result<AbkEntry> {
 }
 
 fn abk_move(pos: &Chess, entry: &AbkEntry) -> Option<Move> {
+    if entry.from >= 64 || entry.to >= 64 {
+        return None;
+    }
     let from = Square::new(u32::from(entry.from));
     let to = Square::new(u32::from(entry.to));
     let promotion = match entry.promotion.unsigned_abs() {
@@ -648,7 +651,17 @@ fn decode_polyglot_move(pos: &Chess, raw: u16) -> Option<Move> {
         4 => Some(Role::Queen),
         _ => return None,
     };
-    pos.legal_moves()
+    let legal = pos.legal_moves();
+    // Standard Polyglot encodes castling as king-onto-rook (e.g. e1h1).
+    if promotion.is_none()
+        && let Some(mv) = legal
+            .iter()
+            .copied()
+            .find(|mv| matches!(*mv, Move::Castle { king, rook } if king == from && rook == to))
+    {
+        return Some(mv);
+    }
+    legal
         .into_iter()
         .find(|mv| move_matches(*mv, from, to, promotion))
 }
@@ -1212,5 +1225,18 @@ mod tests {
         let raw = 28 | (12 << 6);
         let mv = decode_polyglot_move(&pos, raw).unwrap();
         assert_eq!(mv.to_uci(CastlingMode::Standard).to_string(), "e2e4");
+    }
+
+    #[test]
+    fn polyglot_decodes_king_onto_rook_castling() {
+        let fen: crate::chess::Fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"
+            .parse()
+            .unwrap();
+        let pos: Chess = fen.into_position(CastlingMode::Standard).unwrap();
+        // e1 (4) -> h1 (7) for O-O, e1 (4) -> a1 (0) for O-O-O
+        let oo = decode_polyglot_move(&pos, 7 | (4 << 6)).unwrap();
+        let ooo = decode_polyglot_move(&pos, 0 | (4 << 6)).unwrap();
+        assert_eq!(oo.to_uci(CastlingMode::Standard).to_string(), "e1g1");
+        assert_eq!(ooo.to_uci(CastlingMode::Standard).to_string(), "e1c1");
     }
 }

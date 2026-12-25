@@ -3,17 +3,19 @@
 //! A segment is an immutable memory-mapped file consisting of an 80-byte
 //! [`IndexHeader`] followed by `edge_count` sorted 120-byte [`EdgeRecord`]s.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use memmap2::{Mmap, MmapOptions};
 
 use super::{EDGE_SIZE, EdgeRecord, HEADER_LEN, IndexHeader, read_edge, write_edge};
 
+#[derive(Clone)]
 pub struct IndexSegment {
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
     header: IndexHeader,
     path: PathBuf,
 }
@@ -45,7 +47,7 @@ impl IndexSegment {
             );
         }
         Ok(Self {
-            mmap,
+            mmap: Arc::new(mmap),
             header,
             path: path.to_path_buf(),
         })
@@ -58,6 +60,10 @@ impl IndexSegment {
         records: &[EdgeRecord],
     ) -> Result<()> {
         let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating segment directory {}", parent.display()))?;
+        }
         let file =
             File::create(path).with_context(|| format!("creating segment {}", path.display()))?;
         let mut writer = BufWriter::new(file);

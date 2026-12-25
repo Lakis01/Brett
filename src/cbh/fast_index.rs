@@ -240,8 +240,7 @@ impl<F: ?Sized + FnMut(u64, u32)> FastMainlineWalker<'_, F> {
         }
         self.current_pos = self
             .current_pos
-            .clone()
-            .swap_turn()
+            .play_null_move()
             .context("null move leaves the side to move in check")?;
         self.total += 1;
         if let WalkOutput::Positions(visitor) = &mut self.output {
@@ -276,77 +275,65 @@ impl<F: ?Sized + FnMut(u64, u32)> FastMainlineWalker<'_, F> {
             (1, -2),
             (2, -1),
         ];
-        const Q: [(i8, i8); 8] = KING;
-        const R: [(i8, i8); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)];
-        const B: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, -1), (-1, 1)];
-
-        let step = |from: Square, dx: i8, dy: i8| -> Square {
-            let f = from.file().to_u32() as i8 + dx;
-            let r = from.rank().to_u32() as i8 + dy;
-            if !(0..=7).contains(&f) || !(0..=7).contains(&r) {
-                panic!("step runs off board: {from} + ({dx}, {dy})");
-            }
-            square(f as u8, r as u8)
-        };
-        let line = |offset: u8, dirs: &[(i8, i8)]| -> (i8, i8) {
-            let n = dirs.len() as u8;
-            let dir = dirs[(offset % n) as usize];
-            let dist = (offset / n + 1) as i8;
-            (dir.0 * dist, dir.1 * dist)
-        };
-
+        const Q: [(i8, i8); 4] = [(0, 1), (1, 0), (1, 1), (1, -1)];
+        const R: [(i8, i8); 2] = [(0, 1), (1, 0)];
+        const B: [(i8, i8); 2] = [(1, 1), (1, -1)];
         let us = self.current_pos.turn();
-        let (kind, index, delta) = match code {
-            1..=8 => (Role::King, 0, KING[(code - 1) as usize]),
-            9..=16 => (Role::Knight, 0, KNIGHT[(code - 9) as usize]),
-            17..=24 => (Role::Knight, 1, KNIGHT[(code - 17) as usize]),
-            25..=52 => (Role::Queen, 0, line(code - 25, &Q)),
-            53..=66 => (Role::Rook, 0, line(code - 53, &R)),
-            67..=80 => (Role::Rook, 1, line(code - 67, &R)),
-            81..=94 => (Role::Bishop, 0, line(code - 81, &B)),
-            95..=108 => (Role::Bishop, 1, line(code - 95, &B)),
-            109..=140 => {
-                let p = (code - 109) / 4;
+        let line = |k: u8, dirs: &[(i8, i8)]| {
+            let (file_delta, rank_delta) = dirs[(k / 7) as usize];
+            let steps = (k % 7 + 1) as i8;
+            (file_delta * steps, rank_delta * steps)
+        };
+        let (kind_idx, index, delta) = match code {
+            1..=8 => {
+                let from = self
+                    .current_pos
+                    .board()
+                    .king_of(us)
+                    .context("one-byte king move without a king")?;
+                let (df, dr) = KING[(code - 1) as usize];
+                return self.ordinary(from, super::moves::step(from, df, dr), None, u16::from(code));
+            }
+            9 => return self.castle(us, true, u16::from(code)),
+            10 => return self.castle(us, false, u16::from(code)),
+            11..=38 => (0, 0, line(code - 11, &Q)),
+            39..=52 => (1, 0, line(code - 39, &R)),
+            53..=66 => (1, 1, line(code - 53, &R)),
+            67..=80 => (2, 0, line(code - 67, &B)),
+            81..=94 => (2, 1, line(code - 81, &B)),
+            95..=102 => (3, 0, KNIGHT[(code - 95) as usize]),
+            103..=110 => (3, 1, KNIGHT[(code - 103) as usize]),
+            111..=142 => {
+                let (pawn, how) = ((code - 111) / 4, (code - 111) % 4);
                 let from = self
                     .pieces
-                    .pawn(us, p as usize)
-                    .with_context(|| format!("no pawn number {p}"))?;
-                let dir: i8 = if us == Color::White { 1 } else { -1 };
-                let (to, promo) = match (code - 109) % 4 {
-                    0 => (step(from, 0, dir), None),
-                    1 => (step(from, 0, 2 * dir), None),
-                    2 => (step(from, -1, dir), None),
-                    3 => (step(from, 1, dir), None),
-                    _ => unreachable!(),
-                };
-                return self.ordinary(from, to, promo, u16::from(code));
-            }
-            141..=142 => {
-                let to_cb = if code == 141 { 0x3e } else { 0x3a };
-                let to = from_stored_square(to_cb);
-                let back = if us == Color::White { 0 } else { 7 };
-                let from = square(4, back);
+                    .pawn(us, pawn.into())
+                    .with_context(|| format!("no pawn number {pawn} for {us:?}"))?;
+                let forward: i8 = if us == Color::White { 1 } else { -1 };
+                let (df, dr) = [
+                    (0, forward),
+                    (0, 2 * forward),
+                    (forward, forward),
+                    (-forward, forward),
+                ][how as usize];
+                let to = super::moves::step(from, df, dr);
+                if to.rank().to_u32() == 0 || to.rank().to_u32() == 7 {
+                    bail!("a promotion in a one-byte move");
+                }
                 return self.ordinary(from, to, None, u16::from(code));
             }
-            143..=170 => (Role::Queen, 1, line(code - 143, &Q)),
-            171..=198 => (Role::Queen, 2, line(code - 171, &Q)),
-            199..=212 => (Role::Rook, 2, line(code - 199, &R)),
-            213..=226 => (Role::Bishop, 2, line(code - 213, &B)),
-            227..=234 => (Role::Knight, 2, KNIGHT[(code - 227) as usize]),
+            143..=170 => (0, 1, line(code - 143, &Q)),
+            171..=198 => (0, 2, line(code - 171, &Q)),
+            199..=212 => (1, 2, line(code - 199, &R)),
+            213..=226 => (2, 2, line(code - 213, &B)),
+            227..=234 => (3, 2, KNIGHT[(code - 227) as usize]),
             _ => bail!("code {code} is not a move"),
-        };
-        let kind_idx = match kind {
-            Role::Queen => 0,
-            Role::Rook => 1,
-            Role::Bishop => 2,
-            Role::Knight => 3,
-            _ => 0,
         };
         let from = self
             .pieces
             .kind(us, kind_idx, index)
-            .with_context(|| format!("no {kind:?} number {}", index + 1))?;
-        let to = step(from, delta.0, delta.1);
+            .with_context(|| format!("no piece kind {kind_idx} number {}", index + 1))?;
+        let to = super::moves::step(from, delta.0, delta.1);
         self.ordinary(from, to, None, u16::from(code))
     }
 
@@ -635,5 +622,39 @@ mod tests {
 
         assert_eq!(streamed, expected);
         assert_eq!(streamed.len(), 1);
+    }
+
+    #[test]
+    fn stream_cbh_mainline_handles_compact_one_byte_moves() {
+        let start_pos = Chess::default();
+        // Encode 1. e4 e5 using compact 1-byte CBH pawn double-push code (128).
+        let mut compact = Compact::new(&tables::MODE_0, true);
+        compact.code(128);
+        compact.ply += 1;
+        compact.code(128);
+        compact.ply += 1;
+        let stream = compact.finish();
+
+        let mut game = Game::default();
+        crate::cbh::moves::decode_moves(&mut game, 0, &stream, false).unwrap();
+        assert_eq!(game.mainline_len(), 2);
+
+        let mut expected = Vec::new();
+        let mut curr = 0;
+        while let Some(&child) = game.nodes[curr].children.first() {
+            let parent_pos = &game.nodes[curr].pos;
+            let ply = game.nodes[child].mv.as_ref().unwrap();
+            let ucimove = crate::chess::UciMove::from_ascii(ply.uci.as_bytes()).unwrap();
+            let mv = ucimove.to_move(parent_pos).unwrap();
+            expected.push((parent_pos.position_hash(), encode_move(mv).unwrap()));
+            curr = child;
+        }
+        let mut streamed = Vec::new();
+        stream_cbh_mainline(&start_pos, 0, &stream, false, u32::MAX, &mut |key, code| {
+            streamed.push((key, code));
+        })
+        .unwrap();
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed, expected);
     }
 }

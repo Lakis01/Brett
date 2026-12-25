@@ -66,6 +66,13 @@ impl PhotoLibrary {
                 .try_into()
                 .expect("the header length was checked"),
         ) as usize;
+        let max_entries = mmap.len().saturating_sub(HEADER_LEN) / 9;
+        if count > max_entries {
+            bail!(
+                "{} claims {count} photo entries but can hold at most {max_entries}",
+                path.display()
+            );
+        }
 
         let mut cursor = HEADER_LEN;
         let mut entries = Vec::with_capacity(count);
@@ -150,14 +157,15 @@ impl PhotoLibrary {
         let index = self.matching_entry(name)?;
         let entry = self.entries.get(index)?;
         let surname = surname(name)?;
-        let tokens: Vec<&str> = entry.key.split_whitespace().collect();
+        let tokens: Vec<String> = name_tokens(&entry.key);
         let surname_index = tokens.iter().position(|token| {
-            *token == surname || (token.chars().count() == 1 && surname.starts_with(*token))
+            token.as_str() == surname
+                || (token.chars().count() == 1 && surname.starts_with(token.as_str()))
         })?;
         let given: Vec<&str> = tokens
             .iter()
             .enumerate()
-            .filter_map(|(index, token)| (index != surname_index).then_some(*token))
+            .filter_map(|(index, token)| (index != surname_index).then_some(token.as_str()))
             .collect();
         if given.len() != 1 {
             return None;
@@ -165,7 +173,7 @@ impl PhotoLibrary {
         Some(format!(
             "{} {}",
             title_case(given[0]),
-            title_case(tokens[surname_index])
+            title_case(&tokens[surname_index])
         ))
     }
 
@@ -240,11 +248,11 @@ fn entry_matches_name(entry_key: &str, name: &str) -> bool {
         return false;
     };
     let display = name_tokens(name);
-    let entry: Vec<&str> = entry_key.split_whitespace().collect();
-    let Some(surname_index) = entry
-        .iter()
-        .position(|token| *token == surname || (token.len() == 1 && surname.starts_with(token)))
-    else {
+    let entry: Vec<String> = name_tokens(entry_key);
+    let Some(surname_index) = entry.iter().position(|token| {
+        token.as_str() == surname
+            || (token.chars().count() == 1 && surname.starts_with(token.as_str()))
+    }) else {
         return false;
     };
 
@@ -254,9 +262,10 @@ fn entry_matches_name(entry_key: &str, name: &str) -> bool {
             continue;
         }
         let matched = display.iter().any(|display_token| {
-            *display_token == *token
-                || (token.len() == 1 && display_token.starts_with(token))
-                || (display_token.len() == 1 && token.starts_with(display_token))
+            display_token.as_str() == token.as_str()
+                || (token.chars().count() == 1 && display_token.starts_with(token.as_str()))
+                || (display_token.chars().count() == 1
+                    && token.starts_with(display_token.as_str()))
         });
         if !matched {
             return false;
@@ -468,17 +477,39 @@ fn store_custom_to_path(source: &Path, target: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating the portrait folder {}", dir.display()))?;
     }
-    let file = File::create(target)
-        .with_context(|| format!("creating the portrait {}", target.display()))?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(
+        ".{}.{}.{seq}.tmp",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("portrait"),
+        std::process::id(),
+    ));
+    let file = File::create(&tmp)
+        .with_context(|| format!("creating the portrait {}", tmp.display()))?;
     let writer = std::io::BufWriter::new(file);
-    image::codecs::webp::WebPEncoder::new_lossless(writer)
-        .encode(
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .with_context(|| format!("encoding the portrait {}", target.display()))?;
+    let encoded = image::codecs::webp::WebPEncoder::new_lossless(writer).encode(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    );
+    if let Err(err) = encoded {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("encoding the portrait {}", tmp.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "renaming the portrait {} to {}",
+                tmp.display(),
+                target.display()
+            )
+        });
+    }
     Ok(target.to_path_buf())
 }
 

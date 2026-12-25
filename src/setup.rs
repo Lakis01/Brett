@@ -761,6 +761,21 @@ fn draw_setup_board(
         state.selected_square = Some(sq);
     }
 
+    fn clear_castling_on_move(setup: &mut Setup, from: Square, to: Square, piece: Piece) {
+        setup.castling_rights &= !Bitboard::from_square(from);
+        setup.castling_rights &= !Bitboard::from_square(to);
+        if piece.role == Role::King {
+            let back_rank = if piece.color == Color::White {
+                Rank::First
+            } else {
+                Rank::Eighth
+            };
+            for file in File::ALL {
+                setup.castling_rights &= !Bitboard::from_square(Square::from_coords(file, back_rank));
+            }
+        }
+    }
+
     if response.drag_stopped() {
         if let Some(from) = state.drag_from_square.take() {
             if let Some(to) = hovered {
@@ -769,10 +784,7 @@ fn draw_setup_board(
                 {
                     state.setup.board.remove_piece_at(from);
                     state.setup.board.set_piece_at(to, piece);
-                    if state.setup.castling_rights.contains(from) {
-                        state.setup.castling_rights &= !Bitboard::from_square(from);
-                        state.setup.castling_rights |= Bitboard::from_square(to);
-                    }
+                    clear_castling_on_move(&mut state.setup, from, to, piece);
                     state.sync_fen();
                 }
             } else {
@@ -788,6 +800,12 @@ fn draw_setup_board(
         match state.tool {
             SetupTool::Piece(piece) => {
                 state.setup.board.set_piece_at(sq, piece);
+                let keep_rook = piece.role == Role::Rook
+                    && ((piece.color == Color::White && sq.rank() == Rank::First)
+                        || (piece.color == Color::Black && sq.rank() == Rank::Eighth));
+                if !keep_rook {
+                    state.setup.castling_rights &= !Bitboard::from_square(sq);
+                }
                 state.selected_square = None;
                 state.sync_fen();
             }
@@ -802,10 +820,7 @@ fn draw_setup_board(
                     if let Some(piece) = state.setup.board.piece_at(selected) {
                         state.setup.board.remove_piece_at(selected);
                         state.setup.board.set_piece_at(sq, piece);
-                        if state.setup.castling_rights.contains(selected) {
-                            state.setup.castling_rights &= !Bitboard::from_square(selected);
-                            state.setup.castling_rights |= Bitboard::from_square(sq);
-                        }
+                        clear_castling_on_move(&mut state.setup, selected, sq, piece);
                         state.selected_square = None;
                         state.sync_fen();
                     }

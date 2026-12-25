@@ -34,12 +34,20 @@ pub fn compact_segments(
                 .map(|s| s.path() == consolidated_path)
                 .unwrap_or(false)
         {
+            let (games, edges, positions, bytes) = guard.first().map_or((0, 0, 0, 0), |seg| {
+                (
+                    seg.game_count(),
+                    seg.edge_count(),
+                    seg.position_count(),
+                    seg.file_len(),
+                )
+            });
             return Ok(BuildReport {
-                games: target_index.game_count(),
-                edges: target_index.edge_count(),
-                positions: target_index.position_count(),
+                games,
+                edges,
+                positions,
                 elapsed: started.elapsed(),
-                bytes: target_index.file_len(),
+                bytes,
             });
         }
 

@@ -217,6 +217,20 @@ impl Chess {
         Chess::from_setup(setup, self.mode)
     }
 
+    /// Play a null move: flip the side to move, clear en passant, reset the
+    /// halfmove clock, and increment the fullmove number when Black passes.
+    pub fn play_null_move(&self) -> Result<Chess, PositionError> {
+        let mut setup = self.to_setup(EnPassantMode::Always);
+        let was_black = setup.turn == Color::Black;
+        setup.swap_turn();
+        setup.halfmoves = 0;
+        if was_black {
+            setup.fullmoves = NonZeroU32::new(setup.fullmoves.get().saturating_add(1))
+                .unwrap_or(setup.fullmoves);
+        }
+        Chess::from_setup(setup, self.mode)
+    }
+
     /// A 64-bit hash of the piece placement, side to move, castling rights,
     /// and legal en passant square. Clocks are not included.
     ///

@@ -158,10 +158,20 @@ fn score_result(result: &str) -> Option<(u8, u8)> {
     }
 }
 
-fn round_key(round: &str) -> (u8, String) {
-    match round.trim().parse::<f32>() {
-        Ok(v) => (0, format!("{v:013.5}")),
-        Err(_) => (1, round.to_string()),
+fn round_key(round: &str) -> (u8, Vec<u32>, String) {
+    let trimmed = round.trim();
+    if !trimmed.is_empty()
+        && trimmed
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.parse::<u32>().is_ok())
+    {
+        let parts: Vec<u32> = trimmed
+            .split('.')
+            .filter_map(|seg| seg.parse::<u32>().ok())
+            .collect();
+        (0, parts, String::new())
+    } else {
+        (1, Vec::new(), trimmed.to_string())
     }
 }
 
@@ -179,13 +189,15 @@ fn sorted_games(games: &[TournamentGame]) -> Vec<&TournamentGame> {
 fn player_elos(games: &[TournamentGame]) -> HashMap<String, Option<u32>> {
     let mut map: HashMap<String, Option<u32>> = HashMap::new();
     for g in games {
-        map.entry(g.white.clone()).or_insert(g.white_elo);
-        map.entry(g.black.clone()).or_insert(g.black_elo);
-        if map.get(g.white.as_str()) == Some(&None) && g.white_elo.is_some() {
-            map.insert(g.white.clone(), g.white_elo);
+        let we = g.white_elo.filter(|&e| e > 0);
+        let be = g.black_elo.filter(|&e| e > 0);
+        map.entry(g.white.clone()).or_insert(we);
+        map.entry(g.black.clone()).or_insert(be);
+        if map.get(g.white.as_str()) == Some(&None) && we.is_some() {
+            map.insert(g.white.clone(), we);
         }
-        if map.get(g.black.as_str()) == Some(&None) && g.black_elo.is_some() {
-            map.insert(g.black.clone(), g.black_elo);
+        if map.get(g.black.as_str()) == Some(&None) && be.is_some() {
+            map.insert(g.black.clone(), be);
         }
     }
     map
@@ -221,7 +233,8 @@ pub fn fide_elo_delta(player_elo: u32, games: &[(u32, f32)]) -> f32 {
         let expected = 1.0 / (1.0 + 10.0_f64.powf(diff / 400.0));
         delta += k * (f64::from(score) - expected);
     }
-    ((delta * 10.0).round() / 10.0) as f32
+    let rounded = ((delta * 10.0).round() / 10.0) as f32;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 /// Performance rating via inverted logistic curve, clamped at the ends.
@@ -274,6 +287,7 @@ pub fn build_crosstable(
         let ordered: Vec<String> = names.into_iter().collect();
         let entries = sorted_games(games)
             .into_iter()
+            .filter(|g| g.white != g.black)
             .map(|g| MatchGameEntry {
                 game_index: g.game_index,
                 white: g.white.clone(),
@@ -334,6 +348,9 @@ fn build_round_robin(
         let Some((w, b)) = score_result(&g.result) else {
             continue;
         };
+        if g.white == g.black {
+            continue;
+        }
         let wi = idx[g.white.as_str()];
         let bi = idx[g.black.as_str()];
         halves[wi] += u32::from(w);
@@ -382,9 +399,10 @@ fn build_round_robin(
         }
         sb[i] = s;
         buchholz[i] = bh;
-        if !opp_elos.is_empty() {
+        if !opp_pairs.is_empty() {
             let avg = opp_elos.iter().map(|e| f64::from(*e)).sum::<f64>() / opp_elos.len() as f64;
-            tpr_vec[i] = performance_rating(avg, f64::from(totals[i]), opp_elos.len());
+            let opp_score: f64 = opp_pairs.iter().map(|(_, sc)| f64::from(*sc)).sum();
+            tpr_vec[i] = performance_rating(avg, opp_score, opp_pairs.len());
         }
         if let Some(pe) = elo_map.get(&names[i]).copied().flatten()
             && !opp_pairs.is_empty()
@@ -404,14 +422,42 @@ fn build_round_robin(
                     .partial_cmp(&sb[a])
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .then_with(|| {
-                let da = vs.get(&(a, b)).copied().unwrap_or(0.0);
-                let db = vs.get(&(b, a)).copied().unwrap_or(0.0);
-                db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-            })
             .then_with(|| elo_of(b).cmp(&elo_of(a)))
             .then_with(|| names[a].cmp(&names[b]))
     });
+    // Break remaining (points, sb) ties via transitive direct-encounter mini-table.
+    let mut group_start = 0;
+    while group_start < order.len() {
+        let mut group_end = group_start + 1;
+        while group_end < order.len()
+            && (totals[order[group_end]] - totals[order[group_start]]).abs() < 1e-4
+            && (sb[order[group_end]] - sb[order[group_start]]).abs() < 1e-4
+        {
+            group_end += 1;
+        }
+        if group_end - group_start > 1 {
+            let group: Vec<usize> = order[group_start..group_end].to_vec();
+            let de_scores: HashMap<usize, f32> = group
+                .iter()
+                .map(|&player| {
+                    let score: f32 = group
+                        .iter()
+                        .filter(|&&opp| opp != player)
+                        .map(|&opp| vs.get(&(player, opp)).copied().unwrap_or(0.0))
+                        .sum();
+                    (player, score)
+                })
+                .collect();
+            order[group_start..group_end].sort_by(|&a, &b| {
+                de_scores[&b]
+                    .partial_cmp(&de_scores[&a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| elo_of(b).cmp(&elo_of(a)))
+                    .then_with(|| names[a].cmp(&names[b]))
+            });
+        }
+        group_start = group_end;
+    }
 
     let permute = |v: &[f32]| order.iter().map(|&i| v[i]).collect::<Vec<_>>();
     let points = permute(&totals);
@@ -461,6 +507,9 @@ fn build_swiss(games: &[TournamentGame], elo_map: &HashMap<String, Option<u32>>)
         let Some((w, b)) = score_result(&g.result) else {
             continue;
         };
+        if g.white == g.black {
+            continue;
+        }
         {
             let a = acc.get_mut(g.white.as_str()).expect("white entry");
             a.halves += u32::from(w);
@@ -526,7 +575,8 @@ fn build_swiss(games: &[TournamentGame], elo_map: &HashMap<String, Option<u32>>)
             } else {
                 let avg =
                     opp_elos.iter().map(|e| f64::from(*e)).sum::<f64>() / opp_elos.len() as f64;
-                performance_rating(avg, f64::from(points), a.scored.len())
+                let opp_score: f64 = opp_pairs.iter().map(|(_, sc)| f64::from(*sc)).sum();
+                performance_rating(avg, opp_score, opp_pairs.len())
             };
             let my_elo = elo_map.get(p).copied().flatten();
             let elo_delta = my_elo
@@ -552,20 +602,49 @@ fn build_swiss(games: &[TournamentGame], elo_map: &HashMap<String, Option<u32>>)
             .partial_cmp(&a.points)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.sb.partial_cmp(&a.sb).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| {
-                let da = vs
-                    .get(&(a.player.clone(), b.player.clone()))
-                    .copied()
-                    .unwrap_or(0.0);
-                let db = vs
-                    .get(&(b.player.clone(), a.player.clone()))
-                    .copied()
-                    .unwrap_or(0.0);
-                db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-            })
             .then_with(|| b.elo.unwrap_or(0).cmp(&a.elo.unwrap_or(0)))
             .then_with(|| a.player.cmp(&b.player))
     });
+    // Break remaining (points, sb) ties via transitive direct-encounter mini-table.
+    let mut group_start = 0;
+    while group_start < rows.len() {
+        let mut group_end = group_start + 1;
+        while group_end < rows.len()
+            && (rows[group_end].points - rows[group_start].points).abs() < 1e-4
+            && (rows[group_end].sb - rows[group_start].sb).abs() < 1e-4
+        {
+            group_end += 1;
+        }
+        if group_end - group_start > 1 {
+            let group_players: Vec<String> = rows[group_start..group_end]
+                .iter()
+                .map(|r| r.player.clone())
+                .collect();
+            let de_scores: HashMap<String, f32> = group_players
+                .iter()
+                .map(|player| {
+                    let score: f32 = group_players
+                        .iter()
+                        .filter(|opp| *opp != player)
+                        .map(|opp| {
+                            vs.get(&(player.clone(), opp.clone()))
+                                .copied()
+                                .unwrap_or(0.0)
+                        })
+                        .sum();
+                    (player.clone(), score)
+                })
+                .collect();
+            rows[group_start..group_end].sort_by(|a, b| {
+                de_scores[&b.player]
+                    .partial_cmp(&de_scores[&a.player])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.elo.unwrap_or(0).cmp(&a.elo.unwrap_or(0)))
+                    .then_with(|| a.player.cmp(&b.player))
+            });
+        }
+        group_start = group_end;
+    }
     SwissTable { rows }
 }
 
@@ -917,5 +996,49 @@ mod tests {
         assert!(rows[0].elo_delta.is_some_and(|d| d > 9.0));
         assert_eq!(rows[1].player, "Beta");
         assert_eq!(rows[2].player, "Gamma");
+    }
+
+    #[test]
+    fn three_way_cycle_mixed_tpr_and_zero_delta_are_well_behaved() {
+        let mk = |w: &str, b: &str, we: Option<&str>, be: Option<&str>, r: &str, rnd: &str| {
+            let mut g = crate::domain::Game::default();
+            g.set_header("White", w.into());
+            g.set_header("Black", b.into());
+            if let Some(e) = we {
+                g.set_header("WhiteElo", e.into());
+            }
+            if let Some(e) = be {
+                g.set_header("BlackElo", e.into());
+            }
+            g.set_header("Result", r.into());
+            g.set_header("Round", rnd.into());
+            g
+        };
+        // 3-way cyclic tie (A>B>C>A) with identical points and SB must sort without panic.
+        let games = vec![
+            mk("Alpha", "Beta", Some("2400"), Some("2400"), "1-0", "1"),
+            mk("Beta", "Gamma", Some("2400"), Some("2400"), "1-0", "2"),
+            mk("Gamma", "Alpha", Some("2400"), Some("2400"), "1-0", "3"),
+        ];
+        let table = build_crosstable_from_games("Cycle", &games);
+        assert_eq!(standings_rows(&table).len(), 3);
+
+        // Unrated opponent must not inflate/deflate denominator of TPR.
+        let mixed = vec![
+            mk("Hero", "RatedOpp", Some("2200"), Some("2200"), "1-0", "1"),
+            mk("Hero", "UnratedOpp", Some("2200"), None, "0-1", "2"),
+            mk("RatedOpp", "UnratedOpp", Some("2200"), None, "1-0", "3"),
+        ];
+        let mixed_table = build_crosstable_from_games("Mixed", &mixed);
+        let hero = standings_rows(&mixed_table)
+            .into_iter()
+            .find(|r| r.player == "Hero")
+            .unwrap();
+        // Against RatedOpp (2200), Hero scored 1/1 -> clamped 0.99 performance (~2998), not 0.5/1.
+        assert!(hero.tpr.unwrap() > 2800);
+
+        let delta = fide_elo_delta(2500, &[(2500, 0.5)]);
+        assert_eq!(delta, 0.0);
+        assert!(delta.is_sign_positive());
     }
 }

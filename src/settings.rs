@@ -1387,7 +1387,7 @@ fn rgb_to_hex(rgb: [u8; 3]) -> String {
 
 fn hex_to_rgb(hex: &str) -> Option<[u8; 3]> {
     let hex = hex.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -2777,8 +2777,7 @@ impl SettingsBundle {
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(target_path, self.to_json())?;
-        Ok(())
+        write_atomic_with_backup(target_path, &self.to_json())
     }
 
     pub fn import_from_file(source_path: &std::path::Path) -> Result<Self> {

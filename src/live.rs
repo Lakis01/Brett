@@ -148,6 +148,7 @@ pub struct BroadcastGameOverlay {
     pub white_avatar_url: Option<String>,
     pub black_avatar_url: Option<String>,
     pub think_time_secs: Option<u64>,
+    pub status: Option<String>,
     pub ongoing: bool,
     pub finished: bool,
 }
@@ -242,10 +243,22 @@ fn time_control_number_and_unit(component: &str) -> Option<(u64, TimeUnit)> {
         .collect();
     let value = digits.parse::<u64>().ok()?;
     let suffix = tail[start + digits.len()..].to_ascii_lowercase();
-    let unit = if suffix.contains("min") || suffix.contains('\'') || suffix.contains('m') {
-        TimeUnit::Minutes
-    } else if suffix.contains("sec") || suffix.contains('"') || suffix.contains('s') {
+    let unit = if suffix.contains("sec")
+        || suffix.contains("''")
+        || suffix.contains('"')
+        || suffix.contains('″')
+        || suffix.contains('s')
+    {
         TimeUnit::Seconds
+    } else if has_hour_suffix(&tail[start..]) {
+        // Handled explicitly in parse_time_control / parse_initial_time_centis
+        TimeUnit::Unspecified
+    } else if suffix.contains("min")
+        || suffix.contains('\'')
+        || suffix.contains('′')
+        || suffix.contains('m')
+    {
+        TimeUnit::Minutes
     } else {
         TimeUnit::Unspecified
     };
@@ -285,9 +298,9 @@ fn format_duration_compact(secs: u64) -> String {
     if secs >= 60 && secs.is_multiple_of(60) {
         format!("{}'", secs / 60)
     } else if secs >= 60 {
-        format!("{}'{:02}''", secs / 60, secs % 60)
+        format!("{}'{:02}\"", secs / 60, secs % 60)
     } else {
-        format!("{secs}''")
+        format!("{secs}\"")
     }
 }
 
@@ -305,8 +318,8 @@ impl ParsedTimeControl {
         self.increment_secs.map(|s| s.saturating_mul(100))
     }
 
-    /// Format compactly using prime/double-prime notation, e.g. `45' + 30''`,
-    /// `90' + 30''`, `40/90' + 30' + 30''`, `5'`, `3' + 2''`.
+    /// Format compactly using minute/second quote notation, e.g. `45' + 30"`,
+    /// `90' + 30"`, `40/90' + 30' + 30"`, `5'`, `3' + 2"`.
     #[must_use]
     pub fn format_compact(&self) -> String {
         let mut parts: Vec<String> = self
@@ -323,7 +336,7 @@ impl ParsedTimeControl {
         if let Some(inc) = self.increment_secs
             && inc > 0
         {
-            parts.push(format!("{inc}''"));
+            parts.push(format!("{inc}\""));
         }
         parts.join(" + ")
     }
@@ -370,7 +383,9 @@ fn parse_unit_prefix(rest: &str) -> (TimeUnit, &str) {
         ("secs", TimeUnit::Seconds),
         ("sec", TimeUnit::Seconds),
         ("''", TimeUnit::Seconds),
+        ("″", TimeUnit::Seconds),
         ("'", TimeUnit::Minutes),
+        ("′", TimeUnit::Minutes),
         ("\"", TimeUnit::Seconds),
     ] {
         if lower.starts_with(pat) {
@@ -426,8 +441,24 @@ fn parse_hm_or_unit_secs(text: &str, default_unit: TimeUnit) -> Option<(u64, Tim
     Some((secs, unit))
 }
 
+fn has_hour_suffix(text: &str) -> bool {
+    let Some((_, after)) = leading_u64(text) else {
+        return false;
+    };
+    let lower = after.trim_start().to_ascii_lowercase();
+    for pat in ["hours", "hour", "hrs", "hr", "h"] {
+        if let Some(rest) = lower.strip_prefix(pat) {
+            let next = rest.as_bytes().first().copied();
+            if next.is_none_or(|b| !b.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn parse_moves_in_clause(s: &str) -> Option<(u32, u64, &str)> {
-    // e.g. "40 moves in 90 min ..."
+    // e.g. "40 moves in 90 min ..." or "40 moves in 2 hours ..."
     let (moves, rest) = leading_u64(s)?;
     let rest = rest.trim_start();
     let lower = rest.to_ascii_lowercase();
@@ -442,6 +473,19 @@ fn parse_moves_in_clause(s: &str) -> Option<(u32, u64, &str)> {
         .map(|a| &after_moves[after_moves.len() - a.len()..])?
         .trim_start();
     let (time_val, after_num) = leading_u64(after_in)?;
+    if has_hour_suffix(after_in)
+        && let Some((secs, _)) = parse_hm_or_unit_secs(after_in, TimeUnit::Minutes)
+    {
+        let mut rem = after_num.trim_start();
+        let rl = rem.to_ascii_lowercase();
+        for pat in ["hours", "hour", "hrs", "hr", "h"] {
+            if let Some(r) = rl.strip_prefix(pat) {
+                rem = &rem[rem.len() - r.len()..];
+                break;
+            }
+        }
+        return Some((moves as u32, secs, rem));
+    }
     let (unit, rem) = parse_unit_prefix(after_num);
     let secs = match unit {
         TimeUnit::Seconds => time_val,
@@ -618,12 +662,16 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
     for (idx, part) in parts.iter().enumerate() {
         let lower = part.to_ascii_lowercase();
         let is_bare_single = idx == 0 && parts.len() <= 2 && !part.contains('/');
+        let has_hour = has_hour_suffix(part);
         let has_unit_word = lower.contains("min")
             || lower.contains("sec")
             || lower.contains('\'')
+            || lower.contains('′')
             || lower.contains('"')
+            || lower.contains('″')
             || lower.contains("hour")
-            || lower.contains("hr");
+            || lower.contains("hr")
+            || has_hour;
         let has_short_m = lower.bytes().any(|b| b == b'm')
             && !lower.contains("move")
             && leading_u64(part).is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Minutes);
@@ -635,10 +683,15 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
             let right_t = right.trim();
             let left_l = left_t.to_ascii_lowercase();
             let right_l = right_t.to_ascii_lowercase();
-            if left_l.contains("sec") || left_t.contains('"') || right_l.starts_with("move")
-                && !left_l.contains("min")
-                && !left_t.contains('\'')
-                && !has_short_m
+            if left_l.contains("sec")
+                || left_t.contains('"')
+                || left_t.contains("''")
+                || left_t.contains('″')
+                || right_l.starts_with("move")
+                    && !left_l.contains("min")
+                    && !(left_t.contains('\'') && !left_t.contains("''"))
+                    && !left_t.contains('′')
+                    && !has_short_m
             {
                 // e.g. "30 sec / move"
                 if let Some((val, _)) = leading_u64(left_t) {
@@ -658,10 +711,16 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
                     continue;
                 }
             }
-            if left_l.contains("min") || left_t.contains('\'') || {
-                leading_u64(left_t).is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Minutes)
-            } {
-                // e.g. "90 min / 40 moves" or "90'/40"
+            if left_l.contains("min")
+                || has_hour_suffix(left_t)
+                || (left_t.contains('\'') && !left_t.contains("''"))
+                || left_t.contains('′')
+                || {
+                    leading_u64(left_t)
+                        .is_some_and(|(_, r)| parse_unit_prefix(r).0 == TimeUnit::Minutes)
+                }
+            {
+                // e.g. "90 min / 40 moves", "2h/40", or "90'/40"
                 let (time_secs, _) = parse_hm_or_unit_secs(left_t, TimeUnit::Minutes)?;
                 let moves = leading_u64(right_t).map(|(m, _)| m as u32);
                 if time_secs > 0 {
@@ -675,15 +734,19 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
                     continue;
                 }
             } else {
-                // e.g. "40/90'" or "40/90" or "40/5400"
+                // e.g. "40/90'", "40/2h", "40/1h30", "40/90", or "40/5400"
                 let moves = leading_u64(left_t).map(|(m, _)| m as u32)?;
                 let (raw_val, after_num) = leading_u64(right_t)?;
-                let (unit, _) = parse_unit_prefix(after_num);
-                let time_secs = match unit {
-                    TimeUnit::Minutes => raw_val.saturating_mul(60),
-                    TimeUnit::Seconds => raw_val,
-                    TimeUnit::Unspecified if raw_val >= 300 => raw_val,
-                    TimeUnit::Unspecified => raw_val.saturating_mul(60),
+                let time_secs = if has_hour_suffix(right_t) {
+                    parse_hm_or_unit_secs(right_t, TimeUnit::Minutes)?.0
+                } else {
+                    let (unit, _) = parse_unit_prefix(after_num);
+                    match unit {
+                        TimeUnit::Minutes => raw_val.saturating_mul(60),
+                        TimeUnit::Seconds => raw_val,
+                        TimeUnit::Unspecified if raw_val >= 300 => raw_val,
+                        TimeUnit::Unspecified => raw_val.saturating_mul(60),
+                    }
                 };
                 if time_secs > 0 {
                     stages.push(TimeControlStage {
@@ -747,7 +810,15 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
         } else {
             let (val, after_num) = leading_u64(part)?;
             let (unit, _) = parse_unit_prefix(after_num);
-            if unit == TimeUnit::Minutes || (has_unit_word && !lower.contains("sec") && !part.contains('"')) || has_short_m {
+            if unit == TimeUnit::Seconds
+                || has_short_s
+                || lower.contains("sec")
+                || part.contains('"')
+                || part.contains("''")
+                || part.contains('″')
+            {
+                increment_secs = Some(val);
+            } else if unit == TimeUnit::Minutes || has_unit_word || has_short_m {
                 if val > 0 {
                     let secs = parse_hm_or_unit_secs(part, TimeUnit::Minutes)?.0;
                     stages.push(TimeControlStage {
@@ -755,7 +826,7 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
                         time_secs: secs,
                     });
                 }
-            } else if unit == TimeUnit::Seconds || has_short_s || lower.contains("sec") || part.contains('"') || idx == parts.len() - 1 {
+            } else if idx == parts.len() - 1 {
                 increment_secs = Some(val);
             }
         }
@@ -767,8 +838,8 @@ pub fn parse_time_control(raw: &str, prefer_minutes_for_bare: bool) -> Option<Pa
     })
 }
 
-/// Format a raw time control string cleanly for display (`45' + 30''`, `90' + 30''`,
-/// `40/90' + 30' + 30''`, etc.).
+/// Format a raw time control string cleanly for display (`45' + 30"`, `90' + 30"`,
+/// `40/90' + 30' + 30"`, etc.).
 #[must_use]
 pub fn format_time_control_display(raw: &str, prefer_minutes_for_bare: bool) -> String {
     let trimmed = raw.trim();
@@ -823,7 +894,15 @@ pub fn parse_initial_time_centis(game: &Game) -> Option<u64> {
         && !tc.is_empty()
         && tc != "-"
         && tc != "?"
-        && let Some((base, unit)) = time_control_number_and_unit(time_control_base_component(tc))
+    {
+        let base_comp = time_control_base_component(tc);
+        if has_hour_suffix(base_comp)
+            && let Some((secs, _)) = parse_hm_or_unit_secs(base_comp, TimeUnit::Minutes)
+            && secs > 0
+        {
+            return Some(secs.saturating_mul(100));
+        }
+        if let Some((base, unit)) = time_control_number_and_unit(base_comp)
             && base > 0
         {
             let inc_secs = first_time_control_stage(tc)
@@ -851,6 +930,7 @@ pub fn parse_initial_time_centis(game: &Game) -> Option<u64> {
             };
             return Some(base_centis);
         }
+    }
     max_mainline_clock(game, Some(2))
 }
 
@@ -860,11 +940,16 @@ pub fn extract_latest_clocks(game: &Game) -> (Option<Clock>, Option<Clock>) {
     let mut white_clk = None;
     let mut black_clk = None;
     let mut node_idx = 0usize;
-    let mut ply = 0usize;
     while let Some(&next_idx) = game.nodes.get(node_idx).and_then(|n| n.children.first()) {
-        ply += 1;
-        if let Some(clk) = game.nodes.get(next_idx).and_then(|n| n.clock) {
-            if ply % 2 == 1 {
+        if let Some(node) = game.nodes.get(next_idx)
+            && let Some(clk) = node.clock
+        {
+            let color = node
+                .mv
+                .as_ref()
+                .map(|m| m.color)
+                .unwrap_or_else(|| node.pos.turn().other());
+            if color == Color::White {
                 white_clk = Some(clk);
             } else {
                 black_clk = Some(clk);
@@ -929,13 +1014,18 @@ pub fn apply_live_metadata_to_game(game: &mut Game, entry: &LiveGameEntry) {
         let mut last_white = None;
         let mut last_black = None;
         let mut cur = 0usize;
-        let mut ply = 0usize;
         while let Some(&next) = game.nodes.get(cur).and_then(|n| n.children.first()) {
-            ply += 1;
-            if ply % 2 == 1 {
-                last_white = Some(next);
-            } else {
-                last_black = Some(next);
+            if let Some(node) = game.nodes.get(next) {
+                let color = node
+                    .mv
+                    .as_ref()
+                    .map(|m| m.color)
+                    .unwrap_or_else(|| node.pos.turn().other());
+                if color == Color::White {
+                    last_white = Some(next);
+                } else {
+                    last_black = Some(next);
+                }
             }
             cur = next;
         }
@@ -1651,7 +1741,7 @@ pub fn parse_board_number(game: &Game) -> Option<u32> {
 }
 
 /// Summarize a shared time control across a broadcast round's games.
-/// Returns `Some(tc)` formatted cleanly (`45' + 30''`, `40/90' + 30' + 30''`).
+/// Returns `Some(tc)` formatted cleanly (`45' + 30"`, `40/90' + 30' + 30"`).
 /// When `fallback` (`tour.info.tc`) parses as multi-stage (e.g. move 40/60 bonus),
 /// it is preferred over single-stage PGN strings so extra time info is preserved.
 #[must_use]
@@ -1676,7 +1766,7 @@ pub fn summarize_round_time_control(
         if tc.is_empty() || tc == "?" || tc == "-" {
             continue;
         }
-        let formatted = format_time_control_display(tc, true);
+        let formatted = format_time_control_display(tc, false);
         if formatted.is_empty() {
             continue;
         }
@@ -1882,6 +1972,7 @@ pub fn parse_broadcast_round_clock_overlay(json: &Value) -> Vec<BroadcastGameOve
             white_avatar_url: photo_for(white_fide_id),
             black_avatar_url: photo_for(black_fide_id),
             think_time_secs,
+            status: (!status.is_empty()).then(|| status.to_string()),
             ongoing,
             finished,
         });
@@ -1897,31 +1988,65 @@ pub fn apply_broadcast_round_overlays(
     if overlays.is_empty() {
         return;
     }
-    for entry in entries {
+    let mut used = vec![false; overlays.len()];
+    let mut matched_idx: Vec<Option<usize>> = vec![None; entries.len()];
+    // Pass 1: exact game URL id match.
+    for (ei, entry) in entries.iter().enumerate() {
         let url_id = entry
             .url
             .trim_end_matches('/')
             .rsplit('/')
             .next()
             .unwrap_or("");
-        let matched = overlays
+        if url_id.is_empty() {
+            continue;
+        }
+        if let Some(oi) = overlays
             .iter()
-            .find(|ov| !url_id.is_empty() && ov.id == url_id)
-            .or_else(|| {
-                overlays.iter().find(|ov| {
-                    !ov.white_name.is_empty()
-                        && !ov.black_name.is_empty()
-                        && ov.white_name.eq_ignore_ascii_case(entry.white.name.trim())
-                        && ov.black_name.eq_ignore_ascii_case(entry.black.name.trim())
-                })
-            });
-        let Some(ov) = matched else {
+            .enumerate()
+            .position(|(i, ov)| !used[i] && ov.id == url_id)
+        {
+            used[oi] = true;
+            matched_idx[ei] = Some(oi);
+        }
+    }
+    // Pass 2: consume unused overlays by player-name pair.
+    for (ei, entry) in entries.iter().enumerate() {
+        if matched_idx[ei].is_some() {
+            continue;
+        }
+        if let Some(oi) = overlays.iter().enumerate().position(|(i, ov)| {
+            !used[i]
+                && !ov.white_name.is_empty()
+                && !ov.black_name.is_empty()
+                && ov.white_name.eq_ignore_ascii_case(entry.white.name.trim())
+                && ov.black_name.eq_ignore_ascii_case(entry.black.name.trim())
+        }) {
+            used[oi] = true;
+            matched_idx[ei] = Some(oi);
+        }
+    }
+    for (entry, oi_opt) in entries.iter_mut().zip(matched_idx) {
+        let Some(oi) = oi_opt else {
             continue;
         };
+        let ov = &overlays[oi];
         if ov.ongoing {
             entry.ongoing = true;
+            if entry.status_text.is_empty() {
+                entry.status_text = "Live".to_string();
+            }
         } else if ov.finished {
             entry.ongoing = false;
+            if let Some(st) = ov.status.as_deref() {
+                let normalized = if st == "½-½" { "1/2-1/2" } else { st };
+                entry.status_text = normalized.to_string();
+                if let Some(game) = entry.game.as_mut()
+                    && game.header("Result").unwrap_or("*").trim() == "*"
+                {
+                    game.set_header("Result", normalized.to_string());
+                }
+            }
         }
         entry.think_time_secs = ov.think_time_secs;
         if let Some(wc) = ov.white_clock_centis {
@@ -2056,7 +2181,10 @@ pub fn fetch_lichess_broadcast_round_games(
             if (entry.time_control.is_empty() || tour_is_multistage)
                 && let Some(tc) = tour_tc.as_ref()
             {
-                entry.time_control = tc.clone();
+                entry.time_control = tour_tc_struct
+                    .as_ref()
+                    .map(ParsedTimeControl::format_compact)
+                    .unwrap_or_else(|| tc.clone());
             }
         }
     }
@@ -2437,6 +2565,9 @@ pub fn stream_lichess_game(
         on_update(LiveStreamUpdate::Error("Empty Lichess game ID".to_string()));
         return;
     }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
     let url = format!("https://lichess.org/api/stream/game/{gid}");
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
@@ -2451,7 +2582,9 @@ pub fn stream_lichess_game(
     {
         Ok(r) => r,
         Err(err) => {
-            on_update(LiveStreamUpdate::Error(format!("GET {url}: {err}")));
+            if !stop.load(Ordering::Relaxed) {
+                on_update(LiveStreamUpdate::Error(format!("GET {url}: {err}")));
+            }
             return;
         }
     };
@@ -2461,6 +2594,9 @@ pub fn stream_lichess_game(
 
     // Line 1: stream header JSON
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => return,
@@ -2470,7 +2606,9 @@ pub fn stream_lichess_game(
                 }
             }
             Err(err) => {
-                on_update(LiveStreamUpdate::Error(format!("Stream read error: {err}")));
+                if !stop.load(Ordering::Relaxed) {
+                    on_update(LiveStreamUpdate::Error(format!("Stream read error: {err}")));
+                }
                 return;
             }
         }
@@ -2567,6 +2705,52 @@ pub fn stream_lichess_game(
         headers.push(("BlackElo".to_string(), r.to_string()));
     }
 
+    let is_chess960 = matches!(
+        stream_variant.trim().to_ascii_lowercase().as_str(),
+        "chess960" | "fischerandom"
+    );
+    let castling_mode = if is_chess960 {
+        CastlingMode::Chess960
+    } else {
+        CastlingMode::Standard
+    };
+    if is_chess960 {
+        headers.push(("Variant".to_string(), "Chess960".to_string()));
+    }
+    let raw_initial_fen = header_val
+        .get("initialFen")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let start_pos = match raw_initial_fen {
+        Some(fen_str) if !fen_str.eq_ignore_ascii_case("startpos") => {
+            if let Ok(fen) = Fen::from_ascii(fen_str.as_bytes())
+                && let Ok(parsed) = fen.into_position(castling_mode)
+            {
+                if is_chess960
+                    || !fen_str
+                        .starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -")
+                {
+                    headers.push(("SetUp".to_string(), "1".to_string()));
+                    headers.push(("FEN".to_string(), fen_str.to_string()));
+                }
+                parsed
+            } else {
+                Fen::from_ascii(b"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+                    .ok()
+                    .and_then(|f| f.into_position(castling_mode).ok())
+                    .unwrap_or_default()
+            }
+        }
+        _ if is_chess960 => {
+            Fen::from_ascii(b"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+                .ok()
+                .and_then(|f| f.into_position(CastlingMode::Chess960).ok())
+                .unwrap_or_default()
+        }
+        _ => Chess::default(),
+    };
+
     let mut game = Game {
         headers,
         nodes: vec![Node {
@@ -2578,13 +2762,14 @@ pub fn stream_lichess_game(
             nags: Vec::new(),
             parent: None,
             children: Vec::new(),
-            pos: Chess::default(),
+            pos: start_pos,
         }],
         errors: Vec::new(),
     };
     let mut tip_idx = 0usize;
     let mut white_centis = initial_centis;
     let mut black_centis = initial_centis;
+    let mut had_error = false;
     let mut ongoing = true;
     let mut status_text = "started".to_string();
     let stream_started = Instant::now();
@@ -2691,7 +2876,7 @@ pub fn stream_lichess_game(
                 } else if tip_idx == 0
                     && let Some(fen_str) = ev.get("fen").and_then(Value::as_str)
                     && let Ok(fen) = Fen::from_ascii(fen_str.as_bytes())
-                    && let Ok(parsed_pos) = fen.into_position(CastlingMode::Standard)
+                    && let Ok(parsed_pos) = fen.into_position(castling_mode)
                     && !fen_str
                         .trim()
                         .starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -")
@@ -2787,12 +2972,15 @@ pub fn stream_lichess_game(
                 }
             }
             Err(err) => {
-                on_update(LiveStreamUpdate::Error(format!("Stream closed: {err}")));
+                had_error = true;
+                if !stop.load(Ordering::Relaxed) {
+                    on_update(LiveStreamUpdate::Error(format!("Stream closed: {err}")));
+                }
                 break;
             }
         }
     }
-    if !initial_emitted {
+    if !initial_emitted && !had_error && !stop.load(Ordering::Relaxed) {
         white.clock = white_centis.map(|c| Clock { centis: c });
         black.clock = black_centis.map(|c| Clock { centis: c });
         let entry = LiveGameEntry {
@@ -4349,46 +4537,48 @@ mod tests {
         e3.time_control = "90 min + 30 s/move".to_string();
         assert_eq!(
             summarize_round_time_control(&[e1, e2, e3], Some("fallback")).as_deref(),
-            Some("90' + 30''")
+            Some("90' + 30\"")
         );
     }
 
     #[test]
     fn formats_classical_and_multistage_time_controls_readably() {
         for (raw, prefer_mins, expected) in [
-            ("2700+30", false, "45' + 30''"),
-            ("5400+30", false, "90' + 30''"),
-            ("900+10", false, "15' + 10''"),
+            ("2700+30", false, "45' + 30\""),
+            ("5400+30", false, "90' + 30\""),
+            ("900+10", false, "15' + 10\""),
             ("300+0", false, "5'"),
-            ("180+2", false, "3' + 2''"),
+            ("180+2", false, "3' + 2\""),
             ("60+0", false, "1'"),
-            ("30+0", false, "30''"),
-            ("90+30", true, "90' + 30''"),
-            ("90 + 30", true, "90' + 30''"),
-            ("90+30", false, "90' + 30''"),
-            ("15+10", true, "15' + 10''"),
-            ("G/90;+30", true, "90' + 30''"),
-            ("G/90;30", true, "90' + 30''"),
-            ("90'/40 + 30' + 30\"", true, "40/90' + 30' + 30''"),
+            ("30+0", false, "30\""),
+            ("90+30", true, "90' + 30\""),
+            ("90 + 30", true, "90' + 30\""),
+            ("90+30", false, "90' + 30\""),
+            ("15+10", true, "15' + 10\""),
+            ("G/90;+30", true, "90' + 30\""),
+            ("G/90;30", true, "90' + 30\""),
+            ("90'/40 + 30' + 30\"", true, "40/90' + 30' + 30\""),
             (
                 "90 min / 40 moves + 30 min + 30 sec / move",
                 true,
-                "40/90' + 30' + 30''",
+                "40/90' + 30' + 30\"",
             ),
-            ("40/5400+30:1800+30", false, "40/90' + 30' + 30''"),
-            ("40/5400:20/1800:900+30", false, "40/90' + 20/30' + 15' + 30''"),
+            ("40/5400+30:1800+30", false, "40/90' + 30' + 30\""),
+            ("40/5400:20/1800:900+30", false, "40/90' + 20/30' + 15' + 30\""),
             (
                 "40 moves in 90 min f.b. 30 minutes with 30 seconds added per move",
                 true,
-                "40/90' + 30' + 30''",
+                "40/90' + 30' + 30\"",
             ),
             (
                 "90min/40moves+30min/end+30sec increment per move starting from move 1",
                 true,
-                "40/90' + 30' + 30''",
+                "40/90' + 30' + 30\"",
             ),
             ("90 min + 30 min", true, "90' + 30'"),
-            ("45 min + 30 sec / move", true, "45' + 30''"),
+            ("45 min + 30 sec / move", true, "45' + 30\""),
+            ("90′ + 30″", true, "90' + 30\""),
+            ("90' + 30''", true, "90' + 30\""),
         ] {
             assert_eq!(
                 format_time_control_display(raw, prefer_mins),
@@ -4396,6 +4586,9 @@ mod tests {
                 "raw={raw:?} prefer_mins={prefer_mins}"
             );
         }
+
+        assert_eq!(parse_broadcast_tc_centis("90' + 30\""), Some((540_000, Some(3_000))));
+        assert_eq!(parse_broadcast_tc_centis("90' + 30''"), Some((540_000, Some(3_000))));
 
         let two_stage = parse_time_control("40/5400:20/1800:900+30", false).unwrap();
         assert_eq!(two_stage.next_bonus_after_move(28), Some((40, 1800)));
@@ -4423,7 +4616,7 @@ mod tests {
                 Some("90 min / 40 moves + 30 min + 30 sec / move")
             )
             .as_deref(),
-            Some("40/90' + 30' + 30''")
+            Some("40/90' + 30' + 30\"")
         );
     }
 
@@ -4544,5 +4737,16 @@ mod tests {
         assert!(!upcoming_round_notification_due(Some(now_ms + 900_000), now_ms, 600));
         assert!(!upcoming_round_notification_due(Some(now_ms - 5_000), now_ms, 600));
         assert!(!upcoming_round_notification_due(None, now_ms, 600));
+    }
+
+    #[test]
+    fn parses_hour_suffix_and_bare_blitz_time_controls() {
+        let hour_tc = parse_time_control("1h + 30s", true).unwrap();
+        assert_eq!(hour_tc.format_compact(), "60' + 30\"");
+        let multi = parse_time_control("2h/40 + 1h/20 + 30'", true).unwrap();
+        assert_eq!(multi.format_compact(), "40/120' + 20/60' + 30'");
+
+        assert_eq!(format_time_control_display("3+2", true), "3' + 2\"");
+        assert_eq!(format_time_control_display("180+2", false), "3' + 2\"");
     }
 }

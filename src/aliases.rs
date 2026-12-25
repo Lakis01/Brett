@@ -18,19 +18,20 @@ pub struct PlayerAliasEntry {
     pub chesscom: Option<String>,
 }
 
+fn valid_fide_id(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) && t.bytes().any(|b| b != b'0'))
+        .then_some(t)
+}
+
 impl PlayerAliasEntry {
     fn normalized_fide(&self) -> Option<&str> {
-        self.fide_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        self.fide_id.as_deref().and_then(valid_fide_id)
     }
 
     fn matches(&self, name: &str, fide_id: Option<&str>) -> bool {
-        if let (Some(a), Some(b)) = (
-            self.normalized_fide(),
-            fide_id.map(str::trim).filter(|s| !s.is_empty()),
-        ) && a == b
+        if let (Some(a), Some(b)) = (self.normalized_fide(), fide_id.and_then(valid_fide_id))
+            && a == b
         {
             return true;
         }
@@ -69,9 +70,7 @@ impl PlayerAliasBook {
     #[must_use]
     pub fn resolve_entry(&self, name: &str, fide_id: Option<&str>) -> Option<&PlayerAliasEntry> {
         // Match FIDE ID first for unambiguous identity across spelling variants.
-        if let Some(fid) = fide_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        if let Some(fid) = fide_id.and_then(valid_fide_id)
             && let Some(e) = self
                 .entries
                 .iter()
@@ -149,8 +148,9 @@ impl PlayerAliasBook {
             canonical_name: canonical.clone(),
             fide_id: entry
                 .fide_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+                .as_deref()
+                .and_then(valid_fide_id)
+                .map(str::to_string),
             aliases: entry
                 .aliases
                 .into_iter()

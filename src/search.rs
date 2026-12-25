@@ -395,7 +395,7 @@ impl AtomPredicate {
                 Some(Self::NotPiece(sq, p))
             }
             "no_file" => {
-                let file_idx = v.get("file_idx").and_then(Value::as_u64)? as u32;
+                let file_idx = u32::try_from(v.get("file_idx").and_then(Value::as_u64)?).ok()?;
                 if file_idx >= 8 {
                     return None;
                 }
@@ -558,7 +558,7 @@ impl CustomStructurePreset {
         let min_consecutive_plies = v
             .get("min_consecutive_plies")
             .and_then(Value::as_u64)
-            .map(|n| (n as u8).clamp(1, 20))
+            .map(|n| n.clamp(1, 20) as u8)
             .unwrap_or(1);
         Some(Self {
             name,
@@ -2757,7 +2757,7 @@ impl NormalizedBoard {
     fn matches_badewanne(self, file_start: usize, file_end: usize, flexible_rim: bool) -> bool {
         // Backwards pawns strictly on ranks 3..=5 (0-based indices 2..=4).
         for f in file_start..=file_end {
-            if f == 4 && (self.own_bishops & sq_bit(6, 1)) != 0 {
+            if f == 4 && !self.is_union && (self.own_bishops & sq_bit(6, 1)) != 0 {
                 // Exclude kingside fianchetto structures (g3+Bg2) mistaken for e4-f3-g3-h4.
                 continue;
             }
@@ -4510,8 +4510,14 @@ struct PatternMasks {
 }
 
 impl PatternMasks {
-    fn matches(&self, board: &BoardRef<'_>, turn: Color, mode: PositionSearchMode) -> bool {
-        if !self.side_to_move.matches(turn) {
+    fn matches_with_stm(
+        &self,
+        board: &BoardRef<'_>,
+        turn: Color,
+        mode: PositionSearchMode,
+        ignore_stm: bool,
+    ) -> bool {
+        if !ignore_stm && !self.side_to_move.matches(turn) {
             return false;
         }
         match mode {
@@ -4762,14 +4768,22 @@ impl CompiledPattern {
 
     #[must_use]
     pub fn matches_position_oriented(&self, pos: &Chess) -> Option<MatchOrientation> {
+        self.matches_position_oriented_with_stm(pos, false)
+    }
+
+    fn matches_position_oriented_with_stm(
+        &self,
+        pos: &Chess,
+        ignore_stm: bool,
+    ) -> Option<MatchOrientation> {
         let mut acc = Some(MatchOrientation::Both);
         if self.has_board_pattern {
             let board = pos.board();
             let turn = pos.turn();
-            let norm_ok = self.primary.matches(&board, turn, self.mode)
+            let norm_ok = self.primary.matches_with_stm(&board, turn, self.mode, ignore_stm)
                 && self.extra_clauses.iter().all(|c| c.matches(&board));
             let flip_ok = self.mirrored.as_ref().is_some_and(|m| {
-                m.matches(&board, turn, self.mode)
+                m.matches_with_stm(&board, turn, self.mode, ignore_stm)
                     && self
                         .mirrored_clauses
                         .as_ref()
@@ -6090,29 +6104,69 @@ where
             });
 
             let need_streak = u32::from(compiled.min_consecutive_plies.max(1));
-            let mut streak = 0u32;
-            let mut streak_start_ply = 0u32;
+            let mut norm_streak = 0u32;
+            let mut norm_start_ply = 0u32;
+            let mut flip_streak = 0u32;
+            let mut flip_start_ply = 0u32;
             let mut inspect_ply = |ply: u32, pos: &Chess| -> bool {
                 if ply < compiled.min_ply {
                     return true;
                 }
                 if compiled.plan_stages.is_empty() {
-                    if let Some(orient) = compiled.matches_position_oriented(pos)
-                        && compiled.accepts_result_for_orientation(meta.result, orient)
+                    let orient_exact = compiled.matches_position_oriented(pos);
+                    let orient_any_stm = if norm_streak > 0 || flip_streak > 0 {
+                        compiled.matches_position_oriented_with_stm(pos, true)
+                    } else {
+                        orient_exact
+                    };
+                    let norm_hit = if norm_streak == 0 {
+                        orient_exact.is_some_and(MatchOrientation::includes_normal)
+                    } else {
+                        orient_any_stm.is_some_and(MatchOrientation::includes_normal)
+                    } && compiled
+                        .accepts_result_for_orientation(meta.result, MatchOrientation::Normal);
+                    if norm_hit {
+                        if norm_streak == 0 {
+                            norm_start_ply = ply;
+                        }
+                        norm_streak += 1;
+                    } else if orient_exact.is_some_and(MatchOrientation::includes_normal)
+                        && compiled
+                            .accepts_result_for_orientation(meta.result, MatchOrientation::Normal)
                     {
-                        if streak == 0 {
-                            streak_start_ply = ply;
-                        }
-                        streak += 1;
-                        if streak >= need_streak {
-                            let flipped =
-                                orient.includes_flipped() && orient == MatchOrientation::Flipped;
-                            match_found = Some((streak_start_ply as usize, flipped));
-                            return false;
-                        }
-                        return true;
+                        norm_start_ply = ply;
+                        norm_streak = 1;
+                    } else {
+                        norm_streak = 0;
                     }
-                    streak = 0;
+                    let flip_hit = if flip_streak == 0 {
+                        orient_exact.is_some_and(MatchOrientation::includes_flipped)
+                    } else {
+                        orient_any_stm.is_some_and(MatchOrientation::includes_flipped)
+                    } && compiled
+                        .accepts_result_for_orientation(meta.result, MatchOrientation::Flipped);
+                    if flip_hit {
+                        if flip_streak == 0 {
+                            flip_start_ply = ply;
+                        }
+                        flip_streak += 1;
+                    } else if orient_exact.is_some_and(MatchOrientation::includes_flipped)
+                        && compiled
+                            .accepts_result_for_orientation(meta.result, MatchOrientation::Flipped)
+                    {
+                        flip_start_ply = ply;
+                        flip_streak = 1;
+                    } else {
+                        flip_streak = 0;
+                    }
+                    if norm_streak >= need_streak {
+                        match_found = Some((norm_start_ply as usize, false));
+                        return false;
+                    }
+                    if flip_streak >= need_streak {
+                        match_found = Some((flip_start_ply as usize, true));
+                        return false;
+                    }
                     return true;
                 }
                 let board = pos.board();

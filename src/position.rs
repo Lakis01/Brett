@@ -234,17 +234,25 @@ impl PositionIndex {
         let segment = IndexSegment::open(path)?;
         let mut segments = vec![segment];
         let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if let Some(parent) = path.parent()
+        let delta_prefix = format!("{file_stem}.delta_");
+        if !file_stem.is_empty()
+            && let Some(parent) = path.parent()
             && let Ok(entries) = fs::read_dir(parent)
         {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p != path
-                    && p.extension().is_some_and(|ext| ext == "bpx")
-                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                    && stem.starts_with(file_stem)
-                    && let Ok(seg) = IndexSegment::open(&p)
-                {
+            let mut delta_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| {
+                    p != path
+                        && p.extension().is_some_and(|ext| ext == "bpx")
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|stem| stem.starts_with(&delta_prefix))
+                })
+                .collect();
+            delta_paths.sort();
+            for p in delta_paths {
+                if let Ok(seg) = IndexSegment::open(&p) {
                     segments.push(seg);
                 }
             }
@@ -548,14 +556,24 @@ impl PositionIndex {
     ) -> Result<BuildReport> {
         let index_path = index_path.as_ref();
         let started = Instant::now();
-        let total_games: usize = indices.iter().map(|idx| idx.game_count()).sum();
-        let sources: Vec<MergeSource<'_>> = indices
+        let mut snapshots: Vec<IndexSegment> = Vec::new();
+        let mut total_games = 0usize;
+        for idx in indices {
+            let segs = idx.inner.segments_arc();
+            let guard = segs.read().expect("segments lock poisoned");
+            for seg in guard.iter() {
+                total_games += seg.game_count();
+                if seg.edge_count() > 0 {
+                    snapshots.push(seg.clone());
+                }
+            }
+        }
+        let sources: Vec<MergeSource<'_>> = snapshots
             .iter()
-            .filter(|idx| !idx.empty())
-            .map(|idx| MergeSource::Index {
-                index: idx,
+            .map(|seg| MergeSource::Segment {
+                segment: seg,
                 pos: 0,
-                end: idx.edge_count(),
+                end: seg.edge_count(),
             })
             .collect();
         write_merged_sources(index_path, meta, max_plies, total_games, started, sources)
@@ -684,22 +702,6 @@ impl PositionIndex {
         } else {
             false
         }
-    }
-
-    pub(crate) fn edge_at(&self, index: usize) -> EdgeRecord {
-        let segs = self.inner.segments_arc();
-        let segs = segs.read().expect("segments lock poisoned");
-        let mut offset = index;
-        for seg in segs.iter() {
-            if offset < seg.edge_count() {
-                return seg.edge_at(offset);
-            }
-            offset -= seg.edge_count();
-        }
-        panic!(
-            "edge_at out of bounds: index {index} >= total {}",
-            self.edge_count()
-        );
     }
 }
 
@@ -1207,14 +1209,23 @@ impl EdgeAccumulator {
         total_games: usize,
         started: Instant,
     ) -> Result<BuildReport> {
-        let mut sources: Vec<MergeSource<'_>> = Vec::new();
-        if !existing.empty() {
-            sources.push(MergeSource::Index {
-                index: existing,
+        let existing_segments: Vec<IndexSegment> = {
+            let segs = existing.inner.segments_arc();
+            let guard = segs.read().expect("segments lock poisoned");
+            guard
+                .iter()
+                .filter(|seg| seg.edge_count() > 0)
+                .cloned()
+                .collect()
+        };
+        let mut sources: Vec<MergeSource<'_>> = existing_segments
+            .iter()
+            .map(|seg| MergeSource::Segment {
+                segment: seg,
                 pos: 0,
-                end: existing.edge_count(),
-            });
-        }
+                end: seg.edge_count(),
+            })
+            .collect();
         if self.run_paths.is_empty() {
             let mut records: Vec<EdgeRecord> = self.records.drain().map(|(_, v)| v).collect();
             records.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.mv.cmp(&b.mv)));
@@ -1247,11 +1258,6 @@ impl Drop for EdgeAccumulator {
 
 pub(crate) enum MergeSource<'a> {
     RunFile(BufReader<File>),
-    Index {
-        index: &'a PositionIndex,
-        pos: usize,
-        end: usize,
-    },
     Segment {
         segment: &'a IndexSegment,
         pos: usize,
@@ -1271,15 +1277,6 @@ impl MergeSource<'_> {
                     Ok(()) => Ok(Some(read_edge(&buf))),
                     Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
                     Err(err) => Err(err).context("reading external-sort run record"),
-                }
-            }
-            Self::Index { index, pos, end } => {
-                if *pos >= *end {
-                    Ok(None)
-                } else {
-                    let record = index.edge_at(*pos);
-                    *pos += 1;
-                    Ok(Some(record))
                 }
             }
             Self::Segment { segment, pos, end } => {
@@ -1559,16 +1556,35 @@ struct GameState {
 
 impl GameState {
     fn new(tags: &[(String, String)], options: BuildOptions) -> Self {
-        let pos = tags
+        let is_960 = tags.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("Variant") && {
+                let lower = value.trim().to_ascii_lowercase();
+                lower.contains("960") || lower.contains("fischer")
+            }
+        });
+        let castling_mode = if is_960 {
+            CastlingMode::Chess960
+        } else {
+            CastlingMode::Standard
+        };
+        let (pos, fen_ok) = match tags
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("FEN"))
-            .and_then(|(_, value)| Fen::from_ascii(value.as_bytes()).ok())
-            .and_then(|fen| fen.into_position(CastlingMode::Standard).ok())
-            .unwrap_or_default();
+        {
+            Some((_, value)) => match Fen::from_ascii(value.as_bytes())
+                .ok()
+                .and_then(|fen| fen.into_position(castling_mode).ok())
+            {
+                Some(parsed) => (parsed, true),
+                None => (Chess::default(), false),
+            },
+            None => (Chess::default(), true),
+        };
         let meta = GameMeta::from_tags(tags);
-        let included = options
-            .rating_filter
-            .is_none_or(|filter| filter.accepts(&meta));
+        let included = fen_ok
+            && options
+                .rating_filter
+                .is_none_or(|filter| filter.accepts(&meta));
         Self {
             pos,
             meta,

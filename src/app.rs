@@ -365,6 +365,10 @@ enum TwicDownloadMsg {
         max_issue: Option<u32>,
     },
     DoneGames {
+        destination: TwicDestination,
+        my_games_section: MyGamesSection,
+        target_shelf: usize,
+        prep_player_key: Option<String>,
         games: Vec<Game>,
         max_issue: Option<u32>,
     },
@@ -400,7 +404,14 @@ enum LeagueDetailMsg {
 }
 
 enum LeagueDownloadMsg {
-    Done(Result<(usize, Vec<Game>, String), String>),
+    Done {
+        destination: TwicDestination,
+        target_shelf: usize,
+        my_games_section: MyGamesSection,
+        new_db_path: Option<PathBuf>,
+        prep_player_key: Option<String>,
+        result: Result<(usize, Vec<Game>, String), String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +570,7 @@ enum LiveMsg {
     Broadcasts(Result<Vec<crate::live::LiveBroadcastSummary>, String>),
     Entries(Result<Vec<crate::live::LiveGameEntry>, String>),
     FullGame {
+        req_gen: u64,
         open_on_board: bool,
         auto_refresh: bool,
         entry: Result<crate::live::LiveGameEntry, String>,
@@ -978,7 +990,12 @@ enum ReferenceMessage {
 
 enum OnlineMessage {
     Progress(String),
-    Done(Result<ImportResult, String>),
+    Done {
+        import_to_active_prep: bool,
+        prep_player_key: Option<String>,
+        parsed_games: Option<Vec<Game>>,
+        result: Result<ImportResult, String>,
+    },
 }
 
 enum CloudMessage {
@@ -1673,6 +1690,7 @@ struct RecentPreview {
     return_game: Option<Game>,
     return_slot: Option<usize>,
     return_node: usize,
+    return_dirty: bool,
     return_tab: RightTab,
     return_orientation: Color,
     return_print_diagrams: BTreeSet<usize>,
@@ -2076,6 +2094,7 @@ pub struct App {
     deleted_games: my_games::DeletedGamesRegistry,
     pending_delete_games: Option<PendingDeleteGames>,
     pending_delete_database: Option<PendingDeleteDatabase>,
+    pending_close_shelf: Option<usize>,
     shelf_focused: bool,
     hovered_shelf_index: Option<usize>,
     player_profile_sorted_games: Option<PlayerSortedGamesCache>,
@@ -2286,6 +2305,7 @@ pub struct App {
     chessabc_pos_pending: Option<u64>,
     chessabc_pos_error: Option<(u64, String)>,
     explorer_since_cache: HashMap<(cloud::ExplorerSource, String, u32, u32), cloud::Explorer>,
+    explorer_since_failed_until: HashMap<(cloud::ExplorerSource, String, u32, u32), Instant>,
     explorer_since_rx: Option<mpsc::Receiver<ExplorerSinceEntry>>,
     /// Optional local correspondence database used automatically in the
     /// Engine tab as a third position reference.
@@ -2374,6 +2394,7 @@ pub struct App {
     show_annotations: bool,
     engine_bar: bool,
     bar_cloud_cache: BTreeMap<String, Option<cloud::CloudEval>>,
+    bar_cloud_failed_until: HashMap<String, Instant>,
     bar_cloud_rx: Option<mpsc::Receiver<BarCloudMessage>>,
     bar_cloud_job: Option<String>,
     bar_cloud_pending: Option<(String, Instant)>,
@@ -2441,6 +2462,7 @@ pub struct App {
     live_auto_refresh: bool,
     live_auto_rematch: bool,
     live_watching_ephemeral: bool,
+    live_req_gen: u64,
     live_tip_node: Option<usize>,
     live_watching_tour_name: String,
     live_rematch_watch: Option<LiveRematchWatch>,
@@ -2571,6 +2593,7 @@ pub struct App {
     pos_search_override_target: Option<StructurePreset>,
     pos_search_custom_presets: Vec<CustomStructurePreset>,
     pos_search_custom_name: String,
+    pos_search_target_dropdown_open: bool,
     pos_search_scope: PositionSearchScope,
     pos_search_hits: Vec<PositionHit>,
     pos_search_target_lib: Option<Arc<dyn GameLibrary>>,
@@ -2653,6 +2676,7 @@ pub struct App {
     heuristic_supersede: bool,
     analysis_cache: Option<crate::analysis_cache::AnalysisCacheHandle>,
     review_engine: Option<EngineHandle>,
+    review_engine_name: String,
     review: Option<ReviewState>,
     engine_settings_open: bool,
     review_status: String,
@@ -2800,6 +2824,7 @@ pub struct App {
     cmd_palette_focus_next: bool,
     // Syzygy Tablebase (zero-download Lichess 7-piece API + practice mode)
     tb_cache: HashMap<String, crate::tablebase::TablebaseResult>,
+    tb_failed_until: HashMap<String, Instant>,
     tb_rx: Option<
         mpsc::Receiver<(String, Result<crate::tablebase::TablebaseResult, String>)>,
     >,
@@ -2854,6 +2879,7 @@ pub struct App {
     batch_sweep_status: String,
     // Typst Print Studio preset payloads
     print_export_prep_dossier: Option<crate::print::PrepDossierDoc>,
+    print_export_dossier_stem: Option<String>,
     print_export_worksheet: Option<crate::print::TacticalWorksheetDoc>,
     print_export_handout: Option<crate::print::StructureHandoutDoc>,
     textures: PieceTextures,
@@ -3102,6 +3128,7 @@ impl App {
             deleted_games: my_games::DeletedGamesRegistry::load(),
             pending_delete_games: None,
             pending_delete_database: None,
+            pending_close_shelf: None,
             shelf_focused: false,
             hovered_shelf_index: None,
             player_profile_sorted_games: None,
@@ -3275,6 +3302,7 @@ impl App {
             chessabc_pos_pending: None,
             chessabc_pos_error: None,
             explorer_since_cache: HashMap::new(),
+            explorer_since_failed_until: HashMap::new(),
             explorer_since_rx: None,
             correspondence_enabled: preparation_prefs.correspondence_enabled,
             correspondence_path,
@@ -3348,6 +3376,7 @@ impl App {
             show_annotations: display_prefs.show_annotations,
             engine_bar: display_prefs.engine_bar,
             bar_cloud_cache: BTreeMap::new(),
+            bar_cloud_failed_until: HashMap::new(),
             bar_cloud_rx: None,
             bar_cloud_job: None,
             bar_cloud_pending: None,
@@ -3398,6 +3427,7 @@ impl App {
             live_auto_refresh: true,
             live_auto_rematch: true,
             live_watching_ephemeral: false,
+            live_req_gen: 0,
             live_tip_node: None,
             live_watching_tour_name: String::new(),
             live_rematch_watch: None,
@@ -3530,6 +3560,7 @@ impl App {
             pos_search_override_target: None,
             pos_search_custom_presets: crate::search::load_custom_presets(),
             pos_search_custom_name: String::new(),
+            pos_search_target_dropdown_open: false,
             pos_search_scope: PositionSearchScope::ActiveDb,
             pos_search_hits: Vec::new(),
             pos_search_target_lib: None,
@@ -3612,6 +3643,7 @@ impl App {
                 engine_prefs.heuristic_supersede,
             )),
             review_engine: None,
+            review_engine_name: String::new(),
             review: None,
             engine_settings_open: false,
             review_status: "No game review yet.".to_string(),
@@ -3764,6 +3796,7 @@ impl App {
             cmd_palette_selected: 0,
             cmd_palette_focus_next: false,
             tb_cache: HashMap::new(),
+            tb_failed_until: HashMap::new(),
             tb_rx: None,
             tb_inflight_fen: None,
             tb_status: String::new(),
@@ -3809,6 +3842,7 @@ impl App {
             batch_sweep_results: Vec::new(),
             batch_sweep_status: String::new(),
             print_export_prep_dossier: None,
+            print_export_dossier_stem: None,
             print_export_worksheet: None,
             print_export_handout: None,
             textures: PieceTextures::load(&cc.egui_ctx),
@@ -4305,6 +4339,7 @@ impl App {
                     path_buf.as_path()
                 }
                 Err(err) => {
+                    self.open_into_new_shelf = true;
                     self.status = format!("{err}");
                     return;
                 }
@@ -4774,6 +4809,7 @@ impl App {
                     break;
                 }
                 Ok(OpenMessage::Done(Err(err))) => {
+                    self.open_into_new_shelf = true;
                     self.status = format!(
                         "Could not open {}: {err}",
                         self.open_job
@@ -5178,7 +5214,6 @@ impl App {
                 }
             },
             Ok(FileDialogResult { target, path: None }) => {
-                self.open_into_new_shelf = false;
                 match target {
                     FileDialogTarget::SaveDatabaseNew { .. } => {
                         self.status = "Save cancelled.".to_string();
@@ -5945,6 +5980,7 @@ impl App {
                     path_buf.as_path()
                 }
                 Err(err) => {
+                    self.open_into_new_shelf = true;
                     self.status = format!("{err}");
                     return;
                 }
@@ -6178,6 +6214,8 @@ impl App {
             self.unpack_database(target);
         }
         self.active_db_index = target_index;
+        self.tb_practice_active = false;
+        self.tb_practice_reply_pending = false;
     }
 
     fn new_shelf_database(&mut self) {
@@ -6200,6 +6238,56 @@ impl App {
         self.players_status = "No players indexed.".to_string();
         self.index_status = "Empty scratch database.".to_string();
         self.status = "Created a new scratch database on the Open Databases shelf.".to_string();
+    }
+
+    fn request_close_shelf_database(&mut self, index: usize) {
+        if index >= self.shelf_entries.len() {
+            return;
+        }
+        if self.shelf_entry_dirty(index) {
+            self.pending_close_shelf = Some(index);
+        } else {
+            self.close_shelf_database(index);
+        }
+    }
+
+    fn close_shelf_confirmation_dialog(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.pending_close_shelf else {
+            return;
+        };
+        if index >= self.shelf_entries.len() {
+            self.pending_close_shelf = None;
+            return;
+        }
+        let title = self.shelf_entry_title(index);
+        let mut open = true;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Window::new("Unsaved tab changes")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label(format!(
+                    "\"{title}\" has unsaved changes. Close it without saving?"
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Discard & close").clicked() {
+                        discard = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if discard {
+            self.pending_close_shelf = None;
+            self.close_shelf_database(index);
+        } else if cancel || !open {
+            self.pending_close_shelf = None;
+        }
     }
 
     fn close_shelf_database(&mut self, index: usize) {
@@ -6367,6 +6455,12 @@ impl App {
             return (0, 0);
         }
         let target_title = self.shelf_entry_title(target_shelf_index);
+        if self.shelf_entry_read_only(target_shelf_index) {
+            self.status = format!(
+                "🔒 {target_title} is read-only. Use Save database as… to create a writable copy first."
+            );
+            return (0, 0);
+        }
         let mut added = 0usize;
         let mut skipped = 0usize;
 
@@ -6470,6 +6564,13 @@ impl App {
             return;
         }
         let target = self.active_db_index;
+        if self.shelf_entry_read_only(target) {
+            self.status = format!(
+                "🔒 {} is read-only. Use Save database as… to create a writable copy first.",
+                self.shelf_entry_title(target)
+            );
+            return;
+        }
         let (added, skipped) = self.copy_games_to_shelf(games, target, insert_at);
         self.status = format!(
             "Pasted {} ({} duplicate{} skipped).",
@@ -6487,6 +6588,13 @@ impl App {
     ) {
         let target_idx = pending.target_shelf_index;
         if target_idx >= self.shelf_entries.len() {
+            return;
+        }
+        if !save_copy_as && self.shelf_entry_read_only(target_idx) {
+            self.status = format!(
+                "🔒 {} is read-only. Choose Merge & Save Copy As… to create a writable copy.",
+                self.shelf_entry_title(target_idx)
+            );
             return;
         }
         if target_idx != self.active_db_index {
@@ -6590,7 +6698,9 @@ impl App {
     }
 
     fn can_save_database(&self) -> bool {
-        !self.session.is_empty() || (self.current.is_some() && !self.live_watching_ephemeral)
+        !self.session.is_empty()
+            || (self.current.is_some() && !self.live_watching_ephemeral)
+            || (self.session_dirty && self.writable_save_target().is_some())
     }
 
     /// Promote an open standalone board/game (`current_slot == None`) into
@@ -6716,8 +6826,18 @@ impl App {
         if close_after {
             if !self.has_unsaved_changes() {
                 self.force_close_confirmed = true;
+                self.pending_window_close = true;
+            } else {
+                if !self.dirty
+                    && !self.session_dirty
+                    && let Some(first_dirty) = (0..self.shelf_entries.len())
+                        .find(|&idx| idx != self.active_db_index && self.shelf_entry_dirty(idx))
+                {
+                    self.switch_shelf_database(first_dirty);
+                }
+                self.close_confirm_open = true;
+                self.pending_window_close = false;
             }
-            self.pending_window_close = true;
         } else {
             self.reload_saved_library_preserving_selection(path);
         }
@@ -7373,7 +7493,7 @@ impl App {
     }
 
     fn start_pgn_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
-        if self.session.is_empty() {
+        if self.session.is_empty() && !(allow_in_place && self.session_dirty) {
             self.status = "There are no games to save.".to_string();
             return;
         }
@@ -7603,7 +7723,7 @@ impl App {
     }
 
     fn start_scid_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
-        if self.session.is_empty() {
+        if self.session.is_empty() && !(allow_in_place && self.session_dirty) {
             self.status = "There are no games to save.".to_string();
             return;
         }
@@ -7762,7 +7882,7 @@ impl App {
     }
 
     fn start_cbh_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
-        if self.session.is_empty() {
+        if self.session.is_empty() && !(allow_in_place && self.session_dirty) {
             self.status = "There are no games to save.".to_string();
             return;
         }
@@ -7947,7 +8067,7 @@ impl App {
         close_after: bool,
         allow_in_place: bool,
     ) {
-        if self.session.is_empty() {
+        if self.session.is_empty() && !(allow_in_place && self.session_dirty) {
             self.status = "There are no games to save.".to_string();
             return;
         }
@@ -8082,6 +8202,9 @@ impl App {
     ) {
         self.persist_current_edit();
         if let Some(appended_ids) = self.pure_append_2cbh_slots(path) {
+            let active_row = self
+                .current_slot
+                .and_then(|id| self.session.position_of(id));
             let mut appended_games = Vec::with_capacity(appended_ids.len());
             for id in appended_ids {
                 match self.session.load(id, &self.edited) {
@@ -8127,8 +8250,15 @@ impl App {
                 }
                 Err(err) => {
                     self.status = format!("2CBH append failed: {err:#}");
-                    if !close_after {
-                        self.reload_saved_library_preserving_selection(path);
+                    self.reload_saved_library_preserving_selection(path);
+                    for game in appended_games {
+                        self.session.insert_game(game, None);
+                    }
+                    self.session_dirty = true;
+                    self.session_revision = self.session_revision.wrapping_add(1);
+                    self.games_filter_cache = None;
+                    if let Some(row) = active_row {
+                        self.current_slot = self.session.id_at(row);
                     }
                 }
             }
@@ -8219,6 +8349,49 @@ impl App {
         default_print_path(self.last_print_dir.as_deref(), self.current.as_ref())
     }
 
+    fn default_print_export_path_for_mode(&self, mode: PrintExportMode) -> PathBuf {
+        match mode {
+            PrintExportMode::Game => self.default_print_export_path(),
+            PrintExportMode::GameReview => {
+                let game = self
+                    .review_target
+                    .as_ref()
+                    .map(|t| &t.game)
+                    .or(self.current.as_ref());
+                let base = default_print_path(self.last_print_dir.as_deref(), game);
+                let stem = base
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("game");
+                base.with_file_name(format!("{stem}_review.typ"))
+            }
+            PrintExportMode::PrepDossier => {
+                let fallback_prep = self
+                    .prep
+                    .as_ref()
+                    .map(|p| default_prep_dossier_stem(&p.player_name, p.opponent_color()));
+                let stem = self
+                    .print_export_dossier_stem
+                    .as_deref()
+                    .or(fallback_prep.as_deref())
+                    .unwrap_or("Prep Dossier");
+                default_print_path_with_stem(self.last_print_dir.as_deref(), stem)
+            }
+            PrintExportMode::TacticalWorksheet => default_print_path_with_stem(
+                self.last_print_dir.as_deref(),
+                "My Tactical Drills Worksheet",
+            ),
+            PrintExportMode::StructureHandout => {
+                let stem = format!(
+                    "{} Structure Handout",
+                    self.pos_search_structure_family.label()
+                );
+                default_print_path_with_stem(self.last_print_dir.as_deref(), &stem)
+            }
+        }
+    }
+
     fn print_source_label(&self) -> String {
         self.library
             .as_ref()
@@ -8290,21 +8463,22 @@ impl App {
                 crate::print::typst::write_prep_dossier_bundle(&path, &doc)
             }
             PrintExportMode::TacticalWorksheet => {
-                let doc = self.print_export_worksheet.clone().unwrap_or_else(|| {
-                    let slice: Vec<_> = self.drill_deck.cards.iter().take(12).cloned().collect();
-                    crate::print::build_tactical_worksheet(
-                        "My Tactical Drills Worksheet",
-                        format!("{} card(s)", slice.len()),
-                        &slice,
-                        meta,
-                    )
-                });
+                let slice: Vec<_> = self.drill_deck.cards.iter().take(12).cloned().collect();
+                if slice.is_empty() {
+                    self.print_export_status = "No drill cards in deck to export.".to_string();
+                    return;
+                }
+                let doc = crate::print::build_tactical_worksheet(
+                    "My Tactical Drills Worksheet",
+                    format!("{} card(s)", slice.len()),
+                    &slice,
+                    meta,
+                );
                 crate::print::typst::write_tactical_worksheet_bundle(&path, &doc)
             }
             PrintExportMode::StructureHandout => {
-                let doc = self.print_export_handout.clone().unwrap_or_else(|| {
-                    crate::print::build_structure_handout(self.pos_search_structure_family, meta)
-                });
+                let doc =
+                    crate::print::build_structure_handout(self.pos_search_structure_family, meta);
                 crate::print::typst::write_structure_handout_bundle(&path, &doc)
             }
         };
@@ -8354,7 +8528,7 @@ impl App {
             PrintExportMode::Game => active_game.is_some(),
             PrintExportMode::GameReview => active_game.is_some() && self.review.is_some(),
             PrintExportMode::PrepDossier => self.print_export_prep_dossier.is_some(),
-            PrintExportMode::TacticalWorksheet => !self.drill_deck.cards.is_empty() || self.print_export_worksheet.is_some(),
+            PrintExportMode::TacticalWorksheet => !self.drill_deck.cards.is_empty(),
             PrintExportMode::StructureHandout => true,
         };
         let game_label = match self.print_export_mode {
@@ -8382,6 +8556,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_min_width(540.0);
                 ui.horizontal_wrapped(|ui| {
+                    let prev_mode = self.print_export_mode;
                     for (mode, lbl) in [
                         (PrintExportMode::Game, "Game"),
                         (PrintExportMode::GameReview, "Game Review"),
@@ -8390,6 +8565,14 @@ impl App {
                         (PrintExportMode::StructureHandout, "Structure Handout"),
                     ] {
                         ui.selectable_value(&mut self.print_export_mode, mode, lbl);
+                    }
+                    if self.print_export_mode != prev_mode {
+                        self.print_export_path = self
+                            .default_print_export_path_for_mode(self.print_export_mode)
+                            .display()
+                            .to_string();
+                        self.print_export_last_pdf = None;
+                        self.print_export_status.clear();
                     }
                 });
                 ui.separator();
@@ -8421,7 +8604,7 @@ impl App {
                     .small()
                     .weak(),
                 );
-                if !is_review_mode {
+                if self.print_export_mode == PrintExportMode::Game {
                     ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.print_export_include_final,
@@ -8477,7 +8660,7 @@ impl App {
         if browse {
             let default = PathBuf::from(self.print_export_path.trim());
             let default = if default.as_os_str().is_empty() {
-                self.default_print_export_path()
+                self.default_print_export_path_for_mode(self.print_export_mode)
             } else {
                 default
             };
@@ -11296,10 +11479,18 @@ impl App {
         if self.explorer_since_cache.contains_key(&key) || self.explorer_since_rx.is_some() {
             return;
         }
+        let now = Instant::now();
+        if self
+            .explorer_since_failed_until
+            .get(&key)
+            .is_some_and(|&until| now < until)
+        {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.explorer_since_rx = Some(rx);
         let ctx = self.ctx.clone();
-        let token = self.lichess_token.clone();
+        let token = self.effective_lichess_token();
         std::thread::spawn(move || {
             let res = cloud::fetch_explorer_since(
                 &fen,
@@ -11319,9 +11510,17 @@ impl App {
         };
         match rx.try_recv() {
             Ok((key, Ok(explorer))) => {
+                self.explorer_since_failed_until.remove(&key);
                 self.explorer_since_cache.insert(key, explorer);
             }
-            Ok((_key, Err(_err))) => {}
+            Ok((key, Err(_err))) => {
+                if self.explorer_since_failed_until.len() > 128 {
+                    let now = Instant::now();
+                    self.explorer_since_failed_until.retain(|_, &mut u| now < u);
+                }
+                self.explorer_since_failed_until
+                    .insert(key, Instant::now() + Duration::from_secs(30));
+            }
             Err(TryRecvError::Empty) => {
                 self.explorer_since_rx = Some(rx);
             }
@@ -11542,7 +11741,13 @@ impl App {
         self.engine_cache_saved_notice = Some((pos_hash, max_depth, Instant::now()));
 
         if self.current_position().map(|p| p.position_hash()) == Some(pos_hash) {
+            if self.cached_analyses_pos != Some(pos_hash) {
+                self.cached_analyses.clear();
+            }
             for incoming in batch {
+                if incoming.pos_hash != pos_hash {
+                    continue;
+                }
                 if let Some(existing) = self.cached_analyses.iter_mut().find(|a| {
                     a.pos_hash == incoming.pos_hash
                         && a.engine_family == incoming.engine_family
@@ -11921,6 +12126,7 @@ impl App {
             engine.stop();
         }
         self.review_engine = None;
+        self.review_engine_name.clear();
         let review_was_running = self.review.as_ref().is_some_and(|review| review.running);
         if review_was_running {
             self.cancel_review();
@@ -12059,13 +12265,22 @@ impl App {
                     }
                     EngineEvent::Info { request, info } => {
                         if request == self.engine_slots[idx].request {
-                            self.engine_slots[idx]
-                                .infos
-                                .insert(info.multipv, info.clone());
-                            if idx == 0 {
-                                self.engine_infos.insert(info.multipv, info.clone());
+                            let is_bound = info.bound.is_some();
+                            let keep_exact = is_bound
+                                && self.engine_slots[idx]
+                                    .infos
+                                    .get(&info.multipv)
+                                    .is_some_and(|existing| existing.bound.is_none());
+                            if !keep_exact {
+                                self.engine_slots[idx]
+                                    .infos
+                                    .insert(info.multipv, info.clone());
+                                if idx == 0 {
+                                    self.engine_infos.insert(info.multipv, info.clone());
+                                }
                             }
-                            if self.cache_engine_analysis
+                            if !is_bound
+                                && self.cache_engine_analysis
                                 && !info.pv.is_empty()
                                 && info.score.is_some()
                                 && info.depth > 0
@@ -12119,7 +12334,8 @@ impl App {
                                     && let Some(cache) = &self.analysis_cache
                                 {
                                     cache.store_batch(batch.clone());
-                                    self.record_cache_written(pos_hash, &batch);
+                                    let batch_hash = batch.first().map_or(pos_hash, |c| c.pos_hash);
+                                    self.record_cache_written(batch_hash, &batch);
                                 }
                             }
                         }
@@ -12564,10 +12780,12 @@ impl App {
                 return true;
             }
             self.review_engine = None;
+            self.review_engine_name.clear();
         }
         match EngineHandle::spawn_with_options(&path, options) {
             Ok(engine) => {
                 self.review_engine = Some(engine);
+                self.review_engine_name.clear();
                 true
             }
             Err(err) => {
@@ -12892,7 +13110,12 @@ impl App {
                     if let Some(review) = &mut self.review
                         && review.finish_search(request, &best)
                     {
-                        cache_writes = review.take_pending_cache_writes(&self.engine_name);
+                        let name_for_cache = if self.review_engine_name.is_empty() {
+                            &self.engine_name
+                        } else {
+                            &self.review_engine_name
+                        };
+                        cache_writes = review.take_pending_cache_writes(name_for_cache);
                         next_request = review.running;
                         let (done, total) = review.progress();
                         status = Some(if next_request {
@@ -12943,6 +13166,7 @@ impl App {
                 }
                 EngineEvent::Exited => {
                     self.review_engine = None;
+                    self.review_engine_name.clear();
                     if let Some(review) = &mut self.review
                         && review.running
                     {
@@ -12950,7 +13174,10 @@ impl App {
                         self.review_status = "Review engine exited.".to_string();
                     }
                 }
-                EngineEvent::Name(_) | EngineEvent::Ready => {}
+                EngineEvent::Name(name) => {
+                    self.review_engine_name = name;
+                }
+                EngineEvent::Ready => {}
             }
         }
     }
@@ -13732,18 +13959,26 @@ impl App {
 
     fn apply_medal_toggle_to_slots(&mut self, slot_ids: &[usize], action: MedalMenuAction) {
         for &id in slot_ids {
-            let Some(mut game) = self
-                .edited
-                .get(&id)
-                .cloned()
-                .or_else(|| self.session.load(id, &self.edited).ok())
-            else {
+            let live_active = self.current_slot == Some(id)
+                && self.recent_preview.is_none()
+                && !self.live_watching_ephemeral
+                && self.prep.is_none();
+            let Some(mut game) = (if live_active {
+                self.current.clone()
+            } else {
+                None
+            })
+            .or_else(|| self.edited.get(&id).cloned())
+            .or_else(|| self.session.load(id, &self.edited).ok()) else {
                 continue;
             };
             let next = Self::apply_medal_mask(db_medals::from_game(&game), action);
             db_medals::set_on_game(&mut game, next);
             self.session.update_headers(id, &game);
-            if self.current_slot == Some(id) {
+            if live_active {
+                if !game.nodes.is_empty() && self.node >= game.nodes.len() {
+                    self.node = game.nodes.len() - 1;
+                }
                 self.current = Some(game.clone());
                 self.dirty = true;
             } else {
@@ -17255,10 +17490,9 @@ impl App {
             prep.previous_game
         } else {
             let previous = self.current_slot;
-            if self.dirty
-                && let (Some(id), Some(game)) = (self.current_slot, self.current.take())
-            {
-                self.edited.insert(id, game);
+            self.persist_current_edit_into_session();
+            if self.dirty {
+                self.current = None;
             }
             previous
         };
@@ -17526,6 +17760,8 @@ impl App {
         let source = self.online_source;
         let username = self.online_username.trim().to_string();
         let max = self.online_max;
+        let import_to_active_prep = self.online_import_to_active_prep;
+        let prep_player_key = self.prep.as_ref().map(|p| p.player_key.clone());
         self.online_status = format!("Preparing {} import…", source.label());
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
@@ -17537,7 +17773,21 @@ impl App {
                 progress_ctx.request_repaint();
             })
             .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(OnlineMessage::Done(result));
+            let parsed_games = if import_to_active_prep
+                && let Ok(ref imported) = result
+            {
+                std::fs::read(&imported.path)
+                    .ok()
+                    .and_then(|bytes| domain::parse_pgn(&bytes).ok())
+            } else {
+                None
+            };
+            let _ = tx.send(OnlineMessage::Done {
+                import_to_active_prep,
+                prep_player_key,
+                parsed_games,
+                result,
+            });
             ctx.request_repaint();
         });
         self.online_rx = Some(rx);
@@ -17551,24 +17801,39 @@ impl App {
         loop {
             match rx.try_recv() {
                 Ok(OnlineMessage::Progress(message)) => self.online_status = message,
-                Ok(OnlineMessage::Done(Ok(result))) => {
+                Ok(OnlineMessage::Done {
+                    import_to_active_prep,
+                    prep_player_key,
+                    parsed_games,
+                    result: Ok(result),
+                }) => {
                     let username = result.username.clone();
                     let games = result.games;
-                    if self.online_import_to_active_prep && self.prep.is_some() {
-                        let parsed = std::fs::read(&result.path)
-                            .ok()
-                            .and_then(|bytes| domain::parse_pgn(&bytes).ok())
-                            .unwrap_or_default();
-                        let src_lbl = format!("{} · {}", result.source.label(), username);
-                        match self.append_games_to_active_prep(parsed, &src_lbl, Some(&username)) {
-                            Ok((matched, added, skipped)) => {
-                                self.online_status = format!(
-                                    "Prep: {matched} matched · +{added} added ({skipped} duplicates skipped)."
-                                );
+                    if import_to_active_prep {
+                        if let Some(expected) = prep_player_key.as_deref()
+                            && self.prep.as_ref().map(|p| p.player_key.as_str()) != Some(expected)
+                        {
+                            self.online_status =
+                                "Prep import discarded: active opponent changed during download."
+                                    .to_string();
+                        } else if self.prep.is_some() {
+                            let parsed = parsed_games.unwrap_or_default();
+                            let src_lbl = format!("{} · {}", result.source.label(), username);
+                            match self.append_games_to_active_prep(parsed, &src_lbl, Some(&username))
+                            {
+                                Ok((matched, added, skipped)) => {
+                                    self.online_status = format!(
+                                        "Prep: {matched} matched · +{added} added ({skipped} duplicates skipped)."
+                                    );
+                                }
+                                Err(err) => {
+                                    self.online_status = err;
+                                }
                             }
-                            Err(err) => {
-                                self.online_status = err;
-                            }
+                        } else {
+                            self.online_status =
+                                "Prep import skipped: no active opponent preparation is open."
+                                    .to_string();
                         }
                     } else {
                         self.online_status = match games {
@@ -17590,7 +17855,9 @@ impl App {
                     keep = false;
                     break;
                 }
-                Ok(OnlineMessage::Done(Err(err))) => {
+                Ok(OnlineMessage::Done {
+                    result: Err(err), ..
+                }) => {
                     self.online_status = format!("Online import failed: {err}");
                     keep = false;
                     break;
@@ -18224,12 +18491,23 @@ impl App {
                 // Only cache successful lookups: an `Err` is a network
                 // failure, not proof the position is absent, and must not
                 // feed the pruning oracle.
-                if let Ok(cached) = result {
-                    self.bar_cloud_cache.insert(fen, cached);
-                    if self.bar_cloud_cache.len() > 256
-                        && let Some(key) = self.bar_cloud_cache.keys().next().cloned()
-                    {
-                        self.bar_cloud_cache.remove(&key);
+                match result {
+                    Ok(cached) => {
+                        self.bar_cloud_failed_until.remove(&fen);
+                        self.bar_cloud_cache.insert(fen, cached);
+                        if self.bar_cloud_cache.len() > 256
+                            && let Some(key) = self.bar_cloud_cache.keys().next().cloned()
+                        {
+                            self.bar_cloud_cache.remove(&key);
+                        }
+                    }
+                    Err(_) => {
+                        if self.bar_cloud_failed_until.len() > 128 {
+                            let now = Instant::now();
+                            self.bar_cloud_failed_until.retain(|_, &mut u| now < u);
+                        }
+                        self.bar_cloud_failed_until
+                            .insert(fen, Instant::now() + Duration::from_secs(30));
                     }
                 }
             }
@@ -18281,6 +18559,14 @@ impl App {
             return;
         }
         let now = Instant::now();
+        if self
+            .bar_cloud_failed_until
+            .get(&fen)
+            .is_some_and(|&until| now < until)
+        {
+            self.bar_cloud_pending = None;
+            return;
+        }
         match self.bar_cloud_pending.take() {
             Some((pending, started)) if pending == fen => {
                 if now.duration_since(started) < Duration::from_millis(350) {
@@ -18340,7 +18626,7 @@ impl App {
             };
             let mut best = None;
             for analysis in &analyses {
-                if analysis.multipv != 1 {
+                if analysis.pos_hash != key || analysis.multipv != 1 {
                     continue;
                 }
                 let score = if let Some(mate) = analysis.score_mate {
@@ -18452,7 +18738,7 @@ impl App {
         };
         let mut local = None;
         for analysis in &analyses {
-            if analysis.multipv != 1 {
+            if analysis.pos_hash != key || analysis.multipv != 1 {
                 continue;
             }
             let score = if let Some(mate) = analysis.score_mate {
@@ -18556,7 +18842,7 @@ impl App {
             std::borrow::Cow::Borrowed(&[][..])
         };
         for analysis in cached.iter() {
-            if analysis.multipv != 1 {
+            if analysis.pos_hash != key || analysis.multipv != 1 {
                 continue;
             }
             let score = if let Some(mate) = analysis.score_mate {
@@ -18624,11 +18910,12 @@ impl App {
         // Keep edits to the game we are leaving, so navigating the database does
         // not silently discard new moves or variations.
         if self.dirty {
-            if let (Some(leaving), Some(game)) = (self.current_slot, self.current.take()) {
-                self.edited.insert(leaving, game);
-            }
+            self.persist_current_edit_into_session();
+            self.current = None;
             self.dirty = false;
         }
+        self.tb_practice_active = false;
+        self.tb_practice_reply_pending = false;
 
         let (loaded, was_edited) = match self.edited.get(&id).cloned() {
             Some(game) => (Ok(game), true),
@@ -20042,6 +20329,13 @@ impl App {
             return;
         }
         if self.has_unsaved_changes() {
+            if !self.dirty
+                && !self.session_dirty
+                && let Some(first_dirty) = (0..self.shelf_entries.len())
+                    .find(|&idx| idx != self.active_db_index && self.shelf_entry_dirty(idx))
+            {
+                self.switch_shelf_database(first_dirty);
+            }
             self.close_confirm_open = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else {
@@ -20088,13 +20382,16 @@ impl App {
             None
         };
 
+        let active_title = self.shelf_entry_title(self.active_db_index);
         egui::Window::new("Unsaved changes")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.set_min_width(450.0);
-                ui.label("This database has unsaved changes. Save before closing?");
+                ui.label(format!(
+                    "\"{active_title}\" has unsaved changes. Save before closing?"
+                ));
                 if other_tabs_dirty {
                     ui.label(
                         RichText::new("Other open database tabs also have unsaved changes.")
@@ -20170,6 +20467,19 @@ impl App {
         }
         if let (Some(id), Some(game)) = (self.current_slot, self.current.as_ref()) {
             self.edited.insert(id, game.clone());
+        }
+    }
+
+    /// Persist unsaved edits into `edited` and mark the session dirty before
+    /// leaving or replacing the active board.
+    fn persist_current_edit_into_session(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let (Some(id), Some(game)) = (self.current_slot, self.current.as_ref()) {
+            self.session.update_headers(id, game);
+            self.edited.insert(id, game.clone());
+            self.session_dirty = true;
         }
     }
 
@@ -20883,12 +21193,11 @@ impl App {
         if delete_key
             && self.pending_delete_games.is_none()
             && self.pending_delete_database.is_none()
-        {
-            let target = self
+            && let Some(target) = self
                 .hovered_shelf_index
                 .filter(|&idx| idx < self.shelf_entries.len())
-                .unwrap_or(self.active_db_index);
-            self.close_shelf_database(target);
+        {
+            self.request_close_shelf_database(target);
         }
     }
 
@@ -21839,7 +22148,7 @@ impl App {
             self.switch_shelf_database(idx);
         }
         if let Some(idx) = close_idx {
-            self.close_shelf_database(idx);
+            self.request_close_shelf_database(idx);
         }
         if let Some(pending) = delete_db {
             self.pending_delete_database = Some(pending);
@@ -24805,6 +25114,7 @@ impl App {
                     break;
                 }
             }
+            self.persist_current_edit_into_session();
             self.current_slot = None;
             self.clear_live_watch();
             self.dirty = false;
@@ -25094,6 +25404,7 @@ impl App {
             return;
         };
         let game = rep.parse_game();
+        self.persist_current_edit_into_session();
         self.clear_engine_results();
         self.recent_preview = None;
         self.hovered_game_browse = None;
@@ -25130,6 +25441,7 @@ impl App {
         self.repertoire_mode = RepertoireMode::Train;
         self.repertoire_status = session.last_feedback.clone();
         self.train_session = Some(session);
+        self.persist_current_edit_into_session();
         self.clear_engine_results();
         self.recent_preview = None;
         self.current_slot = None;
@@ -25201,6 +25513,7 @@ impl App {
         let opp_uci = gap.opponent_uci.clone();
         let games_count = gap.reference_games;
         let existing_opp = gap.existing_opponent_node;
+        self.persist_current_edit_into_session();
         self.clear_engine_results();
         self.recent_preview = None;
         self.current_slot = None;
@@ -30810,7 +31123,7 @@ impl App {
                                 "Choose reference database or book",
                                 initial.as_deref(),
                                 "Reference databases and opening books",
-                                &["*.2cbh", "2CBH", "cbh", "CBH", "si4", "SI4", "pgn", "PGN", "bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"]
+                                &["2cbh", "2CBH", "cbh", "CBH", "si4", "SI4", "pgn", "PGN", "bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"]
                             )
                         });
                     }
@@ -32019,6 +32332,7 @@ impl App {
         let return_game;
         let return_slot;
         let return_node;
+        let return_dirty;
         let return_tab;
         let return_orientation;
         let return_print_diagrams;
@@ -32026,6 +32340,7 @@ impl App {
             return_game = prev.return_game;
             return_slot = prev.return_slot;
             return_node = prev.return_node;
+            return_dirty = prev.return_dirty;
             return_tab = prev.return_tab;
             return_orientation = prev.return_orientation;
             return_print_diagrams = prev.return_print_diagrams;
@@ -32033,15 +32348,17 @@ impl App {
             return_game = self.current.clone();
             return_slot = self.current_slot;
             return_node = self.node;
+            return_dirty = self.dirty;
             return_tab = self.right_tab;
             return_orientation = self.orientation;
             return_print_diagrams = self.print_diagrams.clone();
-            if self.dirty
-                && let (Some(slot), Some(current)) = (self.current_slot, self.current.take())
-            {
-                self.edited.insert(slot, current);
+            if self.dirty {
+                self.persist_current_edit_into_session();
+                self.current = None;
             }
         }
+        self.tb_practice_active = false;
+        self.tb_practice_reply_pending = false;
         self.clear_engine_results();
         self.annotation_editor = None;
         self.annotation_focus = false;
@@ -32049,6 +32366,7 @@ impl App {
             return_game,
             return_slot,
             return_node,
+            return_dirty,
             return_tab,
             return_orientation,
             return_print_diagrams,
@@ -32088,7 +32406,7 @@ impl App {
         self.current = preview.return_game;
         self.current_slot = preview.return_slot;
         self.print_diagrams = preview.return_print_diagrams;
-        self.dirty = false;
+        self.dirty = preview.return_dirty;
         self.orientation = preview.return_orientation;
         self.focus_right_tab(preview.return_tab);
         self.annotation_editor = None;
@@ -32229,6 +32547,7 @@ impl App {
     }
 
     fn new_blank_board(&mut self) {
+        self.persist_current_edit_into_session();
         self.clear_engine_results();
         self.recent_preview = None;
         self.hovered_game_browse = None;
@@ -32752,6 +33071,7 @@ impl App {
 
     fn clear_live_watch(&mut self) {
         self.live_watching_ephemeral = false;
+        self.live_req_gen = self.live_req_gen.wrapping_add(1);
         self.live_tip_node = None;
         self.stop_live_stream();
         self.live_rematch_watch = None;
@@ -32840,11 +33160,12 @@ impl App {
             self.current = None;
         }
         if self.dirty {
-            if let (Some(leaving), Some(prev)) = (self.current_slot, self.current.take()) {
-                self.edited.insert(leaving, prev);
-            }
+            self.persist_current_edit_into_session();
+            self.current = None;
             self.dirty = false;
         }
+        self.tb_practice_active = false;
+        self.tb_practice_reply_pending = false;
         self.current_slot = None;
         self.current = Some(game);
         self.live_watching_ephemeral = true;
@@ -32950,7 +33271,7 @@ impl App {
                 players::player_key(game.white()).unwrap_or_else(|| game.white().to_lowercase()),
                 players::player_key(game.black()).unwrap_or_else(|| game.black().to_lowercase())
             );
-            let prefer_mins_tc = resolved.source == crate::live::LiveSource::LichessBroadcast;
+            let prefer_mins_tc = false;
             let raw_tc = if !resolved.time_control.trim().is_empty() {
                 resolved.time_control.trim()
             } else {
@@ -33354,10 +33675,12 @@ impl App {
                     self.live_auto_open_round_id = None;
                     self.live_status = format!("Could not load live games: {err}");
                 }
+                Ok(LiveMsg::FullGame { req_gen, .. }) if req_gen != self.live_req_gen => {}
                 Ok(LiveMsg::FullGame {
                     open_on_board,
                     auto_refresh,
                     entry: Ok(entry),
+                    ..
                 }) => {
                     if let Some(u) = &entry.white.avatar_url {
                         self.request_live_avatar(u);
@@ -33369,6 +33692,8 @@ impl App {
                         self.open_live_game_entry(entry);
                     } else if auto_refresh
                         && self.live_auto_refresh
+                        && self.live_watching_ephemeral
+                        && self.current_slot.is_none()
                         && let Some(mut fresh) = entry.game.clone()
                         && let Some(cur) = self.current.as_mut()
                         && players::player_key(cur.white()) == players::player_key(fresh.white())
@@ -33465,12 +33790,14 @@ impl App {
                 };
                 let (tx, rx) = mpsc::channel();
                 let ctx = self.ctx.clone();
+                let req_gen = self.live_req_gen;
                 std::thread::spawn(move || {
                     match target {
                         crate::live::LiveRefreshTarget::LichessGameId(gid) => {
                             let res = crate::live::fetch_lichess_game_full(&gid, token.as_deref())
                                 .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(LiveMsg::FullGame {
+                                req_gen,
                                 open_on_board: false,
                                 auto_refresh: true,
                                 entry: res,
@@ -33493,6 +33820,7 @@ impl App {
                             })
                             .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(LiveMsg::FullGame {
+                                req_gen,
                                 open_on_board: false,
                                 auto_refresh: true,
                                 entry: res,
@@ -33507,6 +33835,7 @@ impl App {
                                 })
                                 .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(LiveMsg::FullGame {
+                                req_gen,
                                 open_on_board: false,
                                 auto_refresh: true,
                                 entry: res,
@@ -33910,8 +34239,7 @@ impl App {
                                         Layout::right_to_left(Align::Center),
                                         |rui| {
                                             let row_tc = display.time_control.trim();
-                                            let prefer_mins = this.live_sub_source
-                                                == LiveSubSource::LichessBroadcasts;
+                                            let prefer_mins = false;
                                             let row_tc_fmt = crate::live::format_time_control_display(
                                                 row_tc,
                                                 prefer_mins,
@@ -34998,6 +35326,8 @@ impl App {
         self.twic_status = format!("Downloading {} TWIC file(s)…", urls.len());
 
         let destination = self.twic_destination;
+        let my_games_section = self.twic_my_games_section.clone();
+        let prep_player_key = self.prep.as_ref().map(|p| p.player_key.clone());
         let target_shelf = self.active_db_index;
         let snapshot = if destination == TwicDestination::ActiveDb {
             self.persist_current_edit();
@@ -35092,7 +35422,14 @@ impl App {
                                 "Importing games…".to_string(),
                             ));
                             ctx.request_repaint();
-                            TwicDownloadMsg::DoneGames { games, max_issue }
+                            TwicDownloadMsg::DoneGames {
+                                destination,
+                                my_games_section,
+                                target_shelf,
+                                prep_player_key,
+                                games,
+                                max_issue,
+                            }
                         }
                     }
                 }
@@ -35173,7 +35510,7 @@ impl App {
                         }
                         (added, skipped)
                     } else {
-                        self.copy_games_to_shelf(unique_games, self.active_db_index, None)
+                        self.copy_games_to_shelf(unique_games, target_shelf, None)
                     };
                     self.twic_status = format!(
                         "Downloaded {}: {added} added to active database ({final_skipped} duplicates skipped).",
@@ -35195,39 +35532,54 @@ impl App {
                     keep = false;
                     break;
                 }
-                Ok(TwicDownloadMsg::DoneGames { games, max_issue }) => {
+                Ok(TwicDownloadMsg::DoneGames {
+                    destination,
+                    my_games_section,
+                    target_shelf,
+                    prep_player_key,
+                    games,
+                    max_issue,
+                }) => {
                     self.finish_twic_issue_bookmark(max_issue);
                     let count = games.len();
-                    match self.twic_destination {
+                    match destination {
                         TwicDestination::MyGames => {
-                            let sec = self.twic_my_games_section.clone();
-                            self.merge_games_into_my_games_section(games, sec);
+                            self.merge_games_into_my_games_section(games, my_games_section);
                             self.twic_status = format!(
                                 "Downloaded {} and merged into My Games.",
                                 games_label(count)
                             );
                         }
                         TwicDestination::ActivePrep => {
-                            match self.append_games_to_active_prep(games, "TWIC", None) {
-                                Ok((0, _, _)) => {
-                                    self.twic_status = format!(
-                                        "TWIC: 0 of {} games matched the active prep opponent.",
-                                        count
-                                    );
-                                }
-                                Ok((matched, added, skipped)) => {
-                                    self.twic_status = format!(
-                                        "TWIC: {matched} matched · +{added} added to prep ({skipped} duplicates skipped)."
-                                    );
-                                }
-                                Err(err) => {
-                                    self.twic_status = err;
+                            if let Some(expected) = prep_player_key.as_deref()
+                                && self.prep.as_ref().map(|p| p.player_key.as_str())
+                                    != Some(expected)
+                            {
+                                self.twic_status =
+                                    "TWIC prep import discarded: active opponent changed during download."
+                                        .to_string();
+                            } else {
+                                match self.append_games_to_active_prep(games, "TWIC", None) {
+                                    Ok((0, _, _)) => {
+                                        self.twic_status = format!(
+                                            "TWIC: 0 of {} games matched the active prep opponent.",
+                                            count
+                                        );
+                                    }
+                                    Ok((matched, added, skipped)) => {
+                                        self.twic_status = format!(
+                                            "TWIC: {matched} matched · +{added} added to prep ({skipped} duplicates skipped)."
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.twic_status = err;
+                                    }
                                 }
                             }
                         }
                         TwicDestination::ActiveDb | TwicDestination::NewDatabase => {
-                            let target = self.active_db_index;
-                            let (added, skipped) = self.copy_games_to_shelf(games, target, None);
+                            let (added, skipped) =
+                                self.copy_games_to_shelf(games, target_shelf, None);
                             self.twic_status = format!(
                                 "Downloaded {}: {added} added ({skipped} duplicates skipped).",
                                 games_label(count)
@@ -35957,6 +36309,35 @@ impl App {
     }
 
     fn import_filtered_league_games(&mut self, downloaded: usize, games: Vec<Game>, label: &str) {
+        let target = self
+            .league_target_shelf_index
+            .unwrap_or(self.active_db_index);
+        let new_db_path = self.league_new_db_path.take();
+        let prep_player_key = self.prep.as_ref().map(|p| p.player_key.clone());
+        self.import_filtered_league_games_to(
+            self.league_destination,
+            target,
+            self.league_my_games_section.clone(),
+            new_db_path,
+            prep_player_key,
+            downloaded,
+            games,
+            label,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_filtered_league_games_to(
+        &mut self,
+        destination: TwicDestination,
+        target_shelf: usize,
+        my_games_section: MyGamesSection,
+        new_db_path: Option<PathBuf>,
+        prep_player_key: Option<String>,
+        downloaded: usize,
+        games: Vec<Game>,
+        label: &str,
+    ) {
         let kept = games.len();
         if games.is_empty() {
             self.league_status = if downloaded == 0 {
@@ -35968,28 +36349,32 @@ impl App {
             };
             return;
         }
-        match self.league_destination {
+        match destination {
             TwicDestination::ActiveDb => {
-                let target = self
-                    .league_target_shelf_index
-                    .filter(|&idx| {
-                        idx < self.shelf_entries.len() && !self.shelf_entry_read_only(idx)
-                    })
-                    .unwrap_or(self.active_db_index);
-                let target_title = self.shelf_entry_title(target);
-                let (added, skipped) = self.copy_games_to_shelf(games, target, None);
+                if target_shelf >= self.shelf_entries.len() {
+                    self.league_status =
+                        format!("{label}: target database tab is no longer open.");
+                    return;
+                }
+                let target_title = self.shelf_entry_title(target_shelf);
+                if self.shelf_entry_read_only(target_shelf) {
+                    self.league_status = format!(
+                        "🔒 {target_title} is read-only. Use Save database as… or choose a writable tab."
+                    );
+                    return;
+                }
+                let (added, skipped) = self.copy_games_to_shelf(games, target_shelf, None);
                 self.league_status = format!(
                     "{label}: {downloaded} available, {kept} matched · {added} added to {target_title} ({skipped} duplicates skipped)."
                 );
             }
             TwicDestination::MyGames => {
-                let sec = self.league_my_games_section.clone();
-                self.merge_games_into_my_games_section(games, sec);
+                self.merge_games_into_my_games_section(games, my_games_section);
                 self.league_status =
                     format!("{label}: {downloaded} available, {kept} merged into My Games.");
             }
             TwicDestination::NewDatabase => {
-                if let Some(path) = self.league_new_db_path.take() {
+                if let Some(path) = new_db_path {
                     let merged = players::deduplicate_and_merge_games(vec![(
                         players::SourceTag::Owoju,
                         games,
@@ -36010,6 +36395,14 @@ impl App {
                 }
             }
             TwicDestination::ActivePrep => {
+                if let Some(expected) = prep_player_key.as_deref()
+                    && self.prep.as_ref().map(|p| p.player_key.as_str()) != Some(expected)
+                {
+                    self.league_status =
+                        "League prep import discarded: active opponent changed during download."
+                            .to_string();
+                    return;
+                }
                 match self.append_games_to_active_prep(games, label, None) {
                     Ok((0, _, _)) => {
                         self.league_status = format!(
@@ -36084,6 +36477,13 @@ impl App {
         let round_spec = self.league_round_spec.clone();
         let label_for_thread = label.clone();
         let season_hint = Some(self.league_season);
+        let destination = self.league_destination;
+        let target_shelf = self
+            .league_target_shelf_index
+            .unwrap_or(self.active_db_index);
+        let my_games_section = self.league_my_games_section.clone();
+        let new_db_path = self.league_new_db_path.take();
+        let prep_player_key = self.prep.as_ref().map(|p| p.player_key.clone());
         self.league_status = format!("Downloading {label}…");
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
@@ -36110,7 +36510,14 @@ impl App {
                     (downloaded, filtered, label_for_thread)
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(LeagueDownloadMsg::Done(res));
+            let _ = tx.send(LeagueDownloadMsg::Done {
+                destination,
+                target_shelf,
+                my_games_section,
+                new_db_path,
+                prep_player_key,
+                result: res,
+            });
             request_league_repaint(&ctx);
         });
         self.league_download_rx = Some(rx);
@@ -36380,10 +36787,28 @@ impl App {
         }
         if let Some(rx) = self.league_download_rx.take() {
             match rx.try_recv() {
-                Ok(LeagueDownloadMsg::Done(Ok((downloaded, games, label)))) => {
-                    self.import_filtered_league_games(downloaded, games, &label);
+                Ok(LeagueDownloadMsg::Done {
+                    destination,
+                    target_shelf,
+                    my_games_section,
+                    new_db_path,
+                    prep_player_key,
+                    result: Ok((downloaded, games, label)),
+                }) => {
+                    self.import_filtered_league_games_to(
+                        destination,
+                        target_shelf,
+                        my_games_section,
+                        new_db_path,
+                        prep_player_key,
+                        downloaded,
+                        games,
+                        &label,
+                    );
                 }
-                Ok(LeagueDownloadMsg::Done(Err(err))) => {
+                Ok(LeagueDownloadMsg::Done {
+                    result: Err(err), ..
+                }) => {
                     self.league_new_db_path = None;
                     self.league_status = format!("League import failed: {err}");
                 }
@@ -39849,8 +40274,9 @@ impl App {
             let pos_px = if t_mod >= legs * leg_secs {
                 sq_center(*maneuver.waypoints.last().unwrap())
             } else {
-                let leg_idx = (t_mod / leg_secs).floor() as usize;
-                let frac = (t_mod - leg_idx as f32 * leg_secs) / leg_secs;
+                let leg_idx = ((t_mod / leg_secs).floor() as usize)
+                    .min(maneuver.waypoints.len() - 2);
+                let frac = ((t_mod - leg_idx as f32 * leg_secs) / leg_secs).clamp(0.0, 1.0);
                 let eased = frac * frac * (3.0 - 2.0 * frac);
                 let a = sq_center(maneuver.waypoints[leg_idx]);
                 let b = sq_center(maneuver.waypoints[leg_idx + 1]);
@@ -40634,8 +41060,14 @@ impl App {
                                             ),
                                         );
                                         self.print_export_mode = PrintExportMode::StructureHandout;
-                                        self.print_export_path =
-                                            self.default_print_export_path().display().to_string();
+                                        self.print_export_path = self
+                                            .default_print_export_path_for_mode(
+                                                PrintExportMode::StructureHandout,
+                                            )
+                                            .display()
+                                            .to_string();
+                                        self.print_export_last_pdf = None;
+                                        self.print_export_status.clear();
                                         self.print_export_open = true;
                                     }
                                     for fam in StructureFamily::ALL {
@@ -40840,7 +41272,7 @@ impl App {
                                             save_file_dialog(
                                                 "Export all custom positional filters",
                                                 Some(&default_path),
-                                                &[("Brett filter JSON", &["*.json"])],
+                                                &[("Brett filter JSON", &["json"])],
                                             )
                                         },
                                     );
@@ -42105,46 +42537,278 @@ impl App {
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("Target:").small().strong());
-                                        let target_label = match self.pos_search_override_target {
-                                            None => "New custom preset".to_string(),
-                                            Some(sp) => format!(
-                                                "{} — {}",
-                                                sp.family().label(),
-                                                sp.label()
-                                            ),
-                                        };
-                                        egui::ComboBox::from_id_salt("pos-search-override-target")
-                                            .selected_text(target_label)
-                                            .width(260.0)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut self.pos_search_override_target,
-                                                    None,
-                                                    "New custom preset",
-                                                );
-                                                for fam in StructureFamily::ALL {
-                                                    for &sp in fam.presets() {
-                                                        ui.selectable_value(
-                                                            &mut self.pos_search_override_target,
-                                                            Some(sp),
-                                                            format!(
-                                                                "{} — {}",
-                                                                fam.label(),
-                                                                sp.label()
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add(
+                                        let trimmed_now = self.pos_search_custom_name.trim().to_string();
+                                        let input_resp = ui.add(
                                             egui::TextEdit::singleline(
                                                 &mut self.pos_search_custom_name,
                                             )
-                                            .desired_width(150.0)
-                                            .hint_text("Custom preset name…"),
+                                            .desired_width(250.0)
+                                            .hint_text("Type filter name or search existing…"),
                                         );
+                                        let mut clear_clicked = false;
+                                        let mut clear_hovered = false;
+                                        if !self.pos_search_custom_name.is_empty()
+                                            || self.pos_search_override_target.is_some()
+                                        {
+                                            let cr = ui
+                                                .small_button("×")
+                                                .on_hover_text("Clear target filter name");
+                                            clear_hovered = cr.hovered();
+                                            if cr.clicked() {
+                                                clear_clicked = true;
+                                                self.pos_search_custom_name.clear();
+                                                self.pos_search_override_target = None;
+                                                self.pos_search_target_dropdown_open = false;
+                                            }
+                                        }
+                                        let toggle_resp = ui
+                                            .small_button("▾")
+                                            .on_hover_text(
+                                                "Browse or filter existing positional filters",
+                                            );
+                                        if toggle_resp.clicked() {
+                                            self.pos_search_target_dropdown_open =
+                                                !self.pos_search_target_dropdown_open;
+                                        }
+                                        if input_resp.gained_focus()
+                                            || (input_resp.clicked() && !clear_clicked)
+                                        {
+                                            self.pos_search_target_dropdown_open = true;
+                                        }
+                                        if input_resp.changed() {
+                                            self.pos_search_target_dropdown_open = true;
+                                            let trimmed = self.pos_search_custom_name.trim();
+                                            let still_matches_current = self
+                                                .pos_search_override_target
+                                                .is_some_and(|sp| {
+                                                    let ov_name = search::find_custom_override(
+                                                        &self.pos_search_custom_presets,
+                                                        sp,
+                                                    )
+                                                    .map(|ov| ov.name.as_str());
+                                                    trimmed.eq_ignore_ascii_case(sp.label())
+                                                        || trimmed.eq_ignore_ascii_case(&format!(
+                                                            "{} — {}",
+                                                            sp.family().label(),
+                                                            sp.label()
+                                                        ))
+                                                        || ov_name.is_some_and(|n| {
+                                                            trimmed.eq_ignore_ascii_case(n)
+                                                        })
+                                                });
+                                            if !still_matches_current {
+                                                self.pos_search_override_target =
+                                                    match_exact_builtin_target(
+                                                        trimmed,
+                                                        &self.pos_search_custom_presets,
+                                                    );
+                                            }
+                                        }
+                                        if input_resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            self.pos_search_target_dropdown_open = false;
+                                        }
+
+                                        if let Some(sp) = self.pos_search_override_target {
+                                            ui.label(
+                                                RichText::new(format!("Built-in: {}", sp.label()))
+                                                    .small()
+                                                    .color(GOLD),
+                                            );
+                                            if ui
+                                                .small_button("Detach")
+                                                .on_hover_text(
+                                                    "Detach from built-in preset to save as a standalone custom filter",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.pos_search_override_target = None;
+                                            }
+                                        } else if !trimmed_now.is_empty() {
+                                            let matches_custom = self
+                                                .pos_search_custom_presets
+                                                .iter()
+                                                .any(|p| {
+                                                    search::resolved_override_preset(p).is_none()
+                                                        && p.name.eq_ignore_ascii_case(&trimmed_now)
+                                                });
+                                            let hint = if matches_custom {
+                                                "(existing custom)"
+                                            } else {
+                                                "(new custom)"
+                                            };
+                                            ui.label(RichText::new(hint).small().weak());
+                                        }
+
+                                        let mut picked = false;
+                                        let popup_id =
+                                            egui::Id::unique("pos-search-target-autocomplete");
+                                        let popup_inner = egui::Popup::from_response(&input_resp)
+                                            .id(popup_id)
+                                            .open_bool(&mut self.pos_search_target_dropdown_open)
+                                            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                                            .width(360.0)
+                                            .show(|ui| {
+                                                let query =
+                                                    self.pos_search_custom_name.trim().to_string();
+                                                let candidates = filter_positional_target_candidates(
+                                                    &query,
+                                                    &self.pos_search_custom_presets,
+                                                );
+                                                let has_exact = !query.is_empty()
+                                                    && candidates.iter().any(|c| match c {
+                                                        PositionalTargetCandidate::Custom {
+                                                            name,
+                                                        } => name.eq_ignore_ascii_case(&query),
+                                                        PositionalTargetCandidate::BuiltIn {
+                                                            preset,
+                                                            override_name,
+                                                            ..
+                                                        } => {
+                                                            query.eq_ignore_ascii_case(
+                                                                preset.label(),
+                                                            ) || override_name.as_deref().is_some_and(
+                                                                |n| n.eq_ignore_ascii_case(&query),
+                                                            )
+                                                        }
+                                                    });
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("pos-search-target-scroll")
+                                                    .max_height(240.0)
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_width(340.0);
+                                                        if candidates.is_empty() {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "No matching existing filters.",
+                                                                )
+                                                                .small()
+                                                                .weak(),
+                                                            );
+                                                        }
+                                                        for cand in candidates {
+                                                            match cand {
+                                                                PositionalTargetCandidate::Custom {
+                                                                    name,
+                                                                } => {
+                                                                    let selected = self
+                                                                        .pos_search_override_target
+                                                                        .is_none()
+                                                                        && self
+                                                                            .pos_search_custom_name
+                                                                            .trim()
+                                                                            .eq_ignore_ascii_case(
+                                                                                &name,
+                                                                            );
+                                                                    let label = format!(
+                                                                        "★ {name}  (Custom)"
+                                                                    );
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            selected, label,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        self.pos_search_override_target =
+                                                                            None;
+                                                                        self.pos_search_custom_name =
+                                                                            name;
+                                                                        picked = true;
+                                                                    }
+                                                                }
+                                                                PositionalTargetCandidate::BuiltIn {
+                                                                    family_label,
+                                                                    preset,
+                                                                    override_name,
+                                                                } => {
+                                                                    let selected = self
+                                                                        .pos_search_override_target
+                                                                        == Some(preset);
+                                                                    let display_label =
+                                                                        override_name
+                                                                            .as_deref()
+                                                                            .unwrap_or_else(|| {
+                                                                                preset.label()
+                                                                            });
+                                                                    let star = if override_name
+                                                                        .is_some()
+                                                                    {
+                                                                        "★ "
+                                                                    } else {
+                                                                        ""
+                                                                    };
+                                                                    let locked = if preset
+                                                                        .is_handcrafted()
+                                                                    {
+                                                                        " [locked]"
+                                                                    } else {
+                                                                        ""
+                                                                    };
+                                                                    let label = format!(
+                                                                        "{star}{family_label} — {display_label}{locked}"
+                                                                    );
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            selected, label,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        self.pos_search_override_target =
+                                                                            Some(preset);
+                                                                        self.pos_search_custom_name =
+                                                                            override_name
+                                                                                .unwrap_or_else(
+                                                                                    || {
+                                                                                        preset
+                                                                                            .label()
+                                                                                            .to_string()
+                                                                                    },
+                                                                                );
+                                                                        picked = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if !query.is_empty() && !has_exact {
+                                                            ui.separator();
+                                                            if ui
+                                                                .selectable_label(
+                                                                    false,
+                                                                    format!(
+                                                                        "+ New custom filter: \"{query}\""
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.pos_search_override_target =
+                                                                    None;
+                                                                picked = true;
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                        if picked {
+                                            self.pos_search_target_dropdown_open = false;
+                                        } else if self.pos_search_target_dropdown_open
+                                            && ui.ctx().input(|i| i.pointer.any_click())
+                                            && !input_resp.clicked()
+                                            && !toggle_resp.clicked()
+                                            && !clear_clicked
+                                        {
+                                            let over_popup = popup_inner.as_ref().is_some_and(|p| {
+                                                p.response.contains_pointer()
+                                            });
+                                            if !over_popup
+                                                && !input_resp.hovered()
+                                                && !toggle_resp.hovered()
+                                                && !clear_hovered
+                                            {
+                                                self.pos_search_target_dropdown_open = false;
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
                                         let has_pattern =
                                             self.pos_search_query.has_board_pattern();
                                         if let Some(target_preset) =
@@ -42256,13 +42920,22 @@ impl App {
                                                 }
                                             }
                                         } else {
-                                            let can_save =
-                                                !self.pos_search_custom_name.trim().is_empty()
-                                                    && has_pattern;
+                                            let trimmed_name = self.pos_search_custom_name.trim();
+                                            let can_save = !trimmed_name.is_empty() && has_pattern;
+                                            let overwriting_custom = !trimmed_name.is_empty()
+                                                && self.pos_search_custom_presets.iter().any(|p| {
+                                                    search::resolved_override_preset(p).is_none()
+                                                        && p.name.eq_ignore_ascii_case(trimmed_name)
+                                                });
+                                            let save_label = if overwriting_custom {
+                                                "Overwrite custom"
+                                            } else {
+                                                "Save preset"
+                                            };
                                             if ui
                                                 .add_enabled(
                                                     can_save,
-                                                    egui::Button::new("Save preset"),
+                                                    egui::Button::new(save_label),
                                                 )
                                                 .clicked()
                                             {
@@ -42274,7 +42947,11 @@ impl App {
                                                 if let Some(existing) = self
                                                     .pos_search_custom_presets
                                                     .iter_mut()
-                                                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                                                    .find(|p| {
+                                                        search::resolved_override_preset(p)
+                                                            .is_none()
+                                                            && p.name.eq_ignore_ascii_case(&name)
+                                                    })
                                                 {
                                                     *existing = preset;
                                                 } else {
@@ -42315,7 +42992,7 @@ impl App {
                                                     save_file_dialog(
                                                         "Export positional filter",
                                                         Some(&default_path),
-                                                        &[("Brett filter JSON", &["*.json"])],
+                                                        &[("Brett filter JSON", &["json"])],
                                                     )
                                                 },
                                             );
@@ -44781,7 +45458,7 @@ impl App {
                 save_file_dialog(
                     "Export All Settings",
                     Some(&default_path),
-                    &[("JSON settings bundle", &["*.json"])],
+                    &[("JSON settings bundle", &["json"])],
                 )
             });
         }
@@ -45126,7 +45803,7 @@ impl App {
                                 save_file_dialog(
                                     "Export Analysis Cache Backup",
                                     Some(&default_path),
-                                    &[("SQLite database", &["*.db"])],
+                                    &[("SQLite database", &["db"])],
                                 )
                             },
                         );
@@ -45191,6 +45868,14 @@ impl App {
         {
             return;
         }
+        let now = Instant::now();
+        if self
+            .tb_failed_until
+            .get(&fen)
+            .is_some_and(|&until| now < until)
+        {
+            return;
+        }
         self.tb_inflight_fen = Some(fen.clone());
         self.tb_status = "Probing Lichess 7-piece Syzygy…".to_string();
         let (tx, rx) = mpsc::channel();
@@ -45211,6 +45896,7 @@ impl App {
                     if self.tb_inflight_fen.as_deref() == Some(fen.as_str()) {
                         self.tb_inflight_fen = None;
                     }
+                    self.tb_failed_until.remove(&fen);
                     if self.tb_cache.len() >= 256 {
                         self.tb_cache.clear();
                     }
@@ -45221,11 +45907,19 @@ impl App {
                     if self.tb_inflight_fen.as_deref() == Some(fen.as_str()) {
                         self.tb_inflight_fen = None;
                     }
+                    if self.tb_failed_until.len() > 128 {
+                        let now = Instant::now();
+                        self.tb_failed_until.retain(|_, &mut u| now < u);
+                    }
+                    self.tb_failed_until
+                        .insert(fen, Instant::now() + Duration::from_secs(30));
+                    self.tb_practice_reply_pending = false;
                     self.tb_status = format!("Tablebase offline: {}", truncate_status_error(&err));
                 }
                 Err(TryRecvError::Empty) => self.tb_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
                     self.tb_inflight_fen = None;
+                    self.tb_practice_reply_pending = false;
                 }
             }
         }
@@ -45246,7 +45940,10 @@ impl App {
                         if let Some(mv) = crate::tablebase::pick_optimal_defense_move(res) {
                             let uci = mv.uci.clone();
                             self.tb_practice_reply_pending = false;
+                            let was_practice = self.tb_practice_active;
+                            self.tb_practice_active = false;
                             self.play_uci(&uci);
+                            self.tb_practice_active = was_practice;
                         } else {
                             self.tb_practice_reply_pending = false;
                         }
@@ -45456,7 +46153,13 @@ impl App {
             self.load_tablebase_test_position(idx);
         }
         if toggle_practice {
-            self.tb_practice_active = !self.tb_practice_active;
+            let enabling = !self.tb_practice_active;
+            if enabling {
+                self.persist_current_edit_into_session();
+                self.current_slot = None;
+                self.dirty = false;
+            }
+            self.tb_practice_active = enabling;
             self.tb_practice_reply_pending = false;
         }
         if let Some(uci) = play_uci_opt {
@@ -45818,6 +46521,8 @@ impl App {
                         });
                     }
                 }
+                let dossier_stem =
+                    default_prep_dossier_stem(&prep.player_name, prep.opponent_color());
                 self.print_export_prep_dossier = Some(crate::print::PrepDossierDoc {
                     meta: crate::print::PrintMeta {
                         source: self.print_source_label(),
@@ -45831,8 +46536,14 @@ impl App {
                     table_rows: rows,
                     diagrams,
                 });
+                self.print_export_dossier_stem = Some(dossier_stem);
                 self.print_export_mode = PrintExportMode::PrepDossier;
-                self.print_export_path = self.default_print_export_path().display().to_string();
+                self.print_export_path = self
+                    .default_print_export_path_for_mode(PrintExportMode::PrepDossier)
+                    .display()
+                    .to_string();
+                self.print_export_last_pdf = None;
+                self.print_export_status.clear();
                 self.print_export_open = true;
             }
         });
@@ -46103,6 +46814,7 @@ impl App {
                     ]
                 })
                 .collect();
+            let club_name = dossier.club_name.clone();
             self.print_export_prep_dossier = Some(crate::print::PrepDossierDoc {
                 meta: crate::print::PrintMeta {
                     source: dossier.event_title.clone(),
@@ -46116,8 +46828,15 @@ impl App {
                 table_rows: rows,
                 diagrams: Vec::new(),
             });
+            self.print_export_dossier_stem = Some(default_team_dossier_stem(&club_name));
             self.print_export_mode = PrintExportMode::PrepDossier;
-            self.print_export_path = self.default_print_export_path().display().to_string();
+            self.print_export_path = self
+                .default_print_export_path_for_mode(PrintExportMode::PrepDossier)
+                .display()
+                .to_string();
+            self.print_export_compile_pdf = true;
+            self.print_export_last_pdf = None;
+            self.print_export_status.clear();
             self.print_export_open = true;
         }
         if let Some(name) = prep_name {
@@ -46344,7 +47063,13 @@ impl App {
                             meta,
                         ));
                         self.print_export_mode = PrintExportMode::TacticalWorksheet;
-                        self.print_export_path = self.default_print_export_path().display().to_string();
+                        self.print_export_path = self
+                            .default_print_export_path_for_mode(PrintExportMode::TacticalWorksheet)
+                            .display()
+                            .to_string();
+                        self.print_export_compile_pdf = true;
+                        self.print_export_last_pdf = None;
+                        self.print_export_status.clear();
                         self.print_export_open = true;
                     }
                 });
@@ -46668,29 +47393,13 @@ impl App {
             .map(PathBuf::from)
             .unwrap_or_else(crate::engine::default_engine_path);
         let max_g = self.batch_sweep_max_games.clamp(5, 100);
-        let games: Vec<(usize, Game)> = match self.batch_sweep_scope {
-            BatchSweepScope::ActiveDb => self
-                .session
-                .primary_library()
-                .map(|lib| {
-                    (0..lib.len().min(max_g))
-                        .filter_map(|i| lib.load(i).ok().map(|g| (i, g)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            BatchSweepScope::MyGames => self
-                .my_games_config
-                .path
-                .as_deref()
-                .and_then(|p| open_library(p).ok())
-                .map(|lib| {
-                    (0..lib.len().min(max_g))
-                        .filter_map(|i| lib.load(i).ok().map(|g| (i, g)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        if games.is_empty() {
+        let active_lib = (self.batch_sweep_scope == BatchSweepScope::ActiveDb)
+            .then(|| self.session.primary_library().cloned())
+            .flatten();
+        let my_games_path = (self.batch_sweep_scope == BatchSweepScope::MyGames)
+            .then(|| self.my_games_config.path.clone())
+            .flatten();
+        if active_lib.is_none() && my_games_path.is_none() {
             self.batch_sweep_status = "No games available in the selected scope.".to_string();
             return;
         }
@@ -46720,9 +47429,24 @@ impl App {
         let ctx = self.ctx.clone();
         self.batch_sweep_results.clear();
         self.batch_sweep_cancel = Some(cancel);
-        self.batch_sweep_progress = Some((0, games.len(), "Starting…".to_string()));
-        self.batch_sweep_status = format!("Sweeping {} game(s) at depth {}…", games.len(), cfg.depth);
+        self.batch_sweep_progress = Some((0, max_g, "Loading games…".to_string()));
+        self.batch_sweep_status = format!("Loading up to {max_g} game(s) for depth {} sweep…", cfg.depth);
         std::thread::spawn(move || {
+            let lib = active_lib.or_else(|| my_games_path.as_deref().and_then(|p| open_library(p).ok()));
+            let games: Vec<(usize, Game)> = lib
+                .map(|lib| {
+                    (0..lib.len().min(max_g))
+                        .filter_map(|i| lib.load(i).ok().map(|g| (i, g)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if games.is_empty() {
+                let _ = tx.send(crate::batch_sweep::BatchSweepMsg::Error(
+                    "No games available in the selected scope.".to_string(),
+                ));
+                ctx.request_repaint();
+                return;
+            }
             crate::batch_sweep::run_batch_sweep(
                 &engine_path,
                 opts,
@@ -46743,19 +47467,19 @@ impl App {
             return;
         };
         let mut keep = true;
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                crate::batch_sweep::BatchSweepMsg::Progress {
+        loop {
+            match rx.try_recv() {
+                Ok(crate::batch_sweep::BatchSweepMsg::Progress {
                     done,
                     total,
                     current_label,
-                } => {
+                }) => {
                     self.batch_sweep_progress = Some((done, total, current_label));
                 }
-                crate::batch_sweep::BatchSweepMsg::GameDone(res) => {
+                Ok(crate::batch_sweep::BatchSweepMsg::GameDone(res)) => {
                     self.batch_sweep_results.push(res);
                 }
-                crate::batch_sweep::BatchSweepMsg::Finished { completed, cancelled } => {
+                Ok(crate::batch_sweep::BatchSweepMsg::Finished { completed, cancelled }) => {
                     self.batch_sweep_status = if cancelled {
                         format!("Sweep cancelled after {completed} game(s).")
                     } else {
@@ -46766,10 +47490,18 @@ impl App {
                     keep = false;
                     break;
                 }
-                crate::batch_sweep::BatchSweepMsg::Error(err) => {
+                Ok(crate::batch_sweep::BatchSweepMsg::Error(err)) => {
                     self.batch_sweep_status = format!("Sweep error: {err}");
                     self.batch_sweep_progress = None;
                     self.batch_sweep_cancel = None;
+                    keep = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.batch_sweep_progress = None;
+                    self.batch_sweep_cancel = None;
+                    self.batch_sweep_status = "Sweep worker stopped unexpectedly.".to_string();
                     keep = false;
                     break;
                 }
@@ -47719,6 +48451,7 @@ impl eframe::App for App {
         self.in_place_save_dialog(&ctx);
         self.save_database_dialog(&ctx);
         self.close_confirmation_dialog(&ctx);
+        self.close_shelf_confirmation_dialog(&ctx);
         self.correspondence_download_dialog(&ctx);
         self.reference_setup_dialog(&ctx);
         if self.pending_window_close {
@@ -48635,8 +49368,15 @@ fn engine_score_label(score: Option<Score>, turn: Color) -> String {
             format!("{:+.2}", white as f64 / 100.0)
         }
         Some(Score::Mate(mate)) => {
-            let white = if turn == Color::White { mate } else { -mate };
-            format!("#{white}")
+            if mate == 0 {
+                match turn {
+                    Color::Black => "#0".to_string(),
+                    Color::White => "#-0".to_string(),
+                }
+            } else {
+                let white = if turn == Color::White { mate } else { -mate };
+                format!("#{white}")
+            }
         }
         None => "—".to_string(),
     }
@@ -55350,6 +56090,151 @@ fn default_print_path(directory: Option<&Path>, game: Option<&Game>) -> PathBuf 
     dir.join(default_print_filename(game))
 }
 
+fn default_print_path_with_stem(directory: Option<&Path>, stem: &str) -> PathBuf {
+    let dir = directory
+        .filter(|path| path.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(documents_path);
+    dir.join(format!("{}.typ", sanitize_print_stem(stem)))
+}
+
+fn default_prep_dossier_stem(player_name: &str, color: Color) -> String {
+    let natural = natural_player_name(player_name);
+    let clean = clean_player_name(&natural)
+        .or_else(|| clean_player_name(player_name))
+        .unwrap_or_else(|| "Opponent".to_string());
+    sanitize_print_stem(&format!("{clean} {} Dossier", color_name(color)))
+}
+
+fn default_team_dossier_stem(club_name: &str) -> String {
+    let raw = match clean_player_name(club_name) {
+        Some(club) => format!("{club} Team Match Dossier"),
+        None => "Team Match Dossier".to_string(),
+    };
+    sanitize_print_stem(&raw)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PositionalTargetCandidate {
+    Custom {
+        name: String,
+    },
+    BuiltIn {
+        family_label: &'static str,
+        preset: StructurePreset,
+        override_name: Option<String>,
+    },
+}
+
+fn fold_search_text(text: &str) -> String {
+    deunicode::deunicode(text).to_ascii_lowercase()
+}
+
+fn filter_positional_target_candidates(
+    query: &str,
+    custom_presets: &[CustomStructurePreset],
+) -> Vec<PositionalTargetCandidate> {
+    let q_folded = fold_search_text(query.trim());
+    let tokens: Vec<&str> = q_folded.split_whitespace().collect();
+
+    let mut ranked: Vec<(u8, bool, usize, PositionalTargetCandidate)> = Vec::new();
+    let mut order = 0usize;
+
+    for cp in custom_presets {
+        if search::resolved_override_preset(cp).is_some() {
+            continue;
+        }
+        let hay = fold_search_text(&cp.name);
+        if !tokens.iter().all(|tok| hay.contains(tok)) {
+            continue;
+        }
+        let tier = if tokens.is_empty() {
+            0
+        } else if hay == q_folded {
+            0
+        } else if hay.starts_with(&q_folded) {
+            1
+        } else {
+            2
+        };
+        ranked.push((
+            tier,
+            false,
+            order,
+            PositionalTargetCandidate::Custom {
+                name: cp.name.clone(),
+            },
+        ));
+        order += 1;
+    }
+
+    for fam in StructureFamily::ALL {
+        for &preset in fam.presets() {
+            let override_name = search::find_custom_override(custom_presets, preset)
+                .map(|ov| ov.name.clone());
+            let display_label = override_name.as_deref().unwrap_or_else(|| preset.label());
+            let hay_label = fold_search_text(display_label);
+            let hay_full = fold_search_text(&format!(
+                "{} {} {}",
+                fam.label(),
+                preset.label(),
+                override_name.as_deref().unwrap_or_default()
+            ));
+            if !tokens.iter().all(|tok| hay_full.contains(tok)) {
+                continue;
+            }
+            let tier = if tokens.is_empty() {
+                0
+            } else if hay_label == q_folded || hay_full == q_folded {
+                0
+            } else if hay_label.starts_with(&q_folded)
+                || fold_search_text(preset.label()).starts_with(&q_folded)
+            {
+                1
+            } else {
+                2
+            };
+            ranked.push((
+                tier,
+                true,
+                order,
+                PositionalTargetCandidate::BuiltIn {
+                    family_label: fam.label(),
+                    preset,
+                    override_name,
+                },
+            ));
+            order += 1;
+        }
+    }
+
+    ranked.sort_by_key(|(tier, is_builtin, idx, _)| (*tier, *is_builtin, *idx));
+    ranked.into_iter().map(|(_, _, _, cand)| cand).collect()
+}
+
+fn match_exact_builtin_target(
+    query: &str,
+    custom_presets: &[CustomStructurePreset],
+) -> Option<StructurePreset> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for &sp in &StructurePreset::ALL {
+        if trimmed.eq_ignore_ascii_case(sp.label())
+            || trimmed.eq_ignore_ascii_case(&format!("{} — {}", sp.family().label(), sp.label()))
+        {
+            return Some(sp);
+        }
+        if let Some(ov) = search::find_custom_override(custom_presets, sp)
+            && trimmed.eq_ignore_ascii_case(&ov.name)
+        {
+            return Some(sp);
+        }
+    }
+    None
+}
+
 /// Default export filename for a game, formatted as `White - Black.typ` with
 /// path separators and invalid characters sanitized. Falls back to `game.typ`
 /// when both player names are absent or placeholders.
@@ -56128,7 +57013,7 @@ mod tests {
                 clock: None,
                 clock_ticking: false,
                 initial_clock_centis: None,
-                tc_note: Some("Time control: 45' + 30''".to_string()),
+                tc_note: Some("Time control: 45' + 30\"".to_string()),
                 color: Color::White,
             };
             let _ = player_strip(ui, 480.0, &par_badge, true, None, PhotoSize::Small, None, None);
@@ -56281,11 +57166,15 @@ mod tests {
         let mut app = test_app();
         let key = position::position_key(&app.current_position().unwrap());
         app.cached_analyses_pos = Some(key);
-        app.cached_analyses = vec![
+        let mut entries = vec![
             cached_analysis(EngineFamily::Stockfish, 18, 20),
             cached_analysis(EngineFamily::Leela, 24, 50),
             cached_analysis(EngineFamily::Generic, 26, -35),
         ];
+        for entry in &mut entries {
+            entry.pos_hash = key;
+        }
+        app.cached_analyses = entries;
 
         let eval = app.current_board_eval().unwrap();
         assert_eq!(eval.depth, 26);
@@ -56439,6 +57328,7 @@ mod tests {
             deleted_games: my_games::DeletedGamesRegistry::default(),
             pending_delete_games: None,
             pending_delete_database: None,
+            pending_close_shelf: None,
             shelf_focused: false,
             hovered_shelf_index: None,
             player_profile_sorted_games: None,
@@ -56598,6 +57488,7 @@ mod tests {
             chessabc_pos_pending: None,
             chessabc_pos_error: None,
             explorer_since_cache: HashMap::new(),
+            explorer_since_failed_until: HashMap::new(),
             explorer_since_rx: None,
             correspondence_enabled: true,
             correspondence_path: String::new(),
@@ -56703,6 +57594,7 @@ mod tests {
             live_auto_refresh: true,
             live_auto_rematch: true,
             live_watching_ephemeral: false,
+            live_req_gen: 0,
             live_tip_node: None,
             live_watching_tour_name: String::new(),
             live_rematch_watch: None,
@@ -56835,6 +57727,7 @@ mod tests {
             pos_search_override_target: None,
             pos_search_custom_presets: crate::search::load_custom_presets(),
             pos_search_custom_name: String::new(),
+            pos_search_target_dropdown_open: false,
             pos_search_scope: PositionSearchScope::ActiveDb,
             pos_search_hits: Vec::new(),
             pos_search_target_lib: None,
@@ -56897,6 +57790,7 @@ mod tests {
             engine_view: EngineView::Both,
             engine_bar: true,
             bar_cloud_cache: BTreeMap::new(),
+            bar_cloud_failed_until: HashMap::new(),
             bar_cloud_rx: None,
             bar_cloud_job: None,
             bar_cloud_pending: None,
@@ -56923,6 +57817,7 @@ mod tests {
             heuristic_supersede: true,
             analysis_cache: None,
             review_engine: None,
+            review_engine_name: String::new(),
             review: None,
             engine_settings_open: false,
             review_status: "No game review yet.".to_string(),
@@ -57064,6 +57959,7 @@ mod tests {
             cmd_palette_selected: 0,
             cmd_palette_focus_next: false,
             tb_cache: HashMap::new(),
+            tb_failed_until: HashMap::new(),
             tb_rx: None,
             tb_inflight_fen: None,
             tb_status: String::new(),
@@ -57109,6 +58005,7 @@ mod tests {
             batch_sweep_results: Vec::new(),
             batch_sweep_status: String::new(),
             print_export_prep_dossier: None,
+            print_export_dossier_stem: None,
             print_export_worksheet: None,
             print_export_handout: None,
             textures: PieceTextures::load(&ctx),
@@ -60527,6 +61424,105 @@ mod tests {
     }
 
     #[test]
+    fn default_dossier_stems_format_player_color_and_team_names() {
+        assert_eq!(
+            default_prep_dossier_stem("Carlsen, Magnus", Color::Black),
+            "Magnus Carlsen Black Dossier"
+        );
+        assert_eq!(
+            default_prep_dossier_stem("Magnus Carlsen", Color::White),
+            "Magnus Carlsen White Dossier"
+        );
+        assert_eq!(
+            default_prep_dossier_stem("A/B:C", Color::Black),
+            "A-B-C Black Dossier"
+        );
+        assert_eq!(
+            default_prep_dossier_stem("?", Color::White),
+            "Opponent White Dossier"
+        );
+        assert_eq!(
+            default_team_dossier_stem("SG Solingen"),
+            "SG Solingen Team Match Dossier"
+        );
+        assert_eq!(default_team_dossier_stem(""), "Team Match Dossier");
+    }
+
+    #[test]
+    fn positional_target_filter_searches_custom_and_builtin_presets() {
+        let custom = vec![
+            CustomStructurePreset {
+                name: "My Sicilian Bind".to_string(),
+                squares: [SquareConstraint::Any; 64],
+                extra_clauses: Vec::new(),
+                side_to_move: SideToMoveFilter::Any,
+                ignore_color_flip: true,
+                overrides_preset: None,
+                require_bishop_pair: None,
+                opposite_colored_bishops: false,
+                queenless: false,
+                min_consecutive_plies: 1,
+            },
+            CustomStructurePreset {
+                name: "Carlsbad Custom Override".to_string(),
+                squares: [SquareConstraint::Any; 64],
+                extra_clauses: Vec::new(),
+                side_to_move: SideToMoveFilter::Any,
+                ignore_color_flip: true,
+                overrides_preset: Some(StructurePreset::CarlsbadAny),
+                require_bishop_pair: None,
+                opposite_colored_bishops: false,
+                queenless: false,
+                min_consecutive_plies: 1,
+            },
+        ];
+
+        // Empty query returns 1 standalone custom + all 64 built-ins (override merged into built-in).
+        let all = filter_positional_target_candidates("", &custom);
+        assert_eq!(all.len(), 1 + StructurePreset::ALL.len());
+        assert_eq!(
+            all[0],
+            PositionalTargetCandidate::Custom {
+                name: "My Sicilian Bind".to_string()
+            }
+        );
+
+        // Accent-folded multi-token query matches Maróczy Bind fianchetto.
+        let maroczy = filter_positional_target_candidates("maroczy fian", &custom);
+        assert!(maroczy.iter().any(|c| matches!(
+            c,
+            PositionalTargetCandidate::BuiltIn {
+                preset: StructurePreset::MaroczyBindFianchetto,
+                ..
+            }
+        )));
+
+        // Filters standalone custom preset dynamically.
+        let mine = filter_positional_target_candidates("my sicilian", &custom);
+        assert_eq!(mine.len(), 1);
+        assert_eq!(
+            mine[0],
+            PositionalTargetCandidate::Custom {
+                name: "My Sicilian Bind".to_string()
+            }
+        );
+
+        // Unmatched name returns empty so user can save as new.
+        assert!(filter_positional_target_candidates("Brand New Filter XYZ", &custom).is_empty());
+
+        // Exact match binds built-in target (by label or override name).
+        assert_eq!(
+            match_exact_builtin_target("Carlsbad (core)", &custom),
+            Some(StructurePreset::CarlsbadAny)
+        );
+        assert_eq!(
+            match_exact_builtin_target("carlsbad custom override", &custom),
+            Some(StructurePreset::CarlsbadAny)
+        );
+        assert_eq!(match_exact_builtin_target("My Sicilian Bind", &custom), None);
+    }
+
+    #[test]
     fn database_format_makes_2cbh_writable() {
         assert_eq!(
             DatabaseFormat::from_path(Path::new("games.2cbh")),
@@ -62337,5 +63333,102 @@ mod tests {
             assert!(!app.setup_open);
             assert!(app.status.contains("image-import"));
         }
+    }
+
+    #[test]
+    fn medal_toggle_preserves_unsaved_moves_on_active_game() {
+        let mut app = test_app();
+        let g = Game::default();
+        let slot = app.session.insert_game(g, None);
+        app.select_slot(slot);
+        app.play_uci("e2e4");
+        assert!(app.dirty);
+        app.apply_medal_toggle_to_slots(&[slot], MedalMenuAction::Toggle(db_medals::BEST_GAME));
+        let cur = app.current.as_ref().unwrap();
+        assert_eq!(cur.mainline_len(), 1);
+        assert_eq!(db_medals::from_game(cur) & db_medals::BEST_GAME, db_medals::BEST_GAME);
+    }
+
+    #[test]
+    fn navigating_away_from_dirty_game_marks_session_dirty() {
+        let mut app = test_app();
+        let s1 = app.session.insert_game(Game::default(), None);
+        let s2 = app.session.insert_game(Game::default(), None);
+        app.select_slot(s1);
+        app.play_uci("e2e4");
+        assert!(app.dirty);
+        app.select_slot(s2);
+        assert!(!app.dirty);
+        assert!(app.session_dirty);
+        assert!(app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn can_save_empty_dirty_writable_database() {
+        let mut app = test_app();
+        app.database_save_path = Some(PathBuf::from("/tmp/brett-empty-save-test.pgn"));
+        app.session = crate::session::GameList::empty();
+        app.current = None;
+        app.session_dirty = true;
+        assert!(app.can_save_database());
+    }
+
+    #[test]
+    fn copy_and_paste_refuse_read_only_shelf_target() {
+        struct ReadOnlyMegaStub(PathBuf);
+        impl GameLibrary for ReadOnlyMegaStub {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn file_len(&self) -> u64 {
+                500_000 * 192
+            }
+            fn len(&self) -> usize {
+                0
+            }
+            fn indexed_in(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn games(&self) -> &[crate::library::IndexedGame] {
+                &[]
+            }
+            fn source_meta(&self) -> anyhow::Result<crate::library::SourceMeta> {
+                Ok(crate::library::SourceMeta {
+                    len: 500_000 * 192,
+                    mtime_secs: 0,
+                    mtime_nanos: 0,
+                })
+            }
+            fn get(&self, _: usize) -> Option<&crate::library::IndexedGame> {
+                None
+            }
+            fn load(&self, _: usize) -> anyhow::Result<Game> {
+                anyhow::bail!("empty")
+            }
+            fn filter(&self, _: &str) -> Vec<usize> {
+                Vec::new()
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mega_path =
+            std::env::temp_dir().join(format!("brett-ro-mega-{}-{nanos}.2cbh", std::process::id()));
+        let file = std::fs::File::create(&mega_path).unwrap();
+        file.set_len(500_000 * 192).unwrap();
+        drop(file);
+
+        let mut app = test_app();
+        app.database_save_path = None;
+        app.library = Some(Arc::new(ReadOnlyMegaStub(mega_path.clone())));
+        assert!(app.shelf_entry_read_only(0));
+        let (added, skipped) = app.copy_games_to_shelf(vec![Game::default()], 0, None);
+        assert_eq!((added, skipped), (0, 0));
+        assert!(app.status.contains("read-only"));
+        app.paste_games_from_clipboard(Some("[Event \"T\"]\n\n1. e4 e5 *\n"), None);
+        assert!(app.status.contains("read-only"));
+
+        let _ = std::fs::remove_file(&mega_path);
     }
 }

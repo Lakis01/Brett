@@ -50,9 +50,33 @@ pub struct ScidAccelerator {
 }
 
 impl ScidAccelerator {
-    /// Companion sidecar path for a `.si4` index path.
+    /// Companion sidecar path for a `.si4` index path (used when explicitly
+    /// requested or already present beside a writable database).
     pub fn path_for(index_path: &Path) -> PathBuf {
         index_path.with_extension("brettacc")
+    }
+
+    /// Cache path under `$XDG_CACHE_HOME/brett/scid/` so opening a database
+    /// never writes into a read-only source directory.
+    pub fn cache_path_for(index_path: &Path) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let canonical = fs::canonicalize(index_path).unwrap_or_else(|_| index_path.to_path_buf());
+        let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+        let mut hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        base.join("brett").join("scid").join(format!("{hex}.brettacc"))
     }
 
     fn fingerprint_parts(library: &ScidLibrary) -> Result<[(SourceMeta, PathBuf); 3]> {
@@ -174,19 +198,34 @@ impl ScidAccelerator {
         {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        fs::write(path, &out)
-            .with_context(|| format!("writing SCID accelerator {}", path.display()))?;
+        let tmp = path.with_extension(format!(
+            "brettacc.tmp.{}",
+            std::process::id()
+        ));
+        if let Err(err) = fs::write(&tmp, &out)
+            .and_then(|()| fs::rename(&tmp, path))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("writing SCID accelerator {}", path.display()));
+        }
         Ok(())
     }
 
-    /// Load the sidecar for an index path, returning `Ok(None)` when the
-    /// file is missing or its size/mtime fingerprint no longer matches the
-    /// `.si4`/`.sn4`/`.sg4` trio.
+    /// Load the sidecar for an index path, checking a sibling `.brettacc`
+    /// first and then the cache directory under `$XDG_CACHE_HOME/brett/scid/`.
+    /// Returns `Ok(None)` when missing or its size/mtime fingerprint no longer
+    /// matches the `.si4`/`.sn4`/`.sg4` trio.
     pub fn load(index_path: &Path) -> Result<Option<Self>> {
-        let path = Self::path_for(index_path);
-        if !path.is_file() {
+        let sibling_path = Self::path_for(index_path);
+        let cache_path = Self::cache_path_for(index_path);
+        let path = if sibling_path.is_file() {
+            sibling_path
+        } else if cache_path.is_file() {
+            cache_path
+        } else {
             return Ok(None);
-        }
+        };
         let bytes = fs::read(&path)
             .with_context(|| format!("reading SCID accelerator {}", path.display()))?;
         let Some((acc, fingerprint)) = Self::parse(&path, &bytes)? else {

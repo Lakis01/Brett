@@ -95,29 +95,29 @@ pub fn review_card(card: &mut SrsCard, grade: RecallGrade, today_day: u64) {
             card.interval_days = if card.reps == 0 {
                 1.0
             } else {
-                (card.interval_days * 1.2).max(1.0)
+                (card.interval_days * 1.2).clamp(1.0, 3650.0)
             };
-            card.reps += 1;
-            card.due_day = today_day + card.interval_days.round() as u64;
+            card.reps = card.reps.saturating_add(1);
+            card.due_day = today_day.saturating_add(card.interval_days.round() as u64);
         }
         RecallGrade::Good => {
             card.interval_days = match card.reps {
                 0 => 1.0,
                 1 => 6.0,
-                _ => (card.interval_days * card.ease).max(1.0),
+                _ => (card.interval_days * card.ease).clamp(1.0, 3650.0),
             };
-            card.reps += 1;
-            card.due_day = today_day + card.interval_days.round() as u64;
+            card.reps = card.reps.saturating_add(1);
+            card.due_day = today_day.saturating_add(card.interval_days.round() as u64);
         }
         RecallGrade::Easy => {
             card.ease = (card.ease + 0.15).min(3.0);
             card.interval_days = match card.reps {
                 0 => 4.0,
                 1 => 10.0,
-                _ => (card.interval_days * card.ease * 1.3).max(1.0),
+                _ => (card.interval_days * card.ease * 1.3).clamp(1.0, 3650.0),
             };
-            card.reps += 1;
-            card.due_day = today_day + card.interval_days.round() as u64;
+            card.reps = card.reps.saturating_add(1);
+            card.due_day = today_day.saturating_add(card.interval_days.round() as u64);
         }
     }
     card.last_reviewed_day = Some(today_day);
@@ -242,8 +242,9 @@ impl Repertoire {
                 let interval_days = item
                     .get("interval_days")
                     .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.0)
-                    .max(0.0) as f32;
+                    .clamp(0.0, 3650.0) as f32;
                 let reps = item
                     .get("reps")
                     .and_then(serde_json::Value::as_u64)
@@ -454,11 +455,9 @@ pub fn find_biggest_gap(
             continue;
         };
         let key = position_key(&node.pos);
-        if !visited_keys.insert((key, node.pos.turn())) {
-            continue;
-        }
+        let first_visit = visited_keys.insert((key, node.pos.turn()));
 
-        if node.pos.turn() == color.other() {
+        if first_visit && node.pos.turn() == color.other() {
             let stats = reference.moves(key);
             for stat in stats {
                 if stat.games < min_games {
@@ -483,7 +482,11 @@ pub fn find_biggest_gap(
                             .get(&child_key)
                             .is_some_and(|v| !v.is_empty())
                 } else {
-                    false
+                    let child_pos = node.pos.clone().play_unchecked(mv);
+                    let child_key = position_key(&child_pos);
+                    transpositions
+                        .get(&child_key)
+                        .is_some_and(|v| !v.is_empty())
                 };
                 if !has_response
                     && best
@@ -559,7 +562,11 @@ pub fn build_drill_queue(
             if seen_keys.insert(key) {
                 let expected_ucis: Vec<String> = moves.iter().map(|m| m.uci.clone()).collect();
                 let expected_sans: Vec<String> = moves.iter().map(|m| m.san.clone()).collect();
-                let primary_uci = expected_ucis[0].clone();
+                let primary_uci = expected_ucis
+                    .iter()
+                    .find(|u| cards.contains_key(&SrsCard::key(key, u)))
+                    .unwrap_or(&expected_ucis[0])
+                    .clone();
                 let card_key = SrsCard::key(key, &primary_uci);
                 let due_day = cards.get(&card_key).map_or(0, |c| c.due_day);
                 if !due_only || due_day <= today_day {
@@ -601,6 +608,7 @@ pub struct TrainSession {
     pub completed: usize,
     pub correct_first_try: usize,
     pub hint_square: Option<Square>,
+    retried_keys: HashSet<String>,
 }
 
 impl TrainSession {
@@ -618,6 +626,7 @@ impl TrainSession {
             completed: 0,
             correct_first_try: 0,
             hint_square: None,
+            retried_keys: HashSet::new(),
         }
     }
 
@@ -634,13 +643,13 @@ impl TrainSession {
     /// Validate a move played by the user on the board against every
     /// transposition-valid move at this position.
     pub fn submit_move(&mut self, mv_uci: &str) -> bool {
+        if self.awaiting_grade {
+            return false;
+        }
         let Some(item) = self.queue.get(self.index) else {
             return false;
         };
         if item.expected_ucis.iter().any(|u| u == mv_uci) {
-            if self.attempts == 0 && !self.revealed {
-                self.correct_first_try += 1;
-            }
             self.awaiting_grade = true;
             self.hint_square = None;
             self.last_feedback = format!(
@@ -682,14 +691,25 @@ impl TrainSession {
         cards: &mut BTreeMap<String, SrsCard>,
         today_day: u64,
     ) -> bool {
+        if !self.awaiting_grade {
+            return false;
+        }
         let Some(item) = self.queue.get(self.index).cloned() else {
             return false;
         };
+        if grade != RecallGrade::Again
+            && self.attempts == 0
+            && !self.revealed
+            && !self.retried_keys.contains(&item.card_key)
+        {
+            self.correct_first_try += 1;
+        }
         let card = cards
             .entry(item.card_key.clone())
             .or_insert_with(|| SrsCard::new(item.pos_key, item.primary_uci.clone()));
         review_card(card, grade, today_day);
         if grade == RecallGrade::Again {
+            self.retried_keys.insert(item.card_key.clone());
             self.queue.push(item);
         } else {
             self.completed += 1;
@@ -953,5 +973,54 @@ mod tests {
         assert_eq!(merged.nodes[b5].mv.as_ref().unwrap().san, "Bb5");
         // After 3. Bc4, Black has both 3... Bc5 and 3... Nf6.
         assert_eq!(merged.nodes[c4].children.len(), 2);
+    }
+
+    #[test]
+    fn find_biggest_gap_recognizes_transposition_without_direct_child() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("brett-rep-transp-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let pgn_path = tmp_dir.join("ref.pgn");
+        let idx_path = tmp_dir.join("ref.brettpos");
+        let ref_pgn = b"\
+[White \"A\"][Black \"B\"]\n\n1. d4 d5 2. Nf3 Nf6 1-0\n\n\
+[White \"A\"][Black \"B\"]\n\n1. d4 Nf6 2. Nf3 d5 1-0\n";
+        fs::write(&pgn_path, ref_pgn).unwrap();
+        PositionIndex::build_to(&pgn_path, &idx_path, BuildOptions::default(), |_| {}).unwrap();
+        let index = PositionIndex::open(&idx_path).unwrap();
+
+        // White covers 1. d4 d5 2. Nf3 Nf6 3. c4 and 1. d4 Nf6 2. c4? No: after 1. d4 Nf6 2. Nf3
+        // White has no direct child for 2... d5, which transposes to 1. d4 d5 2. Nf3 Nf6 (where 3. c4 exists).
+        let rep_game = parse_pgn(b"1. d4 d5 (1... Nf6 2. Nf3) 2. Nf3 Nf6 3. c4 *")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let gap = find_biggest_gap(&rep_game, Color::White, &index, 1);
+        assert!(gap.is_none(), "transposition reply should cover the gap: {gap:?}");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn train_session_retry_after_again_is_not_counted_first_try() {
+        let g = parse_pgn(b"1. e4 e5 *").unwrap().into_iter().next().unwrap();
+        let mut cards = BTreeMap::new();
+        let queue = build_drill_queue(&g, Color::White, &cards, 10, true);
+        let mut session = TrainSession::new("rep".to_string(), Color::White, queue);
+
+        assert!(session.submit_move("e2e4"));
+        assert!(session.apply_grade(RecallGrade::Again, &mut cards, 10));
+        assert_eq!(session.correct_first_try, 0);
+
+        // Retry of the same card must not count as first-try correct.
+        assert!(session.submit_move("e2e4"));
+        assert!(session.apply_grade(RecallGrade::Good, &mut cards, 10));
+        assert_eq!(session.correct_first_try, 0);
+        assert_eq!(session.completed, 1);
     }
 }

@@ -1894,11 +1894,10 @@ pub fn parse_chess_results_single_game_html(html: &str, url: &str) -> Result<Gam
             && let Some((w_part, rest)) = body.split_once(" - ")
             && (w_part.to_ascii_lowercase().contains("<b>") || stripped.contains(" - "))
         {
-            let br_split = rest
-                .split("<br>")
-                .chain(rest.split("<br/>"))
-                .chain(rest.split("<br />"))
-                .next()
+            let rest_lower = rest.to_ascii_lowercase();
+            let br_split = rest_lower
+                .find("<br")
+                .map(|i| &rest[..i])
                 .unwrap_or(rest);
             let (wn, we) = parse_cr_player_and_elo(w_part);
             let (bn, be) = parse_cr_player_and_elo(br_split);
@@ -3043,7 +3042,7 @@ pub fn parse_ligamanager_directory(html: &str) -> LigaManagerDirectory {
         };
         let tr_tag = &html[tr_start + 3..tr_start + tr_tag_end_rel];
         let tr_close_rel = lower[tr_start..].find("</tr>").unwrap_or(1024);
-        let tr_end = (tr_start + tr_close_rel + 5).min(html.len());
+        let tr_end = html.ceil_char_boundary((tr_start + tr_close_rel + 5).min(html.len()));
         let row_html = &html[tr_start..tr_end];
 
         let data_team = attr_value(tr_tag, "data-team").unwrap_or_default();
@@ -3166,7 +3165,7 @@ pub fn parse_ligamanager_downloads(html: &str) -> LigaManagerDownloads {
         // Extract label and game count hint from surrounding `<li>...</li>`.
         let li_start = lower[..pos]
             .rfind("<li")
-            .unwrap_or_else(|| pos.saturating_sub(300));
+            .unwrap_or_else(|| lower.floor_char_boundary(pos.saturating_sub(300)));
         let li_text = strip_tags(&html[li_start..pos]);
         let mut label = clean
             .rsplit('/')
@@ -3405,7 +3404,7 @@ pub fn parse_dsb_league_pgn(html: &str, season_prefix: &str) -> Option<DsbLeague
         let path_only = href.split('?').next().unwrap_or(&href);
         if path_only.to_ascii_lowercase().ends_with(".pgn") {
             let pgn_url = resolve_dsb_relative_url(season_prefix, &href);
-            let tail_cap = (pos + 220).min(html.len());
+            let tail_cap = html.floor_char_boundary((pos + 220).min(html.len()));
             let para_end = lower[pos..tail_cap]
                 .find("</p>")
                 .or_else(|| lower[pos..tail_cap].find("</div>"))
@@ -3579,13 +3578,19 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = parent.join(format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{seq}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("cache"),
         std::process::id()
     ));
     if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 

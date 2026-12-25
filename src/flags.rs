@@ -210,35 +210,29 @@ pub fn paint_german_war_ensign(painter: &Painter, rect: Rect) {
     // list-icon scale without reproducing the prohibited emblem.
     let cross_size = rect.height() * 0.48;
     let center = egui::pos2(rect.left() + rect.width() * 0.29, rect.center().y);
-    let iron_cross = |scale: f32| {
+    let paint_cross = |scale: f32, color: Color32| {
         let arm = cross_size * scale;
         let half = arm * 0.5;
         let neck = arm * 0.17;
-        vec![
-            egui::pos2(center.x - neck, center.y - half),
-            egui::pos2(center.x + neck, center.y - half),
-            egui::pos2(center.x + neck, center.y - neck),
-            egui::pos2(center.x + half, center.y - neck),
-            egui::pos2(center.x + half, center.y + neck),
-            egui::pos2(center.x + neck, center.y + neck),
-            egui::pos2(center.x + neck, center.y + half),
-            egui::pos2(center.x - neck, center.y + half),
-            egui::pos2(center.x - neck, center.y + neck),
-            egui::pos2(center.x - half, center.y + neck),
-            egui::pos2(center.x - half, center.y - neck),
-            egui::pos2(center.x - neck, center.y - neck),
-        ]
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(center.x - neck, center.y - half),
+                egui::pos2(center.x + neck, center.y + half),
+            ),
+            0.0,
+            color,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(center.x - half, center.y - neck),
+                egui::pos2(center.x + half, center.y + neck),
+            ),
+            0.0,
+            color,
+        );
     };
-    painter.add(egui::Shape::convex_polygon(
-        iron_cross(1.0),
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        iron_cross(0.76),
-        Color32::BLACK,
-        Stroke::NONE,
-    ));
+    paint_cross(1.0, Color32::WHITE);
+    paint_cross(0.76, Color32::BLACK);
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, hairline()), StrokeKind::Inside);
 }
 

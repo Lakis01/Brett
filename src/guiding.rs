@@ -131,19 +131,22 @@ fn strip_ignored_sections(html: &str) -> String {
         cleaned.replace_range(start..end, "");
     }
     for tag in ["head", "style", "script", "nav"] {
+        let mut search_from = 0usize;
         loop {
             let lower = cleaned.to_ascii_lowercase();
             let open_pat = format!("<{tag}");
             let close_pat = format!("</{tag}>");
-            let Some(start) = lower.find(&open_pat) else {
+            let Some(rel) = lower[search_from..].find(&open_pat) else {
                 break;
             };
+            let start = search_from + rel;
             let after_tag = lower.as_bytes().get(start + open_pat.len()).copied();
             if !matches!(
                 after_tag,
                 Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
             ) {
-                break;
+                search_from = start + open_pat.len();
+                continue;
             }
             let end = lower[start..]
                 .find(&close_pat)
@@ -202,6 +205,22 @@ fn find_matching_table_close(lower: &str, content_start: usize) -> usize {
 /// Parse guiding-text HTML into structured blocks.
 ///
 /// Handles `<table>`, `<p>`, `<h1..h4>`, `<img src alt>` and
+fn find_open_tag_at(lower: &str, open_pat: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(open_pat) {
+        let start = from + rel;
+        let after = lower.as_bytes().get(start + open_pat.len()).copied();
+        if matches!(
+            after,
+            Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
+        ) {
+            return Some(start);
+        }
+        from = start + open_pat.len();
+    }
+    None
+}
+
 /// `CBLink(tag_game_set/tag_table/tag_text/tag_game)`. Unknown markup is
 /// degraded to plain text; this never panics.
 pub fn parse_guiding_html(raw_html: &str) -> GuidingTextDocument {
@@ -212,10 +231,10 @@ pub fn parse_guiding_html(raw_html: &str) -> GuidingTextDocument {
     let lower = html.to_ascii_lowercase();
     while from < html.len() {
         let rest = &lower[from..];
-        let table_at = rest.find("<table");
-        let p_at = rest.find("<p");
+        let table_at = find_open_tag_at(rest, "<table");
+        let p_at = find_open_tag_at(rest, "<p");
         let li_at = find_li_at(rest);
-        let img_at = rest.find("<img");
+        let img_at = find_open_tag_at(rest, "<img");
         let head_at = find_heading_at(rest);
         let mut best: Option<(&str, usize)> = None;
         for (kind, at) in [
@@ -585,7 +604,7 @@ fn parse_spans(fragment: &str) -> Vec<GuidingSpan> {
             let close = fragment[args_at..]
                 .find(')')
                 .map(|i| args_at + i + 1)
-                .unwrap_or(args_at + 1);
+                .unwrap_or_else(|| fragment.ceil_char_boundary((args_at + 1).min(fragment.len())));
             let after = if fragment[close..].to_ascii_lowercase().starts_with("</a") {
                 fragment[close..]
                     .find('>')

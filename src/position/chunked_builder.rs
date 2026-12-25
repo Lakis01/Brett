@@ -56,6 +56,10 @@ where
     let cache_base = cache_base_path.as_ref();
     let meta = library.source_meta()?;
     let total_games = library.len();
+    if let Some(parent) = cache_base.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| anyhow::anyhow!("creating index directory {}: {err}", parent.display()))?;
+    }
 
     if total_games == 0 {
         let header = IndexHeader {
@@ -101,6 +105,9 @@ where
                 let mut chunk_games = 0usize;
 
                 for game_idx in start..end {
+                    if library.game_record_meta(game_idx).deleted {
+                        continue;
+                    }
                     let headers_vec;
                     let tags = if let Some(indexed_game) = library.games().get(game_idx) {
                         indexed_game.headers()

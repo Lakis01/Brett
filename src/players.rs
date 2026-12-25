@@ -1514,7 +1514,10 @@ fn decode_player(bytes: &[u8], pos: &mut usize) -> Result<PlayerSummary> {
         other => bail!("unknown fide flag {other}"),
     };
     let wiki_count = decode_u32_le(bytes, pos)?;
-    let mut wiki_countries = Vec::with_capacity(wiki_count as usize);
+    if (wiki_count as usize) > bytes.len().saturating_sub(*pos) {
+        bail!("player sidecar wiki_count {wiki_count} exceeds remaining bytes");
+    }
+    let mut wiki_countries = Vec::with_capacity((wiki_count as usize).min(64));
     for _ in 0..wiki_count {
         let code = decode_code(bytes, pos)?;
         if let Some(country) = country::normalize(&code) {
@@ -1541,11 +1544,16 @@ fn decode_player(bytes: &[u8], pos: &mut usize) -> Result<PlayerSummary> {
     let first_year = decode_u16_le(bytes, pos)?;
     let last_year = decode_u16_le(bytes, pos)?;
     let indices_count = decode_u32_le(bytes, pos)?;
-    let mut game_indices = Vec::with_capacity(indices_count as usize);
+    if (indices_count as usize) > bytes.len().saturating_sub(*pos) {
+        bail!("player sidecar indices_count {indices_count} exceeds remaining bytes");
+    }
+    let mut game_indices = Vec::with_capacity((indices_count as usize).min(65_536));
     let mut prev: i64 = 0;
     for _ in 0..indices_count {
         let delta = zigzag_decode(decode_varint(bytes, pos)?);
-        let index = prev + delta;
+        let index = prev
+            .checked_add(delta)
+            .context("game index overflow in player sidecar")?;
         if index < 0 {
             bail!("negative game index in player sidecar");
         }
@@ -2373,20 +2381,15 @@ fn parse_time_control_seconds(tag: &str) -> Option<f64> {
     if tag.is_empty() || tag == "?" || tag == "-" {
         return None;
     }
-    // Common forms: `600+5`, `180+2`, `40/7200`, `300`.
+    // Common forms: `600+5`, `180+2`, `40/7200`, `40/5400+30:1800+30`, `300`.
     let main = tag.split_whitespace().next().unwrap_or(tag);
-    if let Some(slash) = main.find('/') {
-        // `moves/seconds`, e.g. `40/7200`: use the sudden-death portion.
-        let tail = &main[slash + 1..];
-        let secs: f64 = tail.parse().ok()?;
-        if secs.is_finite() && secs > 0.0 {
-            return Some(secs);
-        }
-        return None;
-    }
-    let (base_s, inc_s) = match main.split_once('+') {
+    let first_stage = main.split(':').next().unwrap_or(main);
+    let stage_body = first_stage
+        .split_once('/')
+        .map_or(first_stage, |(_, tail)| tail);
+    let (base_s, inc_s) = match stage_body.split_once('+') {
         Some((b, i)) => (b, Some(i)),
-        None => (main, None),
+        None => (stage_body, None),
     };
     let base: f64 = base_s.parse().ok()?;
     if !base.is_finite() || base <= 0.0 {
@@ -3363,22 +3366,39 @@ fn richer_header_value(current: &str, candidate: &str) -> bool {
 /// (`lichess:<8char>` or `chesscom:<id>`), used so server exports and personal
 /// archives always deduplicate even when usernames differ from real names.
 pub fn online_game_id(game: &Game) -> Option<String> {
+    const RESERVED_LICHESS_ROUTES: &[&str] = &[
+        "broadcast",
+        "tournament",
+        "training",
+        "analysis",
+        "practice",
+        "streamer",
+        "timeline",
+        "settings",
+        "accounts",
+        "insights",
+        "messages",
+        "calendar",
+        "trophies",
+        "patterns",
+    ];
     for raw in [game.header("Link"), game.header("Site")]
         .into_iter()
         .flatten()
     {
-        let lower = raw.trim().to_ascii_lowercase();
-        if let Some(after) = lower.split("lichess.org/").nth(1) {
-            let id: String = after
-                .split(['/', '?', '#', ' '])
-                .next()
-                .unwrap_or("")
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(8)
-                .collect();
-            if id.len() == 8 {
-                return Some(format!("lichess:{id}"));
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find("lichess.org/")
+            && let Some(after_orig) = trimmed.get(pos + "lichess.org/".len()..)
+        {
+            let seg = after_orig.split(['/', '?', '#', ' ']).next().unwrap_or("");
+            if (seg.len() == 8 || seg.len() == 12)
+                && seg.bytes().all(|b| b.is_ascii_alphanumeric())
+                && !RESERVED_LICHESS_ROUTES
+                    .iter()
+                    .any(|r| seg.eq_ignore_ascii_case(r))
+            {
+                return Some(format!("lichess:{}", &seg[..8]));
             }
         }
         if let Some(after) = lower.split("chess.com/").nth(1)
@@ -4798,7 +4818,11 @@ pub fn mirror_chess_position_with_turn(pos: &Chess, flip_turn: bool) -> Option<C
             setup.turn
         },
         castling_rights: mirrored_castling,
-        ep_square: setup.ep_square.map(mirror_square_rank),
+        ep_square: if flip_turn {
+            setup.ep_square.map(mirror_square_rank)
+        } else {
+            None
+        },
         halfmoves: setup.halfmoves,
         fullmoves: setup.fullmoves,
     };
@@ -5443,6 +5467,22 @@ pub fn predict_v2(
         unseen_probability = (unseen_probability * scale).clamp(0.0, 1.0);
     }
 
+    // Recompute vs_field_pp and final ordering after renormalization and capping.
+    for mv in moves.iter_mut() {
+        let field_share = if database_total > 0 {
+            f64::from(mv.prior_games) / database_total as f64
+        } else {
+            1.0 / candidate_count
+        };
+        mv.vs_field_pp = Some((mv.probability - field_share) * 100.0);
+    }
+    moves.sort_by(|a, b| {
+        b.probability
+            .total_cmp(&a.probability)
+            .then(b.player_games.cmp(&a.player_games))
+            .then(a.mv.cmp(&b.mv))
+    });
+
     Prediction {
         moves,
         player_games,
@@ -5498,7 +5538,7 @@ pub fn parse_date(value: &str) -> Option<u32> {
     let year = parts.next()?.parse::<u32>().ok()?;
     let month = parts.next()?.parse::<u32>().ok()?;
     let day = parts.next()?.parse::<u32>().ok()?;
-    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     Some(year * 10_000 + month * 100 + day)
@@ -8718,17 +8758,23 @@ pub fn save_prep_cache_in(
         }
         pgn_buf.push_str(&crate::pgn::game_to_pgn(game));
     }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let gz_path = dir.join(format!("{key}.pgn.gz"));
     let meta_path = dir.join(format!("{key}.json"));
-    let gz_tmp = dir.join(format!("{key}.{}.pgn.gz.tmp", std::process::id()));
-    let meta_tmp = dir.join(format!("{key}.{}.json.tmp", std::process::id()));
+    let gz_tmp = dir.join(format!("{key}.{}.{seq}.pgn.gz.tmp", std::process::id()));
+    let meta_tmp = dir.join(format!("{key}.{}.{seq}.json.tmp", std::process::id()));
 
     {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(pgn_buf.as_bytes())?;
         let compressed = encoder.finish()?;
-        std::fs::write(&gz_tmp, compressed)?;
-        std::fs::rename(&gz_tmp, &gz_path)?;
+        if let Err(err) = std::fs::write(&gz_tmp, compressed)
+            .and_then(|()| std::fs::rename(&gz_tmp, &gz_path))
+        {
+            let _ = std::fs::remove_file(&gz_tmp);
+            return Err(err.into());
+        }
     }
 
     let meta = serde_json::json!({
@@ -8738,8 +8784,12 @@ pub fn save_prep_cache_in(
         "cached_unix": now_unix,
         "game_count": games.len(),
     });
-    std::fs::write(&meta_tmp, serde_json::to_string(&meta)?)?;
-    std::fs::rename(&meta_tmp, &meta_path)?;
+    if let Err(err) = std::fs::write(&meta_tmp, serde_json::to_string(&meta)?)
+        .and_then(|()| std::fs::rename(&meta_tmp, &meta_path))
+    {
+        let _ = std::fs::remove_file(&meta_tmp);
+        return Err(err.into());
+    }
     Ok(now_unix)
 }
 

@@ -5,7 +5,6 @@
 //! continuation; any further children are variations. Navigation is therefore
 //! just a `usize` node id, and going "back" is `parent`.
 
-use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 
 use crate::chess::{
@@ -261,6 +260,9 @@ impl Shape {
         let mut chars = token.trim().chars();
         let color = ShapeColor::from_code(chars.next()?)?;
         let rest: String = chars.collect();
+        if !rest.is_ascii() {
+            return None;
+        }
         match rest.len() {
             2 => Some(Self::Square {
                 color,
@@ -327,8 +329,11 @@ fn parse_comment_directives(text: &str) -> CommentDirectives {
             break;
         };
         let body = directive[..end].trim();
-        let (name, arg) = match body.find(|c: char| c.is_whitespace() || c == ':') {
-            Some(idx) => (&body[..idx], body[idx + 1..].trim()),
+        let (name, arg) = match body
+            .char_indices()
+            .find(|&(_, c)| c.is_whitespace() || c == ':')
+        {
+            Some((idx, ch)) => (&body[..idx], body[idx + ch.len_utf8()..].trim()),
             None => (body, ""),
         };
         let parsed = if name.eq_ignore_ascii_case("clk") {
@@ -380,7 +385,7 @@ fn parse_csl(arg: &str) -> Vec<Shape> {
         .filter(|item| !item.is_empty())
     {
         let bytes = item.as_bytes();
-        if bytes.len() != 3 {
+        if bytes.len() != 3 || !item.is_ascii() {
             continue;
         }
         let Some(color) = ShapeColor::from_code(bytes[0] as char) else {
@@ -402,7 +407,7 @@ fn parse_cal(arg: &str) -> Vec<Shape> {
         .filter(|item| !item.is_empty())
     {
         let bytes = item.as_bytes();
-        if bytes.len() != 5 {
+        if bytes.len() != 5 || !item.is_ascii() {
             continue;
         }
         let Some(color) = ShapeColor::from_code(bytes[0] as char) else {
@@ -635,7 +640,7 @@ impl Game {
     /// variation; this matches how a user exploring a game expects the tree
     /// to grow.
     pub fn add_move(&mut self, parent: usize, mv: Move) -> usize {
-        let uci = UciMove::from_move(mv, CastlingMode::Standard).to_string();
+        let uci = UciMove::from_move(mv, self.nodes[parent].pos.castling_mode()).to_string();
 
         let existing = self.nodes[parent]
             .children
@@ -1129,14 +1134,9 @@ impl Builder {
 
         if matches!(san_plus.san, San::Null) {
             // Analysis null move: the side to move passes. The position keeps
-            // its pieces but the turn flips, and en passant rights are gone.
-            let mut setup = Fen::from_position(&pos, EnPassantMode::Legal).into_setup();
-            setup.swap_turn();
-            setup.halfmoves = 0;
-            if color == Color::Black {
-                setup.fullmoves = NonZeroU32::new(setup.fullmoves.get() + 1).unwrap();
-            }
-            match Chess::from_setup(setup, pos.castling_mode()) {
+            // its pieces but the turn flips, en passant rights are gone, and
+            // Black passing increments the fullmove counter.
+            match pos.clone().play_null_move() {
                 Ok(after) => {
                     let ply = Ply {
                         san: "--".to_string(),

@@ -3,7 +3,9 @@
 //! egui's bundled fonts do not contain chess figurines or most chess
 //! annotation symbols. DejaVu Sans is embedded as a low-priority fallback so
 //! normal text keeps the stock egui font, while `♘`, `♕`, `⩲`, `∞`, … render
-//! correctly in the move list and tree.
+//! correctly in the move list and tree. On-demand OS font fallback for CJK,
+//! Arabic, Devanagari, and other non-Latin scripts is provided by eframe's
+//! `system_fonts` feature (`egui_system_font_provider`).
 
 use eframe::egui;
 
