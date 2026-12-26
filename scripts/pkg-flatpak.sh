@@ -30,6 +30,7 @@ flatpak install --user flathub \
   org.freedesktop.Sdk.Extension.rust-stable//26.08 --noninteractive
 
 echo "Running cargo vendor"
+[ -f Cargo.lock ] || cargo generate-lockfile
 cargo vendor --locked vendor > ./tmp/flatpak-cargo-config.toml
 
 echo "Invoking flatpak-builder"

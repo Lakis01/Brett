@@ -1457,7 +1457,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "brett-session-lazy-{}-{}.pgn",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ));
         let pgn = concat!(
             "[Event \"Test\"]\n[White \"Alpha\"]\n[Black \"Beta\"]\n",
@@ -1529,7 +1532,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "brett-session-merge-{}-{}.pgn",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ));
         let source_pgn = concat!(
             "[Event \"Test\"]\n[White \"Joerg Mueller\"]\n[Black \"Mikhail Tal\"]\n",
@@ -1614,7 +1620,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "brett-session-indices-{}-{}.pgn",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ));
         let source_pgn = concat!(
             "[Event \"T\"]\n[White \"Alpha\"]\n[Black \"Beta\"]\n[Date \"2024.01.01\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n\n",
@@ -1678,7 +1687,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "brett-session-snapshot-{}-{}.pgn",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ));
         let base_pgn = concat!(
             "[Event \"T1\"]\n[White \"Carlsen, Magnus\"]\n[Black \"Nakamura, Hikaru\"]\n[Date \"2026.05.01\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n\n",

@@ -64413,17 +64413,21 @@ mod tests {
         };
         app.analysis_cache.as_ref().unwrap().store(entry);
 
-        // Give worker thread a moment to write
-        std::thread::sleep(std::time::Duration::from_millis(60));
-
-        // When update_cached_analyses is called, it loads the cached record
-        app.cached_analyses.clear();
-        app.cached_analyses_pos = None;
-        app.update_cached_analyses();
+        // Poll briefly for the background SQLite writer thread (can take >60ms on shared Windows CI runners)
+        for _ in 0..80 {
+            app.cached_analyses.clear();
+            app.cached_analyses_pos = None;
+            app.update_cached_analyses();
+            if !app.cached_analyses.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         assert_eq!(app.cached_analyses.len(), 1);
         assert_eq!(app.cached_analyses[0].engine_name, "Stockfish 17");
         assert_eq!(app.cached_analyses[0].depth, 28);
 
+        app.analysis_cache = None;
         let _ = std::fs::remove_file(&db_path);
     }
 
@@ -66780,9 +66784,7 @@ mod tests {
 
     #[test]
     fn default_print_path_uses_documents_on_first_use_and_remembers_last_folder() {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = crate::settings::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let docs = home.join("Documents");
 
         let mut game = Game::default();

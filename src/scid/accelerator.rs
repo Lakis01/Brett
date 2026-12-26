@@ -702,6 +702,7 @@ mod tests {
         let sidecar = ScidAccelerator::path_for(&db.path);
         ScidAccelerator::build_to(&library, &sidecar).unwrap();
         assert!(ScidAccelerator::load(&db.path).unwrap().is_some());
+        drop(library);
         // Touching the game file invalidates the sidecar.
         let sg = db.path.with_extension("sg4");
         let mut bytes = std::fs::read(&sg).unwrap();

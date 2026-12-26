@@ -41,20 +41,20 @@ jobs:
             flatpak-builder \
             elfutils
 
-      - name: Package .flatpak
-        run: |
-          bash ./scripts/pkg-flatpak.sh
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Run Windows unit tests
+      - name: Run Linux unit tests
         run: cargo test --lib --target ${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --features image-import --target ${{ matrix.target }}
+
+      - name: Package .flatpak
+        run: |
+          bash ./scripts/pkg-flatpak.sh
 
       - name: Extract version
         id: version
@@ -225,7 +225,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Run Windows unit tests
+      - name: Run macOS unit tests
         run: cargo test --lib --target ${{ matrix.target }}
 
       - name: Build release binary
