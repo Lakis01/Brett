@@ -66784,8 +66784,7 @@ mod tests {
 
     #[test]
     fn default_print_path_uses_documents_on_first_use_and_remembers_last_folder() {
-        let home = crate::settings::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let docs = home.join("Documents");
+        let docs = documents_path();
 
         let mut game = Game::default();
         game.headers
