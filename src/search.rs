@@ -1255,6 +1255,7 @@ impl StructurePreset {
                 | Self::HangingPawnsClassic
                 | Self::CarlsbadAny
                 | Self::CarlsbadMinorityAttack
+                | Self::GrunfeldCenter
         )
     }
 
@@ -1376,7 +1377,7 @@ impl StructurePreset {
             Self::SlavMainline => "Open Slav Mainline (c6-e6 vs d4)",
             Self::SlavFormation => "Semi-Slav Triangle (c3/c4-d4-e3 vs c6-d5-e6)",
             Self::SemiSlavMeran => "Semi-Slav Meran (...a6-b5-e6 vs d4+e3/e4)",
-            Self::GrunfeldCenter => "Grünfeld Center (d4+e4 vs g6+Bg7)",
+            Self::GrunfeldCenter => "Classic Grünfeld Exchange",
             Self::GrunfeldD5PassedPawn => "Grünfeld Passed d5 (d5+e4 vs g6+Bg7)",
             Self::GrunfeldQueensideMajority => "Grünfeld 2v1 Queenside Majority",
             Self::Botvinnik => "Botvinnik",
@@ -1525,7 +1526,7 @@ impl StructurePreset {
                 "Meran / Anti-Meran queenside structure: ...a6+b5+e6 (no d-pawn) vs d4+e3/e4 (no c-pawn)."
             }
             Self::GrunfeldCenter => {
-                "Grünfeld central duo: White d4+e4 (with c3 or no c-pawn) vs Black c7/c5+g6+Bg7 (no d-pawn)."
+                "Classic Grünfeld Exchange: c3+d4+e4+f2+g2 (no b-pawn, no Nb1) vs g6+Bg7 (no d-pawn, no Ng8)."
             }
             Self::GrunfeldD5PassedPawn => {
                 "Grünfeld passed d-pawn: White d5+e4 (no c4) vs Black g6+Bg7 (open c/d-files)."
@@ -2403,18 +2404,23 @@ impl StructurePreset {
                     atoms: vec![no_own_pawn_file(3), no_opp_pawn_file(2)],
                 });
             }
+            // HANDCRAFTED (DO NOT OVERWRITE IN BATCH CHANGES — see docs/HANDCRAFTED_FILTERS.md)
             Self::GrunfeldCenter => {
+                put_own(2, 2, Role::Pawn);
                 put_own(3, 3, Role::Pawn);
                 put_own(4, 3, Role::Pawn);
+                put_own(5, 1, Role::Pawn);
+                put_own(6, 1, Role::Pawn);
                 put_opp(6, 5, Role::Pawn);
                 put_opp(6, 6, Role::Bishop);
                 clauses.push(PatternClause {
-                    op: ClauseOp::AnyOf,
-                    atoms: vec![own_pawn(2, 2), no_own_pawn_file(2)],
-                });
-                clauses.push(PatternClause {
                     op: ClauseOp::AllOf,
-                    atoms: vec![no_opp_pawn_file(3), not_opp_pawn(2, 5)],
+                    atoms: vec![
+                        no_own_pawn_file(1),
+                        no_opp_pawn_file(3),
+                        AtomPredicate::NotPiece(sq_in_frame(6, 7), Piece::new(opp, Role::Knight)),
+                        AtomPredicate::NotPiece(sq_in_frame(1, 0), Piece::new(side, Role::Knight)),
+                    ],
                 });
             }
             Self::GrunfeldD5PassedPawn => {
@@ -3171,13 +3177,16 @@ impl NormalizedBoard {
                     && (self.opp_pawns & (sq_bit(4, 5) | sq_bit(4, 4))) != 0
                     && self.no_opp_pawns(FILE_MASKS[2])
             }
+            // HANDCRAFTED (DO NOT OVERWRITE IN BATCH CHANGES — see docs/HANDCRAFTED_FILTERS.md)
             StructurePreset::GrunfeldCenter => {
-                self.has_own_pawns(sq_bit(3, 3) | sq_bit(4, 3))
-                    && (self.has_own_pawns(sq_bit(2, 2)) || self.no_own_pawns(FILE_MASKS[2]))
-                    && self.no_opp_pawns(sq_bit(2, 5))
+                self.has_own_pawns(
+                    sq_bit(2, 2) | sq_bit(3, 3) | sq_bit(4, 3) | sq_bit(5, 1) | sq_bit(6, 1),
+                ) && self.no_own_pawns(FILE_MASKS[1])
                     && self.has_opp_pawns(sq_bit(6, 5))
                     && (self.opp_bishops & sq_bit(6, 6)) != 0
                     && self.no_opp_pawns(FILE_MASKS[3])
+                    && (self.opp_knights & sq_bit(6, 7)) == 0
+                    && (self.own_knights & sq_bit(1, 0)) == 0
             }
             StructurePreset::GrunfeldD5PassedPawn => {
                 self.has_own_pawns(sq_bit(3, 4) | sq_bit(4, 3))
@@ -5750,16 +5759,9 @@ fn struct_cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(dir).join("brett").join("struct");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".cache")
-                .join("brett")
-                .join("struct");
-        }
-        std::env::temp_dir().join("brett-struct")
+        crate::settings::cache_dir()
+            .map(|dir| dir.join("struct"))
+            .unwrap_or_else(|| std::env::temp_dir().join("brett-struct"))
     }
 }
 
@@ -7324,10 +7326,23 @@ mod tests {
         assert!(StructurePreset::Botvinnik.matches_oriented(&botvinnik_b, true));
         assert!(q_b.compile().matches_position(&botvinnik_b));
 
-        // 3. Exchange Grünfeld with c3 pawn matches GrunfeldCenter; KID (Black d6) does not
+        // 3. Classic Grünfeld Exchange matches GrunfeldCenter; unmoved b2/Nb1/Ng8 or KID (Black d6) do not
         let grunfeld_ex =
             pos_from_fen("r1bq1rk1/pp2ppbp/2n3p1/2p5/3PP3/2P1BN2/P3BPPP/R2Q1RK1 b - - 5 10");
         assert!(StructurePreset::GrunfeldCenter.matches_oriented(&grunfeld_ex, false));
+        let (_, g_sqs, g_clauses) = StructurePreset::GrunfeldCenter.to_pattern_components();
+        let q_g = PositionQuery {
+            squares: g_sqs,
+            extra_clauses: g_clauses,
+            ..PositionQuery::default()
+        };
+        assert!(q_g.compile().matches_position(&grunfeld_ex));
+        let grunfeld_with_b2 =
+            pos_from_fen("r1bq1rk1/pp2ppbp/2n3p1/2p5/3PP3/2P1BN2/PP2BPPP/R2Q1RK1 b - - 5 10");
+        assert!(!StructurePreset::GrunfeldCenter.matches_oriented(&grunfeld_with_b2, false));
+        let grunfeld_with_ng8 =
+            pos_from_fen("r1bqk1nr/pp2ppbp/2n3p1/2p5/3PP3/2P1BN2/P3BPPP/R2Q1RK1 b - - 5 10");
+        assert!(!StructurePreset::GrunfeldCenter.matches_oriented(&grunfeld_with_ng8, false));
         let kid = pos_from_fen("r1bq1rk1/ppp1ppbp/3p1np1/8/2PPP3/2N2N2/PP2BPPP/R1BQ1RK1 w - - 0 1");
         assert!(!StructurePreset::GrunfeldCenter.matches_oriented(&kid, false));
 
@@ -7554,10 +7569,11 @@ mod tests {
             .copied()
             .filter(|p| p.is_handcrafted())
             .collect();
-        assert_eq!(handcrafted.len(), 6);
+        assert_eq!(handcrafted.len(), 7);
         assert!(StructurePreset::Botvinnik.is_handcrafted());
         assert!(StructurePreset::CarlsbadAny.is_handcrafted());
         assert!(StructurePreset::CarlsbadMinorityAttack.is_handcrafted());
+        assert!(StructurePreset::GrunfeldCenter.is_handcrafted());
         assert!(StructurePreset::HangingPawnsClassic.is_handcrafted());
         assert!(StructurePreset::MaroczyBindFianchetto.is_handcrafted());
         assert!(StructurePreset::MaroczyBindNoFianchetto.is_handcrafted());

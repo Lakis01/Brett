@@ -381,16 +381,9 @@ impl AnalysisDb {
         }
         #[cfg(not(test))]
         {
-            if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-                return PathBuf::from(dir).join("brett").join("analysis.db");
-            }
-            if let Some(home) = std::env::var_os("HOME") {
-                return PathBuf::from(home)
-                    .join(".cache")
-                    .join("brett")
-                    .join("analysis.db");
-            }
-            std::env::temp_dir().join("brett-analysis.db")
+            crate::settings::cache_dir()
+                .map(|dir| dir.join("analysis.db"))
+                .unwrap_or_else(|| std::env::temp_dir().join("brett-analysis.db"))
         }
     }
 

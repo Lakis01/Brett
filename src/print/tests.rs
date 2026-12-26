@@ -559,6 +559,8 @@ fn review_report_builds_svg_graph_typst_bundle_and_keeps_source_game_untouched()
             white_cp: Some(cp as f64),
             pv: vec!["g8f6".to_string(), "d2d3".to_string()],
             second_eval: None,
+            third_eval: None,
+            depth_trajectory: None,
             depth: Some(12),
             from_cache: false,
         }));

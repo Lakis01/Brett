@@ -68,6 +68,7 @@ fn run_frame(
                 last_move: None,
                 selected: *drag.borrow(),
                 targets: &[],
+                engine_arrows: &[],
                 shapes: &[],
                 drag_from: *drag.borrow(),
                 shape_drag_from: None,

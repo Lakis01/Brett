@@ -1,10 +1,10 @@
 # Handcrafted Structure Search Filters (Locked Presets)
 
-The following **six** `StructurePreset` variants in [`src/search.rs`](../src/search.rs) were hand-tuned directly by the repository owner (matching `~/.config/brett/custom_structures.json`).
+The following **seven** `StructurePreset` variants in [`src/search.rs`](../src/search.rs) were hand-tuned directly by the repository owner (matching `~/.config/brett/custom_structures.json` and imported `classic-gr-nfeld-exchange.json`).
 
 Every one of them returns `true` from `StructurePreset::is_handcrafted(self)` and carries a `// HANDCRAFTED (DO NOT OVERWRITE IN BATCH CHANGES — see docs/HANDCRAFTED_FILTERS.md)` comment at both its `to_pattern_components` and `matches_structure` arms.
 
-**Policy:** Never overwrite or tighten these 6 definitions during batch improvements to other structure presets unless explicitly instructed for that specific preset.
+**Policy:** Never overwrite or tighten these 7 definitions during batch improvements to other structure presets unless explicitly instructed for that specific preset.
 
 | Preset Variant | Display Label | Persp. | Handcrafted Criteria (normalized to perspective side) |
 |---|---|---|---|
@@ -14,3 +14,4 @@ Every one of them returns `true` from `StructurePreset::is_handcrafted(self)` an
 | `HangingPawnsClassic` | `Hanging Pawns (c4+d4)` | White | Own `c4, d4`; `no b-pawn`, `no e-pawn`. Opp `no c-pawn`, `no d-pawn`; `b7\|b6`, `e7\|e6`. |
 | `CarlsbadAny` | `Carlsbad (core)` | White | Own `h2, e3, d4`; `no c-pawn`; `f2\|f3`, `g2\|g3`, `b2\|b3\|b4`, `a2\|a3\|a4`. Opp `d5, c6`; `no e-pawn`; `b7\|b6`, `a7\|a6\|a5`. |
 | `CarlsbadMinorityAttack` | `Carlsbad + Minority Attack (b4/b5)` | White | Own `e3, d4, b5`; `no c-pawn`. Opp `d5, c6`; `no e-pawn`. |
+| `GrunfeldCenter` | `Classic Grünfeld Exchange` | White | Own `c3, d4, e4, f2, g2`; `no b-pawn`; `not Nb1`. Opp `g6, Bg7`; `no d-pawn`; `not Ng8`. |

@@ -234,7 +234,61 @@ fn read_proc_meminfo_mb() -> Option<u32> {
     SystemHardware::parse_meminfo_mb(&text)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn read_proc_meminfo_mb() -> Option<u32> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    u32::try_from(bytes / (1024 * 1024)).ok().filter(|&mb| mb > 0)
+}
+
+#[cfg(target_os = "windows")]
+fn read_proc_meminfo_mb() -> Option<u32> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is properly initialized with `dw_length` set to its exact size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    u32::try_from(status.ull_total_phys / (1024 * 1024))
+        .ok()
+        .filter(|&mb| mb > 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn read_proc_meminfo_mb() -> Option<u32> {
     None
 }
@@ -245,7 +299,23 @@ fn read_physical_cores() -> Option<u32> {
     SystemHardware::parse_cpuinfo_physical_cores(&text)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn read_physical_cores() -> Option<u32> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.physicalcpu"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_physical_cores() -> Option<u32> {
     None
 }
@@ -1599,6 +1669,10 @@ pub struct DisplayPrefs {
     pub show_clocks: bool,
     /// Show the vertical evaluation bar beside the board.
     pub engine_bar: bool,
+    /// Show top engine suggestion moves as arrows on the board.
+    pub show_engine_arrows: bool,
+    /// Number of engine suggestion arrows to render on the board (`1..=3`).
+    pub engine_arrow_count: u8,
     /// Skip leading opening-book moves when running game review.
     pub review_skip_book: bool,
     /// Send an OS-wide notification when a background game review completes.
@@ -1691,6 +1765,8 @@ impl Default for DisplayPrefs {
             show_annotations: false,
             show_clocks: true,
             engine_bar: true,
+            show_engine_arrows: true,
+            engine_arrow_count: 2,
             prep_filter_facing_color: true,
             category_colors: GameCategoryColors::default(),
             board_theme: BoardTheme::default(),
@@ -1927,6 +2003,15 @@ impl DisplayPrefs {
             .get("engine_bar")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let show_engine_arrows = value
+            .get("show_engine_arrows")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let engine_arrow_count = value
+            .get("engine_arrow_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .clamp(1, 3) as u8;
         let review_skip_book = value
             .get("review_skip_book")
             .and_then(Value::as_bool)
@@ -2120,6 +2205,8 @@ impl DisplayPrefs {
             show_annotations,
             show_clocks,
             engine_bar,
+            show_engine_arrows,
+            engine_arrow_count,
             review_skip_book,
             review_notify_os,
             review_book_min_games,
@@ -2270,6 +2357,14 @@ impl DisplayPrefs {
         map.insert("show_annotations".to_string(), json!(self.show_annotations));
         map.insert("show_clocks".to_string(), json!(self.show_clocks));
         map.insert("engine_bar".to_string(), json!(self.engine_bar));
+        map.insert(
+            "show_engine_arrows".to_string(),
+            json!(self.show_engine_arrows),
+        );
+        map.insert(
+            "engine_arrow_count".to_string(),
+            json!(self.engine_arrow_count.clamp(1, 3)),
+        );
         map.insert("review_skip_book".to_string(), json!(self.review_skip_book));
         map.insert("review_notify_os".to_string(), json!(self.review_notify_os));
         map.insert(
@@ -2716,6 +2811,37 @@ impl LeaguePrefs {
     }
 }
 
+/// Return the user's home directory across Linux, macOS, and Windows.
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return Some(p);
+        }
+        let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+        let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+        let mut combined = PathBuf::from(drive);
+        combined.push(path);
+        return Some(combined);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Platform-appropriate configuration directory for Brett.
+///
+/// Honors `XDG_CONFIG_HOME` when set. On macOS, preserves an existing
+/// `~/.config/brett` directory for seamless migration before falling back to
+/// `~/Library/Application Support/Brett`. On Windows, uses `%APPDATA%\Brett`.
+#[must_use]
 pub fn config_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
@@ -2724,13 +2850,124 @@ pub fn config_dir() -> Option<PathBuf> {
     #[cfg(not(test))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty())
         {
             return Some(xdg.join("brett"));
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
-        Some(home.join(".config").join("brett"))
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                return Some(appdata.join("Brett"));
+            }
+            return home_dir().map(|h| h.join("AppData").join("Roaming").join("Brett"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = home_dir()?;
+            let legacy = home.join(".config").join("brett");
+            if legacy.exists() {
+                return Some(legacy);
+            }
+            return Some(home.join("Library").join("Application Support").join("Brett"));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let home = home_dir()?;
+            Some(home.join(".config").join("brett"))
+        }
+    }
+}
+
+/// Platform-appropriate cache directory for Brett.
+///
+/// Honors `XDG_CACHE_HOME` when set. On macOS, preserves an existing
+/// `~/.cache/brett` directory before falling back to `~/Library/Caches/Brett`.
+/// On Windows, uses `%LOCALAPPDATA%\Brett\cache`.
+#[must_use]
+pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!("brett-test-cache-{}", std::process::id())))
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return Some(xdg.join("brett"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                return Some(local.join("Brett").join("cache"));
+            }
+            return home_dir().map(|h| {
+                h.join("AppData")
+                    .join("Local")
+                    .join("Brett")
+                    .join("cache")
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = home_dir()?;
+            let legacy = home.join(".cache").join("brett");
+            if legacy.exists() {
+                return Some(legacy);
+            }
+            return Some(home.join("Library").join("Caches").join("Brett"));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let home = home_dir()?;
+            Some(home.join(".cache").join("brett"))
+        }
+    }
+}
+
+/// Platform-appropriate persistent data directory for Brett.
+#[must_use]
+pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!("brett-test-data-{}", std::process::id())))
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return Some(xdg.join("brett"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                return Some(local.join("Brett").join("data"));
+            }
+            return home_dir().map(|h| h.join("AppData").join("Local").join("Brett").join("data"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = home_dir()?;
+            return Some(home.join("Library").join("Application Support").join("Brett"));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let home = home_dir()?;
+            Some(home.join(".local").join("share").join("brett"))
+        }
     }
 }
 
@@ -3187,6 +3424,8 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
             show_annotations: false,
             show_clocks: false,
             engine_bar: false,
+            show_engine_arrows: false,
+            engine_arrow_count: 3,
             review_skip_book: false,
             review_notify_os: false,
             review_book_min_games: 5,
@@ -3263,6 +3502,8 @@ processor\t: 4\nphysical id\t: 0\ncore id\t\t: 8\n";
         assert!(DisplayPrefs::default().show_pgn_tags);
         assert!(!DisplayPrefs::default().show_annotations);
         assert!(DisplayPrefs::default().engine_bar);
+        assert!(DisplayPrefs::default().show_engine_arrows);
+        assert_eq!(DisplayPrefs::default().engine_arrow_count, 2);
         assert!(DisplayPrefs::default().review_skip_book);
         assert!(DisplayPrefs::default().review_notify_os);
         assert_eq!(DisplayPrefs::default().review_book_min_games, 3);

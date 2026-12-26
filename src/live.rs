@@ -50,6 +50,7 @@ pub struct LivePlayerInfo {
     pub country_code: Option<String>,
     pub flair: Option<String>,
     pub avatar_url: Option<String>,
+    pub twitch_url: Option<String>,
     pub clock: Option<Clock>,
 }
 
@@ -74,6 +75,7 @@ pub struct LiveBroadcastSummary {
     pub players: Option<String>,
     pub tier: Option<u8>,
     pub description: Option<String>,
+    pub image_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1207,6 +1209,17 @@ pub fn parse_lichess_broadcasts(body: &str) -> Vec<LiveBroadcastSummary> {
                     players: tour_info_str(tour, "players"),
                     tier: tour.get("tier").and_then(Value::as_u64).map(|t| t as u8),
                     description: tour_description(tour),
+                    image_url: tour
+                        .get("image")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            tour.get("info")
+                                .and_then(|i| i.get("image"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("https://"))
+                        .map(str::to_string),
                 });
             }
         }
@@ -1291,6 +1304,17 @@ fn parse_top_broadcast_item(
         players: tour_info_str(tour, "players"),
         tier: tour.get("tier").and_then(Value::as_u64).map(|t| t as u8),
         description: tour_description(tour),
+        image_url: tour
+            .get("image")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                tour.get("info")
+                    .and_then(|i| i.get("image"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+            .map(str::to_string),
     })
 }
 
@@ -1566,7 +1590,78 @@ fn local_utc_offset_at(epoch_secs: i64) -> (i64, String) {
         .unwrap_or_else(|| (0, "UTC".to_string()))
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn local_utc_offset_at(_epoch_secs: i64) -> (i64, String) {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTimeWin,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTimeWin,
+        daylight_bias: i32,
+    }
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    const TIME_ZONE_ID_INVALID: u32 = u32::MAX;
+    let zero_st = SystemTimeWin {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    let mut tzi = TimeZoneInformation {
+        bias: 0,
+        standard_name: [0; 32],
+        standard_date: zero_st,
+        standard_bias: 0,
+        daylight_name: [0; 32],
+        daylight_date: zero_st,
+        daylight_bias: 0,
+    };
+    // SAFETY: `tzi` is valid, zero-initialized memory matching the Win32 ABI.
+    let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if id == TIME_ZONE_ID_INVALID {
+        return (0, "UTC".to_string());
+    }
+    let total_bias_mins = if id == TIME_ZONE_ID_DAYLIGHT {
+        tzi.bias.saturating_add(tzi.daylight_bias)
+    } else {
+        tzi.bias.saturating_add(tzi.standard_bias)
+    };
+    let utc_offset_secs = -(i64::from(total_bias_mins) * 60);
+    let abs_mins = total_bias_mins.unsigned_abs();
+    let sign = if total_bias_mins <= 0 { '+' } else { '-' };
+    let abbr = if abs_mins == 0 {
+        "UTC".to_string()
+    } else if abs_mins.is_multiple_of(60) {
+        format!("UTC{sign}{}", abs_mins / 60)
+    } else {
+        format!("UTC{sign}{}:{:02}", abs_mins / 60, abs_mins % 60)
+    };
+    (utc_offset_secs, abbr)
+}
+
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn local_utc_offset_at(_epoch_secs: i64) -> (i64, String) {
     (0, "UTC".to_string())
 }
@@ -1845,6 +1940,7 @@ fn game_to_live_entry(
             .or_else(|| team_country("WhiteTeam")),
         flair: None,
         avatar_url: None,
+        twitch_url: None,
         clock: w_clk,
     };
     let black = LivePlayerInfo {
@@ -1863,6 +1959,7 @@ fn game_to_live_entry(
             .or_else(|| team_country("BlackTeam")),
         flair: None,
         avatar_url: None,
+        twitch_url: None,
         clock: b_clk,
     };
     let event = game.event().to_string();
@@ -2258,6 +2355,7 @@ pub fn parse_lichess_tv_channels(v: &Value) -> Vec<LiveGameEntry> {
             country_code: None,
             flair,
             avatar_url: None,
+            twitch_url: None,
             real_name: None,
             clock: None,
         };
@@ -2400,6 +2498,7 @@ pub fn parse_lichess_game_json(v: &Value) -> Result<LiveGameEntry> {
             country_code: None,
             flair,
             avatar_url: None,
+            twitch_url: None,
             real_name: None,
             clock: None,
         }
@@ -2727,6 +2826,7 @@ pub fn stream_lichess_game(
             country_code: None,
             flair,
             avatar_url: None,
+            twitch_url: None,
             real_name: None,
             clock: None,
         }
@@ -3222,6 +3322,7 @@ pub fn parse_chesscom_profile(v: &Value) -> LivePlayerInfo {
         country_code,
         flair: None,
         avatar_url,
+        twitch_url: None,
         clock: None,
     }
 }
@@ -3247,6 +3348,12 @@ pub fn parse_chesscom_streamers(v: &Value) -> Vec<LivePlayerInfo> {
                 country_code: None,
                 flair: Some("LIVE".to_string()),
                 avatar_url: s.get("avatar").and_then(Value::as_str).map(str::to_string),
+                twitch_url: s
+                    .get("twitch_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("https://"))
+                    .map(str::to_string),
                 real_name: None,
                 clock: None,
             })
@@ -3426,16 +3533,8 @@ pub fn fetch_avatar_rgba(url: &str) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn dirs_avatar_cache() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("brett").join("live_avatars");
-    }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".cache")
-        .join("brett")
+    crate::settings::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("brett"))
         .join("live_avatars")
 }
 
@@ -4251,21 +4350,130 @@ pub fn check_tracked_players_live(
     matches
 }
 
-/// Send a native Linux desktop notification (best-effort via `notify-send`).
+/// Send a native OS desktop notification (best-effort, non-blocking).
+///
+/// Escape a string for safe inclusion inside a single-quoted GVariant literal.
+pub(crate) fn gvariant_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Send a cross-platform desktop notification:
+/// - Linux: `notify-send`, falling back to `gdbus` desktop portal notification
+/// - macOS: `osascript` notification
+/// - Windows: hidden PowerShell WinRT toast notification
 pub fn send_desktop_notification(summary: &str, body: &str) {
-    #[cfg(all(unix, not(test)))]
+    #[cfg(test)]
+    {
+        let _ = (summary, body);
+    }
+    #[cfg(not(test))]
     {
         let summary = summary.to_string();
         let body = body.to_string();
         std::thread::spawn(move || {
-            let _ = std::process::Command::new("notify-send")
-                .args(["-a", "Brett", "-i", "chess", &summary, &body])
-                .status();
+            #[cfg(target_os = "linux")]
+            {
+                let portal = || {
+                    let payload = format!(
+                        "{{'title': <'{}'>, 'body': <'{}'>, 'priority': <'normal'>}}",
+                        gvariant_escape(&summary),
+                        gvariant_escape(&body)
+                    );
+                    let _ = std::process::Command::new("gdbus")
+                        .args([
+                            "call",
+                            "--session",
+                            "--dest",
+                            "org.freedesktop.portal.Desktop",
+                            "--object-path",
+                            "/org/freedesktop/portal/desktop",
+                            "--method",
+                            "org.freedesktop.portal.Notification.AddNotification",
+                            "brett-notification",
+                            &payload,
+                        ])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                };
+                let in_flatpak = std::path::Path::new("/.flatpak-info").exists()
+                    || std::env::var_os("FLATPAK_ID").is_some();
+                if in_flatpak {
+                    portal();
+                    return;
+                }
+                let ok = std::process::Command::new("notify-send")
+                    .args(["--app-name=Brett", "--icon=brett", &summary, &body])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    portal();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = format!(
+                    "display notification \"{}\" with title \"{}\"",
+                    esc(&body),
+                    esc(&summary)
+                );
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let xml_esc = |s: &str| {
+                    s.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                        .replace('"', "&quot;")
+                        .replace('\'', "&apos;")
+                        .replace('\n', " ")
+                        .replace('\r', " ")
+                };
+                let ps_script = format!(
+                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+                     $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); \
+                     $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>'); \
+                     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Brett').Show([Windows.UI.Notifications.ToastNotification]::new($xml))",
+                    xml_esc(&summary),
+                    xml_esc(&body)
+                );
+                let _ = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &ps_script,
+                    ])
+                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         });
-    }
-    #[cfg(not(all(unix, not(test))))]
-    {
-        let _ = (summary, body);
     }
 }
 
@@ -5093,6 +5301,29 @@ mod tests {
         assert_eq!(
             playing,
             vec![("DrNykterstein".to_string(), "xyz789".to_string())]
+        );
+    }
+
+    #[test]
+    fn broadcast_summary_extracts_lichess_tour_image_url() {
+        let top = r#"{
+            "active": [
+                {
+                    "tour": {
+                        "id": "tata2026",
+                        "name": "Tata Steel 2026",
+                        "image": "https://image.lichess1.org/display?fmt=webp&h=400&op=thumbnail&path=relay:tata.png",
+                        "info": { "format": "Round Robin", "tc": "100+30" }
+                    },
+                    "round": { "id": "r1", "name": "Round 1", "ongoing": true }
+                }
+            ]
+        }"#;
+        let list = parse_lichess_broadcast_top(top);
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].image_url.as_deref(),
+            Some("https://image.lichess1.org/display?fmt=webp&h=400&op=thumbnail&path=relay:tata.png")
         );
     }
 }

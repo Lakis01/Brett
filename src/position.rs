@@ -956,16 +956,9 @@ fn cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(dir).join("brett").join("index");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".cache")
-                .join("brett")
-                .join("index");
-        }
-        std::env::temp_dir().join("brett-index")
+        crate::settings::cache_dir()
+            .map(|dir| dir.join("index"))
+            .unwrap_or_else(|| std::env::temp_dir().join("brett-index"))
     }
 }
 

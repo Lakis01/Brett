@@ -246,6 +246,12 @@ impl Chess {
         }
     }
 
+    /// Whether the side to move is currently in check.
+    #[must_use]
+    pub fn is_check(&self) -> bool {
+        !self.board.checkers().is_empty()
+    }
+
     /// Converts a `cozy_chess` move into a facade [`Move`].
     ///
     /// The engine encodes castling as a king move onto its own rook, so a king

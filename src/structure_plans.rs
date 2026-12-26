@@ -90,11 +90,8 @@ static PLANS: &[StructurePlan] = &[
             (Square::D2, Square::E1),
             (Square::E1, Square::H4),
         ],
-        animated_maneuver: Some(AnimatedManeuver {
-            piece: WB,
-            waypoints: &[Square::C1, Square::D2, Square::E1, Square::H4],
-        }),
-        animated_moves: &[],
+        animated_maneuver: None,
+        animated_moves: &["Bd2", "Rc8", "Be1", "Qc7", "Bh4"],
     },
     StructurePlan {
         family: StructureFamily::Stonewall,
@@ -104,11 +101,11 @@ static PLANS: &[StructurePlan] = &[
         summary: "With pawns fixed on d4 and f4, e5 is White's permanent dream outpost: Black cannot drive a knight away with a pawn without fatally weakening the kingside. Once Ne5 is entrenched and backed up by Nd2-f3 (ready to recapture on e5 if traded), White gains a huge spatial grip that shields the center and acts as the launchpad for a kingside attack.",
         setup_fen: "r1bq1rk1/p3bppp/1pn1pn2/2pp4/3P1P2/2PBPN2/PP1N2PP/R1BQ1RK1 w - - 0 9",
         search_preset: Some(StructurePreset::StonewallClassic),
-        green_squares: &[Square::E5],
-        gold_squares: &[Square::D4, Square::F4],
-        arrows: &[(Square::F3, Square::E5)],
+        green_squares: &[Square::E5, Square::F3],
+        gold_squares: &[Square::D4, Square::F4, Square::D2],
+        arrows: &[(Square::F3, Square::E5), (Square::D2, Square::F3)],
         animated_maneuver: None,
-        animated_moves: &["Ne5"],
+        animated_moves: &["Ne5", "Qc7", "Ndf3", "Nxe5", "Nxe5"],
     },
     StructurePlan {
         family: StructureFamily::Stonewall,
@@ -121,11 +118,8 @@ static PLANS: &[StructurePlan] = &[
         green_squares: &[Square::F3, Square::H3, Square::H7],
         gold_squares: &[Square::E5, Square::F4],
         arrows: &[(Square::F1, Square::F3), (Square::F3, Square::H3)],
-        animated_maneuver: Some(AnimatedManeuver {
-            piece: WR,
-            waypoints: &[Square::F1, Square::F3, Square::H3],
-        }),
-        animated_moves: &[],
+        animated_maneuver: None,
+        animated_moves: &["Rf3", "Qc7", "Rh3"],
     },
     StructurePlan {
         family: StructureFamily::Stonewall,
@@ -133,13 +127,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Trade off bad bishop with ...b6 & ...Ba6",
         summary: "In the Black Stonewall (d5-e6-f5), the c8-bishop is hemmed in by its own pawns, while White's light-squared bishop on d3 is often White's best attacking piece. Playing ...b6 and ...Ba6 trades Black's worst minor piece for White's most dangerous one—eliminating kingside threats and leaving Black's knights to dominate the light squares, especially e4.",
-        setup_fen: "rn1q1rk1/p1p1b1pp/bp2pn2/3p1p2/3P4/1PPBPN2/P2NQPPP/R1B2RK1 b - - 3 9",
+        setup_fen: "rnbq1rk1/ppp1b1pp/4pn2/3p1p2/3P4/2PBPN2/PP1NQPPP/R1B2RK1 b - - 3 8",
         search_preset: Some(StructurePreset::StonewallBadBishopTrade),
         green_squares: &[Square::A6, Square::D3],
         gold_squares: &[Square::B6],
-        arrows: &[(Square::A6, Square::D3)],
+        arrows: &[(Square::B7, Square::B6), (Square::C8, Square::A6), (Square::A6, Square::D3)],
         animated_maneuver: None,
-        animated_moves: &["Bxd3", "Qxd3"],
+        animated_moves: &["b6", "Re1", "Ba6", "Bxa6", "Nxa6"],
     },
     StructurePlan {
         family: StructureFamily::Stonewall,
@@ -147,13 +141,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Central ...Ne4 outpost & ...c5 break",
         summary: "Anchoring a knight on e4 mirrors White's e5 outpost, choking White's central coordination and contesting the long diagonal. Pairing ...Ne4 with a timely ...c5 strike challenges White's d4-anchor before White can peacefully build a kingside attack, opening the c-file for Black's rooks.",
-        setup_fen: "r2q1rk1/pb1nb1pp/1p2pn2/2pp1p2/2PP4/1P2PNP1/PB3PBP/RN1Q1RK1 b - - 0 9",
+        setup_fen: "r2q1rk1/pbpnb1pp/1p2pn2/3p1p2/2PP4/1P2PNP1/PB3PBP/RN1Q1RK1 b - - 0 9",
         search_preset: Some(StructurePreset::StonewallC5Break),
         green_squares: &[Square::E4, Square::C5],
         gold_squares: &[Square::D5, Square::F5],
-        arrows: &[(Square::F6, Square::E4), (Square::C5, Square::D4)],
+        arrows: &[(Square::F6, Square::E4), (Square::C7, Square::C5)],
         animated_maneuver: None,
-        animated_moves: &["Ne4"],
+        animated_moves: &["Ne4", "Qc2", "c5"],
     },
     StructurePlan {
         family: StructureFamily::Stonewall,
@@ -239,7 +233,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::B4, Square::D4],
         arrows: &[(Square::B4, Square::B5), (Square::B5, Square::C6)],
         animated_maneuver: None,
-        animated_moves: &["b5"],
+        animated_moves: &["b5", "Bd7", "bxc6", "Bxc6"],
     },
     StructurePlan {
         family: StructureFamily::Carlsbad,
@@ -253,7 +247,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::D4, Square::F3],
         arrows: &[(Square::E3, Square::E4)],
         animated_maneuver: None,
-        animated_moves: &["e4"],
+        animated_moves: &["e4", "dxe4", "fxe4"],
     },
     StructurePlan {
         family: StructureFamily::Carlsbad,
@@ -267,25 +261,25 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::D4, Square::E3],
         arrows: &[(Square::F3, Square::E5)],
         animated_maneuver: None,
-        animated_moves: &["Ne5"],
+        animated_moves: &["Ne5", "Ng6", "Bg3"],
     },
     StructurePlan {
         family: StructureFamily::Carlsbad,
         side: Color::White,
         plan_number: 4,
         title: "Restrain ...b5 and occupy c5 outpost",
-        summary: "When Black tries to stop the minority attack with ...b5, the c5-square immediately loses its pawn guard and becomes a permanent hole. White plays a4 to undermine or fix the queenside pawns (after axb5 cxb5, b5 itself is weak and the c-file opens) while rerouting a knight via a4/d3 to dominate c5.",
-        setup_fen: "r2qrnk1/p3bppp/2pb1n2/1p1p2B1/PP1P4/2NBPN2/2Q2PPP/1R3RK1 w - - 0 15",
+        summary: "When Black tries to stop the minority attack with ...b5, the c5-square immediately loses its pawn guard and becomes a permanent hole. White plays a4 to undermine or fix the queenside pawns (after axb5 cxb5, b5 itself is weak and the c-file opens) while rerouting a knight via Nd2-b3-c5 to dominate c5.",
+        setup_fen: "r1bqrnk1/p3bppp/2p2n2/1p1p2B1/PP1P4/3BPN2/2QN1PPP/1R3RK1 w - - 0 15",
         search_preset: None,
         green_squares: &[Square::C5],
         gold_squares: &[Square::B4, Square::C6],
         arrows: &[
             (Square::A4, Square::B5),
-            (Square::C3, Square::A4),
-            (Square::A4, Square::C5),
+            (Square::D2, Square::B3),
+            (Square::B3, Square::C5),
         ],
         animated_maneuver: None,
-        animated_moves: &["axb5", "cxb5", "Ne2"],
+        animated_moves: &["axb5", "cxb5", "Nb3", "Bd7", "Nc5"],
     },
     StructurePlan {
         family: StructureFamily::Carlsbad,
@@ -293,7 +287,7 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 5,
         title: "Kingside fianchetto (g3 + Bg2) central squeeze",
         summary: "Fianchettoing with g3 and Bg2 adds a long-range attacker aimed straight at Black's d5-pawn and queenside dark squares. Combined with central expansion (e3-e4) or queenside restraint (a4), the g2-bishop stays safely out of Black's kingside counterplay while steadily increasing pressure across the board.",
-        setup_fen: "r1bqrnk1/pp2bppp/2p2n2/3p4/3P4/2NBPNP1/PPQ2PBP/1R2R1K1 w - - 0 12",
+        setup_fen: "r1bqrnk1/pp2bppp/2p2n2/3p4/3P1B2/2N1PNP1/PPQ2PBP/1R2R1K1 w - - 0 12",
         search_preset: Some(StructurePreset::CarlsbadWhiteFianchetto),
         green_squares: &[Square::G2, Square::D5],
         gold_squares: &[Square::G3, Square::D4, Square::E3],
@@ -320,18 +314,14 @@ static PLANS: &[StructurePlan] = &[
         side: Color::Black,
         plan_number: 2,
         title: "Queenside ...b5 counter-clamp & ...Nc4",
-        summary: "Meeting White's b4 with ...a6 and ...b5 halts the minority attack in its tracks—at the cost of weakening c5, but in return carving out a powerful c4-outpost for Black's knight. By routing a knight via d7-b6-c4 (or fighting on the kingside with ...Ng6/...Bg4), Black locks down the queenside and keeps active piece play.",
-        setup_fen: "r1bqrnk1/5ppp/p1pb1n2/1p1p2B1/1P1P4/2NBPN2/P1Q2PPP/1R3RK1 b - - 1 13",
+        summary: "Meeting White's b4 with ...a6 and ...b5 halts the minority attack in its tracks—at the cost of weakening c5, but in return carving out a powerful c4-outpost for Black's knight. By routing a knight via d7-b6-c4, Black locks down the queenside and keeps active piece play.",
+        setup_fen: "r1bqr1k1/3n1ppp/p1pb1n2/1p1p2B1/1P1P4/2NBPN2/P1Q2PPP/1R3RK1 b - - 1 13",
         search_preset: None,
         green_squares: &[Square::B5, Square::C4],
         gold_squares: &[Square::C6, Square::D5],
-        arrows: &[
-            (Square::F8, Square::D7),
-            (Square::D7, Square::B6),
-            (Square::B6, Square::C4),
-        ],
+        arrows: &[(Square::D7, Square::B6), (Square::B6, Square::C4)],
         animated_maneuver: None,
-        animated_moves: &["Ng6", "Rfe1", "Bg4"],
+        animated_moves: &["Nb6", "Rfe1", "Nc4"],
     },
     StructurePlan {
         family: StructureFamily::Carlsbad,
@@ -339,13 +329,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 3,
         title: "Exchange light-squared bishops with ...Bf5",
         summary: "In the Carlsbad, White's d3-bishop aims straight at Black's kingside while Black's c8-bishop is often hemmed in behind d5 and c6. Developing ...Bf5 to force ...Bxd3 Qxd3 trades Black's \"problem\" bishop for White's strongest attacking piece, easing Black's defense and simplifying toward a comfortable position.",
-        setup_fen: "r2qrnk1/pp2bppp/2p2n2/3p1b2/3P4/2NBPN2/PPQ2PPP/R1B2RK1 b - - 5 11",
+        setup_fen: "r1bqrnk1/pp2bppp/2p2n2/3p4/3P4/2NBPN2/PPQ2PPP/R1B2RK1 b - - 5 11",
         search_preset: Some(StructurePreset::CarlsbadAny),
         green_squares: &[Square::F5, Square::D3],
         gold_squares: &[Square::C6, Square::D5],
-        arrows: &[(Square::F5, Square::D3)],
+        arrows: &[(Square::C8, Square::F5), (Square::F5, Square::D3)],
         animated_maneuver: None,
-        animated_moves: &["Bxd3", "Qxd3"],
+        animated_moves: &["Bf5", "Rfe1", "Bxd3", "Qxd3"],
     },
     StructurePlan {
         family: StructureFamily::Carlsbad,
@@ -396,16 +386,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 3,
         title: "Kingside rook lift (Re1-e3-g3/h3)",
         summary: "Because the isolated d4-pawn leaves the c- and e-files open and clears the third rank, White's e1-rook can swiftly transfer via e3 to g3 or h3. With Ne5 shutting out Black's defenders and the b3-bishop eyeing f7, this rook lift often turns White's temporary dynamic advantage into a decisive kingside mating attack.",
-        setup_fen: "r2q1rk1/1p1bbppp/p1n1pn2/4N3/3P4/1BN5/PP2QPPP/R1B1R1K1 w - - 4 13",
+        setup_fen: "r2q1rk1/1p1bbppp/p1n1pn2/4N3/3P4/1BN5/PP1Q1PPP/R1B1R1K1 w - - 4 13",
         search_preset: Some(StructurePreset::IqpDynamic),
         green_squares: &[Square::E3, Square::G3, Square::H3],
         gold_squares: &[Square::D4, Square::E5],
         arrows: &[(Square::E1, Square::E3), (Square::E3, Square::G3)],
-        animated_maneuver: Some(AnimatedManeuver {
-            piece: WR,
-            waypoints: &[Square::E1, Square::E3, Square::G3],
-        }),
-        animated_moves: &[],
+        animated_maneuver: None,
+        animated_moves: &["Re3", "Rc8", "Rg3"],
     },
     StructurePlan {
         family: StructureFamily::Iqp,
@@ -419,7 +406,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::D4, Square::G5],
         arrows: &[(Square::G5, Square::H6)],
         animated_maneuver: None,
-        animated_moves: &["Bh6"],
+        animated_moves: &["Bh6", "Bxh6", "Qxh6"],
     },
     StructurePlan {
         family: StructureFamily::Iqp,
@@ -441,13 +428,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Blockade d5 & pressure d4 with ...Bf6",
         summary: "Nimzowitsch's golden rule against the IQP: first restrain and blockade the square directly in front of the isolated pawn (d5), stopping d4-d5 forever. Anchoring a knight on d5 and swinging ...Be7-f6 piles pressure onto d4 itself, forcing White's pieces into passive defense where their attacking momentum dies.",
-        setup_fen: "r1bq1rk1/pp2bppp/2n1p3/3n4/3P4/2NB1N2/PP3PPP/R1BQR1K1 b - - 5 10",
+        setup_fen: "r1bq1rk1/pp2bppp/2n1pn2/8/3P4/2NB1N2/PP3PPP/R1BQR1K1 b - - 4 10",
         search_preset: Some(StructurePreset::IqpBlockaded),
         green_squares: &[Square::D5, Square::F6],
         gold_squares: &[Square::D4],
-        arrows: &[(Square::E7, Square::F6), (Square::F6, Square::D4)],
+        arrows: &[(Square::F6, Square::D5), (Square::E7, Square::F6), (Square::F6, Square::D4)],
         animated_maneuver: None,
-        animated_moves: &["Bf6"],
+        animated_moves: &["Nd5", "a3", "Bf6"],
     },
     StructurePlan {
         family: StructureFamily::Iqp,
@@ -554,13 +541,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Target c4 with ...Na5 & ...Rc8 to split the pair",
         summary: "Hanging pawns are strongest side by side and weakest when forced to advance under pressure. By hitting c4 with ...Na5 and ...Rc8, Black forces White into an awkward concession: pushing c5 hands Black the permanent d5-outpost, while defending passively lets Black pile up on c4 or win the c4-square.",
-        setup_fen: "2rq1rk1/pb2bppp/1pn1pn2/8/2PP4/P1NB1N2/1B2QPPP/R2R2K1 b - - 2 14",
+        setup_fen: "r2q1rk1/pb2bppp/1pn1pn2/8/2PP4/P1NB1N2/1B2QPPP/R2R2K1 b - - 2 14",
         search_preset: Some(StructurePreset::HangingPawnsClassic),
         green_squares: &[Square::A5, Square::C4],
         gold_squares: &[Square::D4],
-        arrows: &[(Square::C6, Square::A5), (Square::A5, Square::C4)],
+        arrows: &[(Square::A8, Square::C8), (Square::C6, Square::A5), (Square::A5, Square::C4)],
         animated_maneuver: None,
-        animated_moves: &["Na5"],
+        animated_moves: &["Rc8", "Rdc1", "Na5"],
     },
     StructurePlan {
         family: StructureFamily::HangingPawns,
@@ -700,7 +687,7 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Prophylactic b3 + Rac1 & pressure on b6/d6",
         summary: "The Hedgehog thrives on overextended opponents, so White's strongest positional antidote is calm prophylaxis. Reinforcing c4 with b3, placing rooks on c1 and d1 to x-ray Black's c-file and d6-pawn, and keeping Nd5 ready denies both ...b5 and ...d5 while steadily cramping Black's pieces.",
-        setup_fen: "r2q1rk1/1b1nbppp/pp1ppn2/8/2P1P3/1PN1BN2/PB1Q1PPP/R3R1K1 w - - 0 13",
+        setup_fen: "r2q1rk1/1b1nbppp/pp1ppn2/8/2P1P3/1PNB1N2/PB1Q1PPP/R3R1K1 w - - 0 13",
         search_preset: Some(StructurePreset::Hedgehog),
         green_squares: &[Square::C1, Square::D5],
         gold_squares: &[Square::C4, Square::E4],
@@ -856,13 +843,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Caro-Kann Formation: Ne5 outpost & kingside play",
         summary: "In the Carlsbad-like/Caro-Kann pawn skeleton (White d4 vs Black c6, open e-file), White enjoys an uncontested e5-outpost and freer kingside piece flow. Developing Bd3/Bf4 and planting Ne5 cramps Black's kingside defenders and lays the groundwork for a kingside attack or a well-timed c4 break.",
-        setup_fen: "rnbqkbnr/pp2pppp/2p5/8/3P4/2P2N2/PP3PPP/RNBQKB1R w KQkq - 0 6",
+        setup_fen: "r2q1rk1/pp1nbppp/2p1pn2/8/3P2b1/2P2N2/PP1NBPPP/R1BQ1RK1 w - - 2 10",
         search_preset: Some(StructurePreset::SlavCaroKann),
         green_squares: &[Square::E5, Square::D3],
         gold_squares: &[Square::D4, Square::C3],
-        arrows: &[(Square::F1, Square::D3), (Square::F3, Square::E5)],
+        arrows: &[(Square::H2, Square::H3), (Square::F3, Square::E5)],
         animated_maneuver: None,
-        animated_moves: &["Bd3"],
+        animated_moves: &["h3", "Bh5", "Ne5"],
     },
     StructurePlan {
         family: StructureFamily::Slav,
@@ -870,7 +857,7 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Open Slav: central e3-e4 push",
         summary: "When Black surrenders the center with ...dxc4, White's natural reward is to occupy the full center with e3-e4. This push grabs space, opens the c1-h6 diagonal for the dark-squared bishop, and forces Black to react immediately with ...c5 or ...e5 before White's central pawns roll forward.",
-        setup_fen: "rnbqk2r/pp2bppp/2p1pn2/8/3P4/2N1PN2/PP3PPP/R1BQKB1R w KQkq - 0 8",
+        setup_fen: "r1bq1rk1/pp1nbppp/2p1pn2/8/3P4/2N1PN2/PP2BPPP/R1BQ1RK1 w - - 0 8",
         search_preset: Some(StructurePreset::SlavMainline),
         green_squares: &[Square::E4],
         gold_squares: &[Square::D4, Square::E3],
@@ -884,13 +871,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Caro-Kann Formation: develop LSB & prepare ...c5",
         summary: "The whole point of playing ...c6 instead of ...e6 is to keep the c8-bishop outside the pawn chain before closing the diagonal. Developing ...Bf5 or ...Bg4 solves Black's classic \"French bishop\" problem early, after which ...e6 and a well-timed ...c5 challenge White's d4-center on equal terms.",
-        setup_fen: "rnbqkbnr/pp2pppp/2p5/8/3P4/2PB1N2/PP3PPP/RNBQK2R b KQkq - 1 6",
+        setup_fen: "r1bq1rk1/pp2pppp/2pb1n2/8/3P4/2PB1N2/PP3PPP/R1BQ1RK1 b - - 1 9",
         search_preset: Some(StructurePreset::SlavCaroKann),
         green_squares: &[Square::G4, Square::C5],
         gold_squares: &[Square::C6, Square::D4],
         arrows: &[(Square::C8, Square::G4), (Square::C6, Square::C5)],
         animated_maneuver: None,
-        animated_moves: &["Bg4"],
+        animated_moves: &["Bg4", "Be2", "c5"],
     },
     StructurePlan {
         family: StructureFamily::Slav,
@@ -898,7 +885,7 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Open Slav: ...c6-c5 central counterstrike",
         summary: "Allowing White to keep an unchallenged d4+e4 pawn center would quickly leave Black suffocated. Striking immediately with ...c6-c5 attacks White's d4-anchor, opens the c-file and the a8-h1 diagonal, and transforms the game into dynamic piece play where Black's solid structure holds firm.",
-        setup_fen: "r1bq1rk1/pp1nbppp/2p1pn2/8/3PP3/2N2N2/PP3PPP/R1BQKB1R b KQkq - 0 8",
+        setup_fen: "r1bq1rk1/pp1nbppp/2p1pn2/8/3PP3/2N2N2/PP3PPP/R1BQKB1R b KQ - 0 8",
         search_preset: Some(StructurePreset::SlavMainline),
         green_squares: &[Square::C5, Square::D4],
         gold_squares: &[Square::C6, Square::E6],
@@ -959,9 +946,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::SemiSlavMeran),
         green_squares: &[Square::B7, Square::E4],
         gold_squares: &[Square::A6, Square::B5, Square::E6],
-        arrows: &[(Square::C8, Square::B7), (Square::B7, Square::E4)],
+        arrows: &[(Square::C8, Square::B7), (Square::C7, Square::C5)],
         animated_maneuver: None,
-        animated_moves: &["Bb7"],
+        animated_moves: &["Bb7", "Rd1", "c5"],
     },
     // --- GRÜNFELD (5 plans: 2 White, 3 Black) ---
     StructurePlan {
@@ -974,9 +961,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::GrunfeldCenter),
         green_squares: &[Square::D5],
         gold_squares: &[Square::D4, Square::E4],
-        arrows: &[(Square::D4, Square::D5)],
+        arrows: &[(Square::D4, Square::D5), (Square::A1, Square::C1)],
         animated_maneuver: None,
-        animated_moves: &["d5"],
+        animated_moves: &["d5", "Na5", "Rc1"],
     },
     StructurePlan {
         family: StructureFamily::Grunfeld,
@@ -1002,9 +989,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::GrunfeldCenter),
         green_squares: &[Square::D4],
         gold_squares: &[Square::C5, Square::G7],
-        arrows: &[(Square::C5, Square::D4), (Square::G7, Square::D4)],
+        arrows: &[(Square::C5, Square::D4), (Square::C8, Square::G4), (Square::G7, Square::D4)],
         animated_maneuver: None,
-        animated_moves: &["cxd4", "cxd4"],
+        animated_moves: &["cxd4", "cxd4", "Bg4"],
     },
     StructurePlan {
         family: StructureFamily::Grunfeld,
@@ -1030,9 +1017,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::GrunfeldQueensideMajority),
         green_squares: &[Square::B5, Square::A5],
         gold_squares: &[Square::A7, Square::B7],
-        arrows: &[(Square::B7, Square::B5)],
+        arrows: &[(Square::B7, Square::B5), (Square::A7, Square::A5)],
         animated_maneuver: None,
-        animated_moves: &["b5"],
+        animated_moves: &["b5", "h3", "a5"],
     },
     // --- BOTVINNIK (4 plans: 2 White, 2 Black) ---
     StructurePlan {
@@ -1061,7 +1048,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::C4, Square::D3, Square::E4],
         arrows: &[(Square::G1, Square::E2), (Square::F2, Square::F4)],
         animated_maneuver: None,
-        animated_moves: &["Nge2"],
+        animated_moves: &["Nge2", "Be6", "O-O", "Qd7", "f4"],
     },
     StructurePlan {
         family: StructureFamily::Botvinnik,
@@ -1112,13 +1099,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Winawer c3+c4 clamp & knight transfer via d2/g5",
         summary: "When White reinforces the center with c3/c4 and holds e5, Black's pieces often struggle to defend the kingside dark squares. Securing the d4-e5 chain lets White swing pieces toward the kingside—such as Nf3-g5, Bd3, or Qg4—targeting h7 and g7 while Black's queen and knights are committed to the queenside.",
-        setup_fen: "r1bq1rk1/pp2bppp/2n1pn2/2ppP3/2PP4/2PB1N2/P2N1PPP/R1BQ1RK1 w - - 0 9",
+        setup_fen: "r1bq1rk1/pp3ppp/2n1pn2/2ppP3/2PP4/P1PB1N2/5PPP/R1BQ1RK1 w - - 0 9",
         search_preset: Some(StructurePreset::FrenchWinawerC4),
         green_squares: &[Square::G5, Square::E5],
         gold_squares: &[Square::C4, Square::D4],
-        arrows: &[(Square::F3, Square::G5)],
+        arrows: &[(Square::F3, Square::G5), (Square::D1, Square::G4)],
         animated_maneuver: None,
-        animated_moves: &["Re1"],
+        animated_moves: &["Ng5", "g6", "Qg4"],
     },
     StructurePlan {
         family: StructureFamily::French,
@@ -1154,13 +1141,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Winawer ...c5 & ...Qa5/...Na5 target c4/d4",
         summary: "In Winawer structures with doubled c-pawns, White's c4-pawn is a prime static target that cannot be defended by another pawn. Black piles up with ...c5, ...Qa5, ...Na5, and ...Ba6 to tie White's pieces down to c4 and d4—forcing either passive defense or material loss while Black keeps the kingside secure.",
-        setup_fen: "r1bq1rk1/pp3ppp/2n1pn2/2ppP3/2PP4/P1P2N2/4BPPP/R1BQ1RK1 b - - 0 9",
+        setup_fen: "r1bq1rk1/p4ppp/1pn1pn2/2ppP3/2PP4/P1P2N2/4BPPP/R1BQ1RK1 b - - 0 9",
         search_preset: Some(StructurePreset::FrenchWinawerC4),
         green_squares: &[Square::A5, Square::C4],
         gold_squares: &[Square::C5, Square::D5],
-        arrows: &[(Square::D8, Square::A5), (Square::C6, Square::A5)],
+        arrows: &[(Square::C6, Square::A5), (Square::C8, Square::A6), (Square::A6, Square::C4)],
         animated_maneuver: None,
-        animated_moves: &["Na5"],
+        animated_moves: &["Na5", "Re1", "Ba6"],
     },
     StructurePlan {
         family: StructureFamily::French,
@@ -1174,7 +1161,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::C5, Square::E6],
         arrows: &[(Square::C5, Square::D4), (Square::A8, Square::C8)],
         animated_maneuver: None,
-        animated_moves: &["Rc8"],
+        animated_moves: &["cxd4", "cxd4", "Rc8"],
     },
     // --- KING'S INDIAN (6 plans: 3 White, 3 Black) ---
     StructurePlan {
@@ -1201,9 +1188,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::KingsIndianC5Chain),
         green_squares: &[Square::B4, Square::E1],
         gold_squares: &[Square::C4, Square::D5],
-        arrows: &[(Square::F3, Square::E1), (Square::B2, Square::B4)],
+        arrows: &[(Square::F3, Square::E1), (Square::E1, Square::D3), (Square::B2, Square::B4)],
         animated_maneuver: None,
-        animated_moves: &["Ne1"],
+        animated_moves: &["Ne1", "Ne8", "Nd3", "f5", "b4"],
     },
     StructurePlan {
         family: StructureFamily::KingsIndian,
@@ -1215,9 +1202,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::KingsIndianExchange),
         green_squares: &[Square::D5],
         gold_squares: &[Square::C4, Square::E4],
-        arrows: &[(Square::C1, Square::G5), (Square::C3, Square::D5)],
+        arrows: &[(Square::C1, Square::G5), (Square::G5, Square::F6), (Square::C3, Square::D5)],
         animated_maneuver: None,
-        animated_moves: &["Bg5"],
+        animated_moves: &["Bg5", "h6", "Bxf6", "Bxf6", "Nd5"],
     },
     StructurePlan {
         family: StructureFamily::KingsIndian,
@@ -1229,9 +1216,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::KingsIndianChain),
         green_squares: &[Square::F5, Square::F4],
         gold_squares: &[Square::D6, Square::E5, Square::G6],
-        arrows: &[(Square::F7, Square::F5), (Square::F5, Square::F4)],
+        arrows: &[(Square::F7, Square::F5), (Square::F5, Square::F4), (Square::G6, Square::G5)],
         animated_maneuver: None,
-        animated_moves: &["f5"],
+        animated_moves: &["f5", "f3", "f4", "Bf2", "g5"],
     },
     StructurePlan {
         family: StructureFamily::KingsIndian,
@@ -1245,7 +1232,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::C5, Square::D6],
         arrows: &[(Square::F6, Square::E8), (Square::F7, Square::F5)],
         animated_maneuver: None,
-        animated_moves: &["Ne8"],
+        animated_moves: &["Ne8", "Nd2", "f5"],
     },
     StructurePlan {
         family: StructureFamily::KingsIndian,
@@ -1300,9 +1287,9 @@ static PLANS: &[StructurePlan] = &[
         search_preset: Some(StructurePreset::CzechBenoni),
         green_squares: &[Square::B4, Square::F4],
         gold_squares: &[Square::C4, Square::D5],
-        arrows: &[(Square::F3, Square::E1), (Square::B2, Square::B4)],
+        arrows: &[(Square::F3, Square::E1), (Square::E1, Square::D3), (Square::B2, Square::B4)],
         animated_maneuver: None,
-        animated_moves: &["Ne1"],
+        animated_moves: &["Ne1", "Ne8", "Nd3", "f5", "b4"],
     },
     StructurePlan {
         family: StructureFamily::Benoni,
@@ -1324,13 +1311,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Benko queenside piece pressure (...Qa5 & ...Rfb8)",
         summary: "In the Benko Gambit, Black sacrifices a pawn for permanent, effortless pressure down the open a- and b-files—even deep into the endgame. Deploying ...Qa5, ...Ba6, and doubled rooks on a8/b8 pins down White's b2- and a3-pawns, ties White's minor pieces to passive defense, and lets the g7-bishop dominate the dark squares.",
-        setup_fen: "r1bq1rk1/3n1pbp/3p1np1/2pP4/4P3/P1N2N2/4BPPP/R1BQ1RK1 b - - 0 11",
+        setup_fen: "r2q1rk1/3n1pbp/b2p1np1/2pP4/4P3/P1N2N2/4BPPP/R1BQ1RK1 b - - 0 11",
         search_preset: Some(StructurePreset::BenkoGambit),
         green_squares: &[Square::A5, Square::B2],
         gold_squares: &[Square::G7, Square::C5],
-        arrows: &[(Square::D8, Square::A5), (Square::G7, Square::C3)],
+        arrows: &[(Square::D8, Square::A5), (Square::F8, Square::B8)],
         animated_maneuver: None,
-        animated_moves: &["Qa5"],
+        animated_moves: &["Qa5", "Bd2", "Rfb8"],
     },
     StructurePlan {
         family: StructureFamily::Benoni,
@@ -1344,7 +1331,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::C5, Square::E5],
         arrows: &[(Square::F6, Square::E8), (Square::F7, Square::F5)],
         animated_maneuver: None,
-        animated_moves: &["Ne8"],
+        animated_moves: &["Ne8", "Ne1", "f5"],
     },
     // --- NIMZO DOUBLED C-PAWNS (4 plans: 2 White, 2 Black) ---
     StructurePlan {
@@ -1353,13 +1340,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Nimzo doubled c-pawns: f3 + e4 central roller",
         summary: "In exchange for accepting doubled c-pawns (c3+c4), White wins the bishop pair and an extra central pawn ready to build a massive center. Preparing f2-f3 and e3-e4 sets the central pawns rolling, opens diagonals for both bishops, and creates a crushing kingside attack before Black can exploit the static c4-weakness.",
-        setup_fen: "r1bq1rk1/pp1n1ppp/2p1pn2/3p4/2PP4/2PBPN2/P4PPP/R1BQ1RK1 w - - 0 10",
+        setup_fen: "r1bq1rk1/pp1n1ppp/2p1pn2/3p4/2PP4/2PBP3/P3NPPP/R1BQ1RK1 w - - 0 10",
         search_preset: Some(StructurePreset::NimzoDoubledCPawns),
         green_squares: &[Square::E4, Square::F3],
         gold_squares: &[Square::C3, Square::C4, Square::D4],
         arrows: &[(Square::F2, Square::F3), (Square::E3, Square::E4)],
         animated_maneuver: None,
-        animated_moves: &["e4"],
+        animated_moves: &["f3", "Re8", "e4"],
     },
     StructurePlan {
         family: StructureFamily::NimzoDoubledC,
@@ -1373,7 +1360,7 @@ static PLANS: &[StructurePlan] = &[
         gold_squares: &[Square::D3, Square::C4],
         arrows: &[(Square::D1, Square::C2), (Square::D3, Square::H7)],
         animated_maneuver: None,
-        animated_moves: &["Qc2"],
+        animated_moves: &["Qc2", "h6", "cxd5", "exd5"],
     },
     StructurePlan {
         family: StructureFamily::NimzoDoubledC,
@@ -1381,13 +1368,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 1,
         title: "Blockade doubled c-pawns with ...Ba6 & ...Na5",
         summary: "Nimzowitsch's textbook strategy against the Sämisch/Rubinstein doubled c-pawns: freeze the c4-pawn so White can never dissolve it, then pile attackers onto it. Playing ...b6, ...Ba6, ...Rc8, and ...Na5 focuses relentless pressure on c4, tying White's pieces to passive defense and often winning the pawn outright.",
-        setup_fen: "r1bq1rk1/p2n1ppp/1pp1pn2/3p4/2PP4/2PBPN2/P4PPP/R1BQ1RK1 b - - 0 10",
+        setup_fen: "r1bq1rk1/p1p2ppp/1pn1pn2/3p4/2PP4/2PBPN2/P4PPP/R1BQ1RK1 b - - 0 10",
         search_preset: Some(StructurePreset::NimzoDoubledCPawns),
         green_squares: &[Square::A6, Square::C4],
         gold_squares: &[Square::C3, Square::C4],
-        arrows: &[(Square::C8, Square::A6), (Square::A6, Square::C4)],
+        arrows: &[(Square::C8, Square::A6), (Square::C6, Square::A5), (Square::A5, Square::C4)],
         animated_maneuver: None,
-        animated_moves: &["Ba6"],
+        animated_moves: &["Ba6", "Qe2", "Na5"],
     },
     StructurePlan {
         family: StructureFamily::NimzoDoubledC,
@@ -1395,13 +1382,13 @@ static PLANS: &[StructurePlan] = &[
         plan_number: 2,
         title: "Fix c4 with ...c5 and double rooks on the c-file",
         summary: "When Black strikes with ...c7-c5 (and locks the center or fixes c4), White's front c4-pawn becomes stranded and backward while the c-file opens for Black's heavy pieces. Combining ...Qc7, ...Rfc8, and ...Ba6 targets c4 from every angle, neutralizing White's bishop pair by keeping the position closed and static.",
-        setup_fen: "r1bq1rk1/pp1n1ppp/4pn2/2pp4/2PP4/2PBPN2/P4PPP/R1BQ1RK1 b - - 0 10",
+        setup_fen: "r2q1rk1/pp1n1ppp/b3pn2/2pp4/2PP4/2PBPN2/P4PPP/R1BQ1RK1 b - - 0 10",
         search_preset: Some(StructurePreset::NimzoDoubledCPawns),
         green_squares: &[Square::C5, Square::C4],
         gold_squares: &[Square::C3, Square::C4],
-        arrows: &[(Square::A8, Square::C8), (Square::C5, Square::D4)],
+        arrows: &[(Square::A8, Square::C8), (Square::D8, Square::C7)],
         animated_maneuver: None,
-        animated_moves: &["Qc7"],
+        animated_moves: &["Rc8", "Qe2", "Qc7"],
     },
 ];
 
@@ -1553,6 +1540,11 @@ mod tests {
                 );
 
                 let mut candidate_positions = vec![pos.clone()];
+                assert!(
+                    !plan.animated_moves.is_empty(),
+                    "plan '{}' must use real legal animated_moves (not teleporting maneuver)",
+                    plan.title
+                );
                 if !plan.animated_moves.is_empty() {
                     assert_eq!(
                         pos.turn(),
@@ -1580,8 +1572,8 @@ mod tests {
                             );
                         }
                         cur = cur.play_unchecked(mv);
+                        candidate_positions.push(cur.clone());
                     }
-                    candidate_positions.push(cur);
                 }
 
                 if let Some(m) = plan.animated_maneuver {
@@ -1735,6 +1727,39 @@ mod tests {
                 vec![AtomPredicate::HasPiece(Square::H4, WB)],
             ]
         );
+    }
+
+    #[test]
+    fn key_plan_demonstrations_match_their_text() {
+        let stonewall_ne5 = find_plan(PlanId {
+            family: StructureFamily::Stonewall,
+            side: Color::White,
+            plan_number: 2,
+        })
+        .expect("Stonewall White Plan 2");
+        assert_eq!(
+            stonewall_ne5.animated_moves,
+            &["Ne5", "Qc7", "Ndf3", "Nxe5", "Nxe5"]
+        );
+
+        let carlsbad_c5 = find_plan(PlanId {
+            family: StructureFamily::Carlsbad,
+            side: Color::White,
+            plan_number: 4,
+        })
+        .expect("Carlsbad White Plan 4");
+        assert_eq!(
+            carlsbad_c5.animated_moves,
+            &["axb5", "cxb5", "Nb3", "Bd7", "Nc5"]
+        );
+
+        let nimzo_roller = find_plan(PlanId {
+            family: StructureFamily::NimzoDoubledC,
+            side: Color::White,
+            plan_number: 1,
+        })
+        .expect("Nimzo White Plan 1");
+        assert_eq!(nimzo_roller.animated_moves, &["f3", "Re8", "e4"]);
     }
 
     #[test]

@@ -976,16 +976,9 @@ fn players_cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(dir).join("brett").join("players");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".cache")
-                .join("brett")
-                .join("players");
-        }
-        std::env::temp_dir().join("brett-players")
+        crate::settings::cache_dir()
+            .map(|dir| dir.join("players"))
+            .unwrap_or_else(|| std::env::temp_dir().join("brett-players"))
     }
 }
 
@@ -8676,16 +8669,9 @@ pub fn prep_cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(dir).join("brett").join("prep_cache");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".cache")
-                .join("brett")
-                .join("prep_cache");
-        }
-        std::env::temp_dir().join("brett-prep-cache")
+        crate::settings::cache_dir()
+            .map(|dir| dir.join("prep_cache"))
+            .unwrap_or_else(|| std::env::temp_dir().join("brett-prep-cache"))
     }
 }
 

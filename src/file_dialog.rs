@@ -10,12 +10,23 @@ where
     W: FnOnce() + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit requires NSOpenPanel/NSSavePanel to run on the main thread.
         let result = work();
         let _ = tx.send(result);
         wake();
-    });
-    rx
+        rx
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::thread::spawn(move || {
+            let result = work();
+            let _ = tx.send(result);
+            wake();
+        });
+        rx
+    }
 }
 
 pub fn open_file_dialog_ex(

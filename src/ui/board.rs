@@ -109,12 +109,23 @@ pub enum BoardEvent {
     SwipeNext,
 }
 
+/// An engine-suggested move arrow rendered beneath user-drawn shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineArrow {
+    pub from: Square,
+    pub to: Square,
+    /// 0 = best line (PV1), 1 = second line (PV2), 2+ = third line (PV3).
+    pub rank: usize,
+}
+
 pub struct BoardState<'a> {
     pub pos: &'a Chess,
     pub orientation: Color,
     pub last_move: Option<(Square, Square)>,
     pub selected: Option<Square>,
     pub targets: &'a [Square],
+    /// Engine suggestion arrows rendered above pieces and below user-drawn shapes.
+    pub engine_arrows: &'a [EngineArrow],
     /// Coloured squares and arrows stored on the current position.
     pub shapes: &'a [Shape],
     /// Square where a secondary-button or Shift drawing drag started.
@@ -367,6 +378,10 @@ pub fn draw_with_style(
         );
     }
 
+    for arrow in st.engine_arrows.iter().rev() {
+        draw_engine_arrow(&painter, *arrow, st.orientation, rect, cell);
+    }
+
     for &shape in st.shapes {
         if matches!(shape, Shape::Arrow { .. }) {
             draw_shape(&painter, shape, st.orientation, rect, cell);
@@ -500,6 +515,69 @@ fn drawing_color(color: ShapeColor) -> Color32 {
         ShapeColor::Red => Color32::from_rgba_unmultiplied(0x88, 0x20, 0x20, 220),
         ShapeColor::Blue => Color32::from_rgba_unmultiplied(0x00, 0x30, 0x88, 220),
     }
+}
+
+fn draw_engine_arrow(
+    painter: &egui::Painter,
+    arrow: EngineArrow,
+    orientation: Color,
+    rect: Rect,
+    cell: f32,
+) {
+    if arrow.from == arrow.to {
+        return;
+    }
+    let square_rect = |sq: Square| -> Rect {
+        let (col, row) = coords(sq, orientation);
+        Rect::from_min_size(
+            pos2(
+                rect.left() + col as f32 * cell,
+                rect.top() + row as f32 * cell,
+            ),
+            Vec2::splat(cell),
+        )
+    };
+    let (color, shaft_mul, head_mul) = match arrow.rank {
+        0 => (
+            Color32::from_rgba_unmultiplied(0x4C, 0x9A, 0xFF, 190),
+            0.13,
+            0.21,
+        ),
+        1 => (
+            Color32::from_rgba_unmultiplied(0x56, 0xB6, 0xC2, 130),
+            0.095,
+            0.16,
+        ),
+        _ => (
+            Color32::from_rgba_unmultiplied(0x7E, 0xD3, 0x8A, 95),
+            0.075,
+            0.13,
+        ),
+    };
+    let raw_start = square_rect(arrow.from).center();
+    let raw_end = square_rect(arrow.to).center();
+    let delta = raw_end - raw_start;
+    let length = delta.length();
+    if length < 1.0 {
+        return;
+    }
+    let direction = delta / length;
+    let start = raw_start + direction * cell * 0.14;
+    let end = raw_end - direction * cell * 0.08;
+    let shaft_end = end - direction * cell * (head_mul * 1.35);
+    let width = cell * shaft_mul;
+    painter.line_segment([start, shaft_end], Stroke::new(width, color));
+    let perpendicular = Vec2::new(-direction.y, direction.x);
+    let head = vec![
+        end,
+        shaft_end + perpendicular * cell * head_mul,
+        shaft_end - perpendicular * cell * head_mul,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        head,
+        color,
+        Stroke::new(0.0, Color32::TRANSPARENT),
+    ));
 }
 
 fn draw_shape(painter: &egui::Painter, shape: Shape, orientation: Color, rect: Rect, cell: f32) {
@@ -725,6 +803,7 @@ mod tests {
                         last_move: None,
                         selected: None,
                         targets: &[],
+                        engine_arrows: &[],
                         shapes: &[],
                         shape_drag_from: None,
                         drag_from: None,

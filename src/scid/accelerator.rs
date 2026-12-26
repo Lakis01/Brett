@@ -56,19 +56,12 @@ impl ScidAccelerator {
         index_path.with_extension("brettacc")
     }
 
-    /// Cache path under `$XDG_CACHE_HOME/brett/scid/` so opening a database
-    /// never writes into a read-only source directory.
+    /// Cache path under the platform cache directory (`brett/scid/`) so opening
+    /// a database never writes into a read-only source directory.
     pub fn cache_path_for(index_path: &Path) -> PathBuf {
         use sha2::{Digest, Sha256};
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".cache"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
+        let base = crate::settings::cache_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("brett"));
         let canonical = fs::canonicalize(index_path).unwrap_or_else(|_| index_path.to_path_buf());
         let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
         let mut hex = String::with_capacity(16);
@@ -76,7 +69,7 @@ impl ScidAccelerator {
             use std::fmt::Write as _;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        base.join("brett").join("scid").join(format!("{hex}.brettacc"))
+        base.join("scid").join(format!("{hex}.brettacc"))
     }
 
     fn fingerprint_parts(library: &ScidLibrary) -> Result<[(SourceMeta, PathBuf); 3]> {

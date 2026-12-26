@@ -145,6 +145,10 @@ pub struct Evaluated {
     /// Score of the second-best move (MultiPV 2) from the side to move, used to
     /// measure position criticality.
     pub second_eval: Option<Score>,
+    /// Score of the third-best move (MultiPV 3) from the side to move, when available.
+    pub third_eval: Option<Score>,
+    /// Search-instability metrics recorded across depths during review.
+    pub depth_trajectory: Option<crate::clock_analysis::DepthTrajectory>,
     /// Search depth that produced this evaluation.
     pub depth: Option<u32>,
     /// True when restored directly from `analysis.db`.
@@ -261,6 +265,8 @@ pub struct MoveReview {
     pub clock_remaining_secs: Option<f64>,
     /// Share of remaining effective time budget spent on this move (`0.0..=1.0`).
     pub clock_effort: Option<f64>,
+    /// Multi-signal position complexity (`0.0..=100.0`), when engine evaluation exists.
+    pub complexity: Option<f64>,
     /// Coach-grade time management classification, when applicable.
     pub time_tag: Option<TimeManagementTag>,
     /// True when the parent evaluation came from `analysis.db`.
@@ -290,6 +296,7 @@ impl Default for MoveReview {
             move_time_secs: None,
             clock_remaining_secs: None,
             clock_effort: None,
+            complexity: None,
             time_tag: None,
             from_cache: false,
         }
@@ -345,6 +352,7 @@ pub struct ReviewState {
     last_info: Option<EngineInfo>,
     last_infos: std::collections::BTreeMap<usize, EngineInfo>,
     shallow_infos: std::collections::BTreeMap<usize, EngineInfo>,
+    pv1_depth_history: Vec<(u32, String, f64)>,
     pending_cache_writes: Vec<crate::analysis_cache::CachedAnalysis>,
     two_pass_enabled: bool,
     deepen_queue: std::collections::VecDeque<usize>,
@@ -401,6 +409,7 @@ impl ReviewState {
             last_info: None,
             last_infos: std::collections::BTreeMap::new(),
             shallow_infos: std::collections::BTreeMap::new(),
+            pv1_depth_history: Vec::new(),
             pending_cache_writes: Vec::new(),
             two_pass_enabled: false,
             deepen_queue: std::collections::VecDeque::new(),
@@ -459,12 +468,24 @@ impl ReviewState {
                         pv2.score_cp.map(Score::Cp)
                     }
                 });
+            let third_eval = cached
+                .iter()
+                .find(|entry| entry.multipv == 3 && entry.engine_family == pv1.engine_family)
+                .and_then(|pv3| {
+                    if let Some(mate) = pv3.score_mate {
+                        Some(Score::Mate(mate))
+                    } else {
+                        pv3.score_cp.map(Score::Cp)
+                    }
+                });
             self.evaluated[idx] = Some(Evaluated {
                 eval,
                 best: pv1.pv.first().cloned(),
                 white_cp: eval.map(|s| score_white_cp(s, pos.turn)),
                 pv: pv1.pv.clone(),
                 second_eval,
+                third_eval,
+                depth_trajectory: None,
                 depth: Some(pv1.depth),
                 from_cache: true,
             });
@@ -525,6 +546,8 @@ impl ReviewState {
             white_cp: eval.map(|score| score_white_cp(score, Color::White)),
             pv,
             second_eval: second_eval.map(side_to_move),
+            third_eval: None,
+            depth_trajectory: None,
             depth,
             from_cache: true,
         });
@@ -668,8 +691,9 @@ impl ReviewState {
             self.last_info = None;
             self.last_infos.clear();
             self.shallow_infos.clear();
+            self.pv1_depth_history.clear();
             self.current_pos_started = Some(Instant::now());
-            self.request = Some(engine.analyze(position.fen.clone(), 2, self.config.limit));
+            self.request = Some(engine.analyze(position.fen.clone(), 3, self.config.limit));
             return true;
         }
         if self.two_pass_enabled && !self.in_deepen_pass {
@@ -681,8 +705,9 @@ impl ReviewState {
             self.last_info = None;
             self.last_infos.clear();
             self.shallow_infos.clear();
+            self.pv1_depth_history.clear();
             self.current_pos_started = Some(Instant::now());
-            self.request = Some(engine.analyze(position.fen.clone(), 2, self.deepen_limit()));
+            self.request = Some(engine.analyze(position.fen.clone(), 3, self.deepen_limit()));
             return true;
         }
         self.current_pos_started = None;
@@ -709,6 +734,32 @@ impl ReviewState {
             }
             if info.depth <= 2 && !is_bound {
                 self.shallow_infos.insert(mpv, info.clone());
+            }
+            if mpv == 1
+                && !is_bound
+                && info.depth >= 4
+                && let Some(sc) = info.score
+                && let Some(first_mv) = info.pv.first()
+            {
+                let target_idx = if self.in_deepen_pass {
+                    self.deepen_queue.front().copied()
+                } else {
+                    Some(self.next)
+                };
+                if let Some(turn) = target_idx.and_then(|i| self.positions.get(i)).map(|p| p.turn) {
+                    let wp = WhiteScore::from_side_to_move(sc, turn).win_percent_for(turn);
+                    if self
+                        .pv1_depth_history
+                        .last()
+                        .is_some_and(|(d, _, _)| *d == info.depth)
+                    {
+                        if let Some(last) = self.pv1_depth_history.last_mut() {
+                            *last = (info.depth, first_mv.clone(), wp);
+                        }
+                    } else {
+                        self.pv1_depth_history.push((info.depth, first_mv.clone(), wp));
+                    }
+                }
             }
             self.last_infos.insert(mpv, info);
         }
@@ -750,8 +801,10 @@ impl ReviewState {
             .or_else(|| self.last_info.take())
             .unwrap_or_default();
         let pv2_info = self.last_infos.remove(&2);
+        let pv3_info = self.last_infos.remove(&3);
         let shallow_pv1 = self.shallow_infos.remove(&1);
         let shallow_pv2 = self.shallow_infos.remove(&2);
+        let depth_hist = std::mem::take(&mut self.pv1_depth_history);
         self.last_info = None;
         self.last_infos.clear();
         self.shallow_infos.clear();
@@ -826,12 +879,35 @@ impl ReviewState {
             }
         }
 
+        let depth_trajectory = (!depth_hist.is_empty()).then(|| {
+            let mut flips = 0u32;
+            for w in depth_hist.windows(2) {
+                if w[0].1 != w[1].1 {
+                    flips += 1;
+                }
+            }
+            let wps: Vec<f64> = depth_hist.iter().map(|(_, _, wp)| *wp).collect();
+            let eval_win_stddev = std_dev(&wps);
+            let shallow_best_matches_final = depth_hist
+                .first()
+                .zip(best_uci.as_ref())
+                .is_some_and(|((_, sm, _), final_b)| sm == final_b);
+            crate::clock_analysis::DepthTrajectory {
+                best_move_flips: flips,
+                eval_win_stddev,
+                shallow_best_matches_final,
+                shallow_obvious: self.positions[target_idx].shallow_obvious,
+            }
+        });
+
         self.evaluated[target_idx] = Some(Evaluated {
             eval: pv1_info.score,
             best: best_uci,
             white_cp: pv1_info.score.map(|score| score_white_cp(score, pos_turn)),
             pv,
             second_eval: pv2_info.and_then(|i| i.score),
+            third_eval: pv3_info.and_then(|i| i.score),
+            depth_trajectory,
             depth: (pv1_info.depth > 0).then_some(pv1_info.depth),
             from_cache: false,
         });
@@ -983,6 +1059,18 @@ impl ReviewState {
                 trouble_threshold,
             );
 
+            let is_trivial_recapture = prev_was_capture
+                && cozy_mv.is_some_and(|m| prev_to == Some(m.to));
+            let complexity = Some(crate::clock_analysis::compute_position_complexity(
+                &prev_node_ref.pos,
+                before.eval,
+                before.second_eval,
+                before.third_eval,
+                before.depth_trajectory.as_ref(),
+                legal,
+                is_trivial_recapture,
+            ));
+
             out.push(MoveReview {
                 node,
                 number: ply.number,
@@ -1004,6 +1092,7 @@ impl ReviewState {
                 move_time_secs,
                 clock_remaining_secs,
                 clock_effort,
+                complexity,
                 time_tag,
                 from_cache: before.from_cache,
             });
@@ -2542,6 +2631,8 @@ mod tests {
             review.evaluated[i] = Some(Evaluated {
                 eval: Some(Score::Cp(35)),
                 second_eval: Some(Score::Cp(-250)),
+                third_eval: None,
+                depth_trajectory: None,
                 best: Some("e2e4".to_string()),
                 pv: vec!["e2e4".to_string(), "e7e5".to_string()],
                 white_cp: Some(35.0),
@@ -2657,6 +2748,8 @@ mod tests {
             review.evaluated[i] = Some(Evaluated {
                 eval: Some(Score::Cp(20)),
                 second_eval: Some(Score::Cp(-800)),
+                third_eval: None,
+                depth_trajectory: None,
                 best: best.clone(),
                 pv: best.into_iter().collect(),
                 white_cp: Some(20.0),
@@ -2707,6 +2800,8 @@ mod tests {
             review.evaluated[i] = Some(Evaluated {
                 eval: Some(Score::Cp(800)),
                 second_eval: Some(Score::Cp(0)),
+                third_eval: None,
+                depth_trajectory: None,
                 best: best.clone(),
                 pv: best.into_iter().collect(),
                 white_cp: Some(800.0),
@@ -2790,6 +2885,8 @@ mod tests {
         review.evaluated[1] = Some(Evaluated {
             eval: Some(Score::Cp(-120)),
             second_eval: None,
+            third_eval: None,
+            depth_trajectory: None,
             best: Some("d7c6".to_string()),
             pv: vec!["d7c6".to_string()],
             white_cp: Some(120.0),
@@ -2835,6 +2932,8 @@ mod tests {
             review.evaluated[i] = Some(Evaluated {
                 eval: Some(Score::Cp(110)),
                 second_eval: Some(Score::Cp(-150)),
+                third_eval: None,
+                depth_trajectory: None,
                 best: best.clone(),
                 pv: best.into_iter().collect(),
                 white_cp: Some(110.0),
@@ -2895,6 +2994,8 @@ mod tests {
         review.evaluated[0] = Some(Evaluated {
             eval: Some(Score::Cp(90)),
             second_eval: Some(Score::Cp(-140)),
+            third_eval: None,
+            depth_trajectory: None,
             best: Some("d3d4".to_string()),
             pv: vec!["d3d4".to_string()],
             white_cp: Some(90.0),
@@ -2904,6 +3005,8 @@ mod tests {
         review.evaluated[1] = Some(Evaluated {
             eval: Some(Score::Cp(-90)),
             second_eval: None,
+            third_eval: None,
+            depth_trajectory: None,
             best: Some("e8e4".to_string()),
             pv: vec!["e8e4".to_string()],
             white_cp: Some(90.0),

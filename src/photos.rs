@@ -351,15 +351,7 @@ pub fn custom_dir() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".config"))
-            })?;
-        Some(base.join("brett").join("portraits"))
+        crate::settings::config_dir().map(|dir| dir.join("portraits"))
     }
 }
 
@@ -514,9 +506,7 @@ fn store_custom_to_path(source: &Path, target: &Path) -> Result<PathBuf> {
 }
 
 fn home_path(relative: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(relative))
+    crate::settings::home_dir().map(|home| home.join(relative))
 }
 
 #[cfg(test)]

@@ -64,6 +64,10 @@ pub struct Summary {
     /// FIDE title history from Wikidata `P2962`, with award years when the
     /// source supplies them (`P580`, then `P585`).
     pub title_history: Vec<TitleAward>,
+    /// Twitch channel URL from Wikidata `P5797`, when available.
+    pub twitch_url: Option<String>,
+    /// YouTube channel URL from Wikidata `P11245` / `P2397`, when available.
+    pub youtube_url: Option<String>,
 }
 
 /// A federation or country associated with a player during a period.
@@ -525,6 +529,8 @@ impl Summary {
                 "title": award.title.short(),
                 "year": award.year,
             })).collect::<Vec<_>>(),
+            "twitch_url": self.twitch_url,
+            "youtube_url": self.youtube_url,
         })
     }
 
@@ -691,6 +697,18 @@ impl Summary {
             }
         }
         sort_title_history(&mut title_history);
+        let twitch_url = value
+            .get("twitch_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+            .map(str::to_string);
+        let youtube_url = value
+            .get("youtube_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+            .map(str::to_string);
         Some(Self {
             title: title.to_string(),
             description,
@@ -708,6 +726,8 @@ impl Summary {
             fide_rapid,
             fide_blitz,
             title_history,
+            twitch_url,
+            youtube_url,
         })
     }
 }
@@ -1526,6 +1546,8 @@ pub(crate) struct WikidataFields {
     pub latest_elo: Option<u16>,
     pub latest_elo_date: Option<u32>,
     pub title_history: Vec<TitleAward>,
+    pub twitch_url: Option<String>,
+    pub youtube_url: Option<String>,
 }
 
 /// Map the Wikidata items used by `P2962` (title of chess person) onto the
@@ -1711,6 +1733,59 @@ pub(crate) fn parse_wikidata_value(value: &Value) -> WikidataFields {
             fields.country_periods.push(period);
         }
     }
+    // P5797 → Twitch username.
+    if let Some(snatched) = claims.get("P5797").and_then(Value::as_array) {
+        for claim in snatched {
+            if claim_rank(claim) == "deprecated" {
+                continue;
+            }
+            if let Some(handle) = claim_string_value(claim) {
+                let h = handle.trim().trim_start_matches('@');
+                if !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    fields.twitch_url = Some(format!("https://www.twitch.tv/{h}"));
+                    break;
+                }
+            }
+        }
+    }
+    // P11245 → YouTube handle; fallback to P2397 → YouTube channel ID.
+    if let Some(snatched) = claims.get("P11245").and_then(Value::as_array) {
+        for claim in snatched {
+            if claim_rank(claim) == "deprecated" {
+                continue;
+            }
+            if let Some(handle) = claim_string_value(claim) {
+                let h = handle.trim().trim_start_matches('@');
+                if !h.is_empty()
+                    && h.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    fields.youtube_url = Some(format!("https://www.youtube.com/@{h}"));
+                    break;
+                }
+            }
+        }
+    }
+    if fields.youtube_url.is_none()
+        && let Some(snatched) = claims.get("P2397").and_then(Value::as_array)
+    {
+        for claim in snatched {
+            if claim_rank(claim) == "deprecated" {
+                continue;
+            }
+            if let Some(chan_id) = claim_string_value(claim) {
+                let cid = chan_id.trim();
+                if !cid.is_empty()
+                    && cid
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                {
+                    fields.youtube_url = Some(format!("https://www.youtube.com/channel/{cid}"));
+                    break;
+                }
+            }
+        }
+    }
     fields.countries = country_codes_in_order(&fields.country_periods);
     fields
 }
@@ -1808,6 +1883,222 @@ pub(crate) fn apply_wikidata_value(summary: &mut Summary, value: &Value) {
         summary.latest_elo = Some(latest_elo);
         summary.latest_elo_date = fields.latest_elo_date;
     }
+    if fields.twitch_url.is_some() {
+        summary.twitch_url = fields.twitch_url;
+    }
+    if fields.youtube_url.is_some() {
+        summary.youtube_url = fields.youtube_url;
+    }
+}
+
+/// Curated directory of well-known chess streamers' verified Twitch and YouTube
+/// URLs. Matches normalized `player_key` so `"Carlsen, Magnus"` and
+/// `"Magnus Carlsen"` resolve identically.
+#[must_use]
+pub fn known_streamer_links(player_name: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let Some(key) = crate::players::player_key(player_name) else {
+        return (None, None);
+    };
+    const STREAMERS: &[(&str, Option<&str>, Option<&str>)] = &[
+        (
+            "carlsen magnus",
+            Some("https://www.twitch.tv/maskenissen"),
+            Some("https://www.youtube.com/@MagnusCarlsen"),
+        ),
+        (
+            "nakamura hikaru",
+            Some("https://www.twitch.tv/gmhikaru"),
+            Some("https://www.youtube.com/@GMHikaru"),
+        ),
+        (
+            "rozman levy",
+            Some("https://www.twitch.tv/gothamchess"),
+            Some("https://www.youtube.com/@GothamChess"),
+        ),
+        (
+            "naroditsky daniel",
+            Some("https://www.twitch.tv/gmnaroditsky"),
+            Some("https://www.youtube.com/@DanielNaroditskyGM"),
+        ),
+        (
+            "rosen eric",
+            Some("https://www.twitch.tv/imrosen"),
+            Some("https://www.youtube.com/@EricRosen"),
+        ),
+        (
+            "hansen eric",
+            Some("https://www.twitch.tv/chessbrah"),
+            Some("https://www.youtube.com/@chessbrah"),
+        ),
+        (
+            "hambleton aman",
+            Some("https://www.twitch.tv/chessbrah"),
+            Some("https://www.youtube.com/@chessbrah"),
+        ),
+        (
+            "botez alexandra",
+            Some("https://www.twitch.tv/botezlive"),
+            Some("https://www.youtube.com/@BotezLive"),
+        ),
+        (
+            "botez andrea",
+            Some("https://www.twitch.tv/botezlive"),
+            Some("https://www.youtube.com/@BotezLive"),
+        ),
+        (
+            "cramling anna",
+            Some("https://www.twitch.tv/annacramling"),
+            Some("https://www.youtube.com/@AnnaCramling"),
+        ),
+        (
+            "finegold benjamin",
+            Some("https://www.twitch.tv/gmbenjaminfinegold"),
+            Some("https://www.youtube.com/@GMBenjaminFinegold"),
+        ),
+        (
+            "hess robert",
+            Some("https://www.twitch.tv/gmhess"),
+            Some("https://www.youtube.com/@GMHess"),
+        ),
+        (
+            "bartholomew john",
+            Some("https://www.twitch.tv/johnbartholomew"),
+            Some("https://www.youtube.com/@JohnBartholomewChess"),
+        ),
+        (
+            "giri anish",
+            Some("https://www.twitch.tv/anishgiri"),
+            Some("https://www.youtube.com/@AnishGiriOfficial"),
+        ),
+        (
+            "caruana fabiano",
+            None,
+            Some("https://www.youtube.com/@CSQPod"),
+        ),
+        (
+            "chirila ioan cristian",
+            None,
+            Some("https://www.youtube.com/@CSQPod"),
+        ),
+        (
+            "belenkaya dina",
+            Some("https://www.twitch.tv/dinabelenkaya"),
+            Some("https://www.youtube.com/@DinaBelenkaya"),
+        ),
+        (
+            "zhou qiyu",
+            Some("https://www.twitch.tv/akanemsko"),
+            Some("https://www.youtube.com/@Nemo"),
+        ),
+        (
+            "rudolf anna",
+            Some("https://www.twitch.tv/anna_chess"),
+            Some("https://www.youtube.com/@AnnaRudolfChess"),
+        ),
+        (
+            "williams simon",
+            Some("https://www.twitch.tv/gingergm"),
+            Some("https://www.youtube.com/@GingerGM"),
+        ),
+        (
+            "gujrathi vidit",
+            Some("https://www.twitch.tv/viditchess"),
+            Some("https://www.youtube.com/@ViditGujrathi"),
+        ),
+        (
+            "king daniel",
+            None,
+            Some("https://www.youtube.com/@PowerPlayChess"),
+        ),
+        (
+            "kraai jesse",
+            Some("https://www.twitch.tv/chessdojo"),
+            Some("https://www.youtube.com/@ChessDojo"),
+        ),
+        (
+            "kavutskiy kostya",
+            Some("https://www.twitch.tv/chessdojo"),
+            Some("https://www.youtube.com/@ChessDojo"),
+        ),
+        (
+            "pruess david",
+            Some("https://www.twitch.tv/chessdojo"),
+            Some("https://www.youtube.com/@ChessDojo"),
+        ),
+        (
+            "toth andras",
+            None,
+            Some("https://www.youtube.com/@ChessCoachAndras"),
+        ),
+        (
+            "tang andrew",
+            Some("https://www.twitch.tv/penguingm1"),
+            Some("https://www.youtube.com/@penguingm1"),
+        ),
+        (
+            "niemann hans moke",
+            Some("https://www.twitch.tv/gmhansn"),
+            Some("https://www.youtube.com/@HansNiemann"),
+        ),
+        (
+            "bok benjamin",
+            Some("https://www.twitch.tv/gmbenjaminbok"),
+            Some("https://www.youtube.com/@GMBenjaminBok"),
+        ),
+        (
+            "bortnyk oleksandr",
+            Some("https://www.twitch.tv/bortnyk_chess"),
+            None,
+        ),
+        (
+            "souleidis georgios",
+            Some("https://www.twitch.tv/thebiggreek"),
+            Some("https://www.youtube.com/@TheBigGreek"),
+        ),
+        (
+            "huschenbeth niclas",
+            None,
+            Some("https://www.youtube.com/@GMHuschenbeth"),
+        ),
+        (
+            "hammer jon ludvig",
+            Some("https://www.twitch.tv/gmjlh"),
+            Some("https://www.youtube.com/@gmjlh"),
+        ),
+        (
+            "banzea alex",
+            Some("https://www.twitch.tv/alexbanzea"),
+            Some("https://www.youtube.com/@AlexBanzea"),
+        ),
+        (
+            "mekhitarian krikor",
+            Some("https://www.twitch.tv/gmkrikor"),
+            Some("https://www.youtube.com/@GMKrikor"),
+        ),
+        (
+            "supi luis paulo",
+            Some("https://www.twitch.tv/gmsupi"),
+            None,
+        ),
+        (
+            "bordi kevin",
+            Some("https://www.twitch.tv/blitzstream"),
+            Some("https://www.youtube.com/@BlitzStream"),
+        ),
+        (
+            "song julien",
+            None,
+            Some("https://www.youtube.com/@JulienSong"),
+        ),
+    ];
+    for &(name_key, tw, yt) in STREAMERS {
+        if let Some(target_key) = crate::players::player_key(name_key)
+            && target_key == key
+        {
+            return (tw, yt);
+        }
+    }
+    (None, None)
 }
 
 /// Extract a peak/highest rating claim from lead text
@@ -3024,15 +3315,7 @@ fn cache_path() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-            return Some(PathBuf::from(dir).join("brett").join("wikipedia.json"));
-        }
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".cache")
-                .join("brett")
-                .join("wikipedia.json")
-        })
+        crate::settings::cache_dir().map(|dir| dir.join("wikipedia.json"))
     }
 }
 
@@ -3157,6 +3440,8 @@ mod tests {
             fide_rapid: None,
             fide_blitz: None,
             title_history: title_awards_from_texts(description, extract),
+            twitch_url: None,
+            youtube_url: None,
         }
     }
 

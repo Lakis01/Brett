@@ -13,6 +13,7 @@ pub mod cbh;
 pub mod cbv;
 pub mod champions;
 pub mod chess;
+pub mod clock_analysis;
 pub mod cloud;
 pub mod country;
 pub mod crosstable;

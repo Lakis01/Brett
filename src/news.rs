@@ -16,7 +16,6 @@ const MAX_ITEMS_PER_FEED: usize = 8;
 pub const DEFAULT_FEEDS: &[(&str, &str)] = &[
     ("Lichess Blog", "https://lichess.org/blog.atom"),
     ("FIDE News", "https://www.fide.com/feed/"),
-    ("ChessBase", "https://en.chessbase.com/feed"),
     ("TWIC", "https://theweekinchess.com/twic-rss-feeds"),
 ];
 
@@ -446,16 +445,16 @@ mod tests {
         <rss version="2.0"><channel><title>Test</title>
         <item>
           <title><![CDATA[Carlsen &amp; Gukesh Lead &#8212; Round 5]]></title>
-          <link>https://en.chessbase.com/post/carlsen-gukesh</link>
+          <link>https://example.org/post/carlsen-gukesh</link>
           <pubDate>Thu, 24 Dec 2026 14:30:00 +0000</pubDate>
           <description><![CDATA[<p>A dramatic round with <b>sharp</b> tactics.</p>]]></description>
         </item>
         </channel></rss>"#;
-        let items = parse_feed("ChessBase", xml);
+        let items = parse_feed("Example Chess News", xml);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].source, "ChessBase");
+        assert_eq!(items[0].source, "Example Chess News");
         assert_eq!(items[0].title, "Carlsen & Gukesh Lead — Round 5");
-        assert_eq!(items[0].url, "https://en.chessbase.com/post/carlsen-gukesh");
+        assert_eq!(items[0].url, "https://example.org/post/carlsen-gukesh");
         assert_eq!(items[0].published.as_deref(), Some("2026-12-24"));
         assert_eq!(
             items[0].summary.as_deref(),

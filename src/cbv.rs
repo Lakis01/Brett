@@ -151,13 +151,9 @@ pub fn cache_root() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(dir).join("brett").join("cbv");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".cache").join("brett").join("cbv");
-        }
-        std::env::temp_dir().join("brett-cbv")
+        crate::settings::cache_dir()
+            .map(|dir| dir.join("cbv"))
+            .unwrap_or_else(|| std::env::temp_dir().join("brett-cbv"))
     }
 }
 

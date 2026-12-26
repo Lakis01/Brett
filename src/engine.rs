@@ -23,9 +23,68 @@ const MAX_MULTIPV: usize = 8;
 
 /// Default Stockfish location, overridable with `BRETT_ENGINE`.
 pub fn default_engine_path() -> PathBuf {
-    std::env::var_os("BRETT_ENGINE")
+    if let Some(env_path) = std::env::var_os("BRETT_ENGINE")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/stockfish"))
+    {
+        return env_path;
+    }
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "stockfish.exe"
+    } else {
+        "stockfish"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(bin_name));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/stockfish"));
+        candidates.push(PathBuf::from("/usr/local/bin/stockfish"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            candidates.push(local.join("Stockfish").join("stockfish.exe"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/bin/stockfish"));
+        candidates.push(PathBuf::from("/usr/local/bin/stockfish"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    for cand in &candidates {
+        if cand.is_file() {
+            return cand.clone();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/opt/homebrew/bin/stockfish")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from("stockfish.exe")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        PathBuf::from("/usr/bin/stockfish")
+    }
 }
 
 /// Common UCI engine resources applied when the engine advertises the options.
@@ -154,10 +213,16 @@ impl EngineHandle {
     /// Spawn an engine and begin the UCI handshake asynchronously.
     pub fn spawn_with_options(path: impl Into<PathBuf>, options: EngineOptions) -> Result<Self> {
         let path = path.into();
-        let mut child = ProcessCommand::new(&path)
-            .stdin(Stdio::piped())
+        let mut cmd = ProcessCommand::new(&path);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("starting UCI engine {}", path.display()))?;
         let stdin = child.stdin.take().context("engine has no stdin pipe")?;
@@ -588,7 +653,9 @@ fn parse_u64(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -624,6 +691,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn fake_engine_handshake_and_search() {
         let dir = std::env::temp_dir().join(format!(

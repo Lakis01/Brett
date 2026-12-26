@@ -743,19 +743,9 @@ pub fn twic_cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        {
-            return dir.join("brett").join("twic_cache");
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        {
-            return home.join(".cache").join("brett").join("twic_cache");
-        }
-        std::env::temp_dir().join("brett").join("twic_cache")
+        crate::settings::cache_dir()
+            .map(|dir| dir.join("twic_cache"))
+            .unwrap_or_else(|| std::env::temp_dir().join("brett").join("twic_cache"))
     }
 }
 
