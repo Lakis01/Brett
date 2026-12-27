@@ -222,6 +222,7 @@ struct ReviewPosition {
     fen: String,
     turn: Color,
     pos_hash: u64,
+    legal_moves: usize,
     shallow_obvious: bool,
 }
 
@@ -361,6 +362,7 @@ pub struct ReviewState {
     ema_secs_per_pos: Option<f64>,
     current_pos_started: Option<Instant>,
     deepen_total: usize,
+    clock_focus_side: Option<Color>,
 }
 
 impl ReviewState {
@@ -390,6 +392,7 @@ impl ReviewState {
                     fen: Fen::from_position(position, EnPassantMode::Legal).to_string(),
                     turn: position.turn(),
                     pos_hash: position.position_hash(),
+                    legal_moves: position.legal_moves().len(),
                     shallow_obvious: false,
                 }
             })
@@ -418,6 +421,24 @@ impl ReviewState {
             ema_secs_per_pos: None,
             current_pos_started: None,
             deepen_total: 0,
+            clock_focus_side: None,
+        }
+    }
+
+    /// Focus MultiPV 3 on `side`'s turns while using MultiPV 2 on opponent turns
+    /// (preserving `eval` + `second_eval` criticality for peer metrics while
+    /// cutting opponent-ply search cost).
+    pub fn set_clock_focus_side(&mut self, side: Color) {
+        self.clock_focus_side = Some(side);
+    }
+
+    fn multipv_for(&self, position: &ReviewPosition) -> usize {
+        if position.legal_moves <= 1 {
+            return 1;
+        }
+        match self.clock_focus_side {
+            Some(subject) if position.turn != subject => 2,
+            _ => 3,
         }
     }
 
@@ -688,12 +709,13 @@ impl ReviewState {
         }
         if self.next < self.positions.len() {
             let position = &self.positions[self.next];
+            let multipv = self.multipv_for(position);
             self.last_info = None;
             self.last_infos.clear();
             self.shallow_infos.clear();
             self.pv1_depth_history.clear();
             self.current_pos_started = Some(Instant::now());
-            self.request = Some(engine.analyze(position.fen.clone(), 3, self.config.limit));
+            self.request = Some(engine.analyze(position.fen.clone(), multipv, self.config.limit));
             return true;
         }
         if self.two_pass_enabled && !self.in_deepen_pass {
@@ -702,12 +724,13 @@ impl ReviewState {
         }
         if let Some(&target_idx) = self.deepen_queue.front() {
             let position = &self.positions[target_idx];
+            let multipv = self.multipv_for(position);
             self.last_info = None;
             self.last_infos.clear();
             self.shallow_infos.clear();
             self.pv1_depth_history.clear();
             self.current_pos_started = Some(Instant::now());
-            self.request = Some(engine.analyze(position.fen.clone(), 3, self.deepen_limit()));
+            self.request = Some(engine.analyze(position.fen.clone(), multipv, self.deepen_limit()));
             return true;
         }
         self.current_pos_started = None;

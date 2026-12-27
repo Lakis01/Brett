@@ -94,7 +94,10 @@ pub fn save_file_dialog(
             && let Some(filename) = filename.to_str() {
                 fd = fd.set_file_name(filename);
             }
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.is_dir()
+        {
             fd = fd.set_directory(parent);
         }
     }

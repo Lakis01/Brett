@@ -2008,7 +2008,7 @@ enum ClockAnalysisWorkerMsg {
         cache_hits: usize,
         eta_secs: Option<f64>,
     },
-    Finished(crate::clock_analysis::ClockAnalysisReport),
+    Finished(crate::clock_analysis::ClockAnalysisReport, Option<f64>),
     Failed(String),
 }
 
@@ -2016,23 +2016,34 @@ fn clock_analysis_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("brett-clock-analysis-viewport")
 }
 
-fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoint]) {
+fn format_duration_range(min_s: f64, max_s: f64) -> String {
+    let lo = crate::clock_analysis::format_spent_duration(min_s.max(1.0));
+    let hi = crate::clock_analysis::format_spent_duration(max_s.max(min_s).max(1.0));
+    if lo == hi {
+        format!("~{lo}")
+    } else {
+        format!("~{lo} – {hi}")
+    }
+}
+
+fn draw_clock_curve_canvas(ui: &mut Ui, report: &crate::clock_analysis::ClockAnalysisReport) {
+    let curve = &report.curve;
     let max_move = curve
         .iter()
         .map(|cp| cp.move_number)
         .max()
         .unwrap_or(40)
         .max(40);
-    let width = ui.available_width().max(280.0);
-    let height = 195.0;
+    let width = ui.available_width().max(300.0);
+    let height = 228.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, Color32::from_rgb(0x16, 0x18, 0x1C));
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
 
-    let pad_l = 38.0;
+    let pad_l = 40.0;
     let pad_r = 16.0;
-    let pad_t = 16.0;
+    let pad_t = 36.0; // Leaves dedicated 20px top legend bar above plot
     let pad_b = 30.0;
     let plot = Rect::from_min_max(
         pos2(rect.left() + pad_l, rect.top() + pad_t),
@@ -2041,44 +2052,111 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
     let x_for = |mv: f32| plot.left() + (mv / max_move as f32).clamp(0.0, 1.0) * plot.width();
     let y_for = |pct: f32| plot.bottom() - (pct / 100.0).clamp(0.0, 1.0) * plot.height();
 
-    // Subtle vertical phase bands (Opening 0-10, Middlegame 11-30, Late MG 31-40, Endgame 41+)
-    let opening_rect = Rect::from_min_max(plot.min, pos2(x_for(10.0), plot.bottom()));
+    let prep_end = report
+        .prep_exit_move
+        .map(|(m, _)| m)
+        .unwrap_or(10)
+        .clamp(4, max_move.saturating_sub(6));
+    let eg_start = report
+        .endgame_start_move
+        .unwrap_or(35)
+        .max(prep_end.saturating_add(4))
+        .min(max_move.saturating_sub(2));
+    let has_prep_data = report.prep_exit_move.is_some();
+
+    let x0 = x_for(0.0);
+    let x_prep = x_for(prep_end as f32);
+    let x_eg = x_for(eg_start as f32);
+    let x_end = x_for(max_move as f32);
+
+    // 3 visually distinct shaded phase bands: Avg Prep, Middlegame, Avg Endgame
     painter.rect_filled(
-        opening_rect,
+        Rect::from_min_max(pos2(x0, plot.top()), pos2(x_prep, plot.bottom())),
         0.0,
-        Color32::from_rgba_unmultiplied(0x5E, 0x81, 0xAC, 14),
+        Color32::from_rgba_unmultiplied(0x4C, 0x9A, 0xFF, 24),
     );
-    let endgame_rect =
-        Rect::from_min_max(pos2(x_for(30.0), plot.top()), pos2(x_for(40.0), plot.bottom()));
     painter.rect_filled(
-        endgame_rect,
+        Rect::from_min_max(pos2(x_prep, plot.top()), pos2(x_eg, plot.bottom())),
         0.0,
-        Color32::from_rgba_unmultiplied(0xD0, 0x87, 0x70, 12),
+        Color32::from_rgba_unmultiplied(0x56, 0xB6, 0xC2, 11),
     );
-    if max_move > 40 {
-        let x40 = x_for(40.0);
-        let post40_rect = Rect::from_min_max(pos2(x40, plot.top()), plot.max);
-        painter.rect_filled(
-            post40_rect,
-            0.0,
-            Color32::from_rgba_unmultiplied(0xEB, 0xCB, 0x8B, 14),
-        );
-        // Subtle dashed divider at Move 40
+    painter.rect_filled(
+        Rect::from_min_max(pos2(x_eg, plot.top()), pos2(x_end, plot.bottom())),
+        0.0,
+        Color32::from_rgba_unmultiplied(0xD0, 0x87, 0x70, 22),
+    );
+
+    // Vertical dashed phase dividers
+    for (dx, col) in [
+        (x_prep, Color32::from_rgba_unmultiplied(0x4C, 0x9A, 0xFF, 130)),
+        (x_eg, Color32::from_rgba_unmultiplied(0xD0, 0x87, 0x70, 135)),
+    ] {
         let mut y = plot.top();
         while y < plot.bottom() {
             let y2 = (y + 4.0).min(plot.bottom());
-            painter.line_segment(
-                [pos2(x40, y), pos2(x40, y2)],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 130)),
-            );
+            painter.line_segment([pos2(dx, y), pos2(dx, y2)], Stroke::new(1.0, col));
             y += 8.0;
         }
+    }
+
+    // Crisp top phase headers inside plot (auto short fallback if narrow)
+    let prep_w = x_prep - x0;
+    let prep_lbl = if prep_w >= 86.0 {
+        if has_prep_data {
+            format!("Avg Prep (0–{prep_end})")
+        } else {
+            format!("Opening (0–{prep_end})")
+        }
+    } else {
+        "Prep".to_string()
+    };
+    let mg_w = x_eg - x_prep;
+    let mg_lbl = if mg_w >= 78.0 { "Middlegame" } else { "MG" };
+    let eg_w = x_end - x_eg;
+    let eg_lbl = if eg_w >= 92.0 {
+        format!("Avg Endgame ({eg_start}+)")
+    } else {
+        "Endgame".to_string()
+    };
+    painter.text(
+        pos2((x0 + x_prep) * 0.5, plot.top() + 4.0),
+        Align2::CENTER_TOP,
+        prep_lbl,
+        FontId::proportional(9.5),
+        Color32::from_rgb(0x7A, 0xB3, 0xFF),
+    );
+    painter.text(
+        pos2((x_prep + x_eg) * 0.5, plot.top() + 4.0),
+        Align2::CENTER_TOP,
+        mg_lbl,
+        FontId::proportional(9.5),
+        Color32::from_rgb(0x6B, 0xC6, 0xCF),
+    );
+    painter.text(
+        pos2((x_eg + x_end) * 0.5, plot.top() + 4.0),
+        Align2::CENTER_TOP,
+        eg_lbl,
+        FontId::proportional(9.5),
+        Color32::from_rgb(0xE0, 0xA0, 0x89),
+    );
+
+    if max_move > 40 {
+        let x40 = x_for(40.0);
+        let mut y = plot.top();
+        while y < plot.bottom() {
+            let y2 = (y + 3.0).min(plot.bottom());
+            painter.line_segment(
+                [pos2(x40, y), pos2(x40, y2)],
+                Stroke::new(0.9, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 95)),
+            );
+            y += 7.0;
+        }
         painter.text(
-            pos2(x40 + 4.0, plot.top() + 3.0),
-            Align2::LEFT_TOP,
-            "Endgame (41+)",
-            FontId::proportional(9.5),
-            Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 180),
+            pos2(x40 - 3.0, plot.bottom() - 3.0),
+            Align2::RIGHT_BOTTOM,
+            "TC 40",
+            FontId::monospace(8.5),
+            Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 175),
         );
     }
 
@@ -2098,7 +2176,7 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
         );
     }
 
-    // X-axis numeric labels starting at 0 (no "m25" shorthand that looks like mate!)
+    // X-axis numeric labels starting at 0
     let mut mv = 0u32;
     while mv <= max_move {
         let x = x_for(mv as f32);
@@ -2130,7 +2208,7 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
         if let Some(p0) = prev
             && mv % 2 == 1
         {
-            painter.line_segment([p0, p], Stroke::new(1.8, ideal_col));
+            painter.line_segment([p0, p], Stroke::new(1.7, ideal_col));
         }
         prev = Some(p);
     }
@@ -2143,9 +2221,39 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
             let x2 = (x + 3.0).min(end_x);
             painter.line_segment(
                 [pos2(x, p40_y), pos2(x2, p40_y)],
-                Stroke::new(1.2, ideal_col.gamma_multiply(0.55)),
+                Stroke::new(1.2, ideal_col.gamma_multiply(0.5)),
             );
             x += 7.0;
+        }
+    }
+
+    // Peer mean curve (dashed teal)
+    let peer_col = Color32::from_rgb(0x6B, 0xB3, 0xA7);
+    let peer_curve = report
+        .peer_comparison
+        .as_ref()
+        .map(|pc| pc.peer_curve.as_slice())
+        .unwrap_or(&[]);
+    if peer_curve.len() >= 2 {
+        let pts: Vec<egui::Pos2> = peer_curve
+            .iter()
+            .map(|&(pmv, ppct)| pos2(x_for(pmv as f32), y_for(ppct as f32)))
+            .collect();
+        for pair in pts.windows(2) {
+            let seg = pair[1] - pair[0];
+            let len = seg.length();
+            if len > 0.5 {
+                let dir = seg / len;
+                let mut d = 0.0f32;
+                while d < len {
+                    let d2 = (d + 5.0).min(len);
+                    painter.line_segment(
+                        [pair[0] + dir * d, pair[0] + dir * d2],
+                        Stroke::new(1.7, peer_col),
+                    );
+                    d += 9.0;
+                }
+            }
         }
     }
 
@@ -2158,36 +2266,68 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
         })
         .collect();
     for pair in actual_pts.windows(2) {
-        painter.line_segment([pair[0].0, pair[1].0], Stroke::new(2.2, GOLD));
+        painter.line_segment([pair[0].0, pair[1].0], Stroke::new(2.4, GOLD));
     }
     for (pt, _) in &actual_pts {
         painter.circle_filled(*pt, 3.0, GOLD);
     }
 
-    // Tiny legend (top-right inside plot)
-    let leg_x = plot.right() - 165.0;
-    let leg_y = plot.top() + 7.0;
-    painter.line_segment(
-        [pos2(leg_x, leg_y), pos2(leg_x + 14.0, leg_y)],
-        Stroke::new(2.0, ideal_col),
-    );
+    // Dedicated top legend bar above plot (never collides with phase headers)
+    let leg_y = rect.top() + 17.0;
+    let mut lx = rect.left() + pad_l;
     painter.text(
-        pos2(leg_x + 18.0, leg_y),
+        pos2(lx, leg_y),
+        Align2::LEFT_CENTER,
+        "Remaining Clock %",
+        FontId::proportional(10.0),
+        Color32::from_rgb(0x9A, 0xA3, 0xB2),
+    );
+    lx = plot.right();
+    // Actual
+    lx -= 40.0;
+    painter.text(
+        pos2(lx + 16.0, leg_y),
+        Align2::LEFT_CENTER,
+        "Actual",
+        FontId::proportional(10.0),
+        GOLD,
+    );
+    painter.line_segment([pos2(lx, leg_y), pos2(lx + 12.0, leg_y)], Stroke::new(2.2, GOLD));
+    // Peers
+    if peer_curve.len() >= 2 {
+        lx -= 64.0;
+        painter.text(
+            pos2(lx + 16.0, leg_y),
+            Align2::LEFT_CENTER,
+            "Peers",
+            FontId::proportional(10.0),
+            peer_col,
+        );
+        painter.line_segment(
+            [pos2(lx, leg_y), pos2(lx + 5.0, leg_y)],
+            Stroke::new(1.8, peer_col),
+        );
+        painter.line_segment(
+            [pos2(lx + 7.5, leg_y), pos2(lx + 12.5, leg_y)],
+            Stroke::new(1.8, peer_col),
+        );
+    }
+    // Optimal
+    lx -= 72.0;
+    painter.text(
+        pos2(lx + 16.0, leg_y),
         Align2::LEFT_CENTER,
         "Optimal",
         FontId::proportional(10.0),
         ideal_col,
     );
     painter.line_segment(
-        [pos2(leg_x + 76.0, leg_y), pos2(leg_x + 90.0, leg_y)],
-        Stroke::new(2.2, GOLD),
+        [pos2(lx, leg_y), pos2(lx + 5.0, leg_y)],
+        Stroke::new(1.8, ideal_col),
     );
-    painter.text(
-        pos2(leg_x + 94.0, leg_y),
-        Align2::LEFT_CENTER,
-        "Actual",
-        FontId::proportional(10.0),
-        GOLD,
+    painter.line_segment(
+        [pos2(lx + 7.5, leg_y), pos2(lx + 12.5, leg_y)],
+        Stroke::new(1.8, ideal_col),
     );
 
     if response.hovered()
@@ -2202,30 +2342,621 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
             [pos2(hx, plot.top()), pos2(hx, plot.bottom())],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 120)),
         );
+        let phase_name = if cp.move_number <= prep_end {
+            if has_prep_data { "Avg Prep" } else { "Opening" }
+        } else if cp.move_number >= eg_start {
+            "Avg Endgame"
+        } else {
+            "Middlegame"
+        };
+        let peer_val = peer_curve
+            .iter()
+            .find(|&&(pmv, _)| pmv == cp.move_number)
+            .map(|&(_, v)| v);
         let tip = match cp.actual_pct {
-            Some(_act) if cp.move_number == 0 => format!(
-                "Start (Move 0)\nNormalized to 100% after discounting Move 1\nSamples: {}",
+            Some(_) if cp.move_number == 0 => format!(
+                "Start (Move 0 · {phase_name})\nNormalized to 100% after discounting Move 1\nSamples: {}",
                 cp.samples
             ),
-            Some(act) if cp.move_number > 40 => format!(
-                "Move {} (Endgame)\nActual: {:.0}% of start (may include move-40 bonus)\nSamples: {}",
-                cp.move_number, act, cp.samples
-            ),
-            Some(act) => format!(
-                "Move {}\nOptimal: {:.0}%\nActual: {:.0}% ({:+.0}%)\nSamples: {}",
-                cp.move_number,
-                cp.ideal_pct,
-                act,
-                act - cp.ideal_pct,
-                cp.samples
-            ),
+            Some(act) => {
+                let mut s = format!(
+                    "Move {} ({phase_name})\nActual: {act:.0}%\nOptimal: {:.0}% ({:+.0}%)",
+                    cp.move_number,
+                    cp.ideal_pct,
+                    act - cp.ideal_pct
+                );
+                if let Some(pv) = peer_val {
+                    s.push_str(&format!("\nPeer Mean: {pv:.0}% ({:+.0}%)", act - pv));
+                }
+                s.push_str(&format!("\nSamples: {}", cp.samples));
+                s
+            }
             None => format!(
-                "Move {}\nOptimal: {:.0}%\nActual: — (no samples)",
+                "Move {} ({phase_name})\nOptimal: {:.0}%\nActual: — (no samples)",
                 cp.move_number, cp.ideal_pct
             ),
         };
         response.on_hover_text(tip);
     }
+}
+
+fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClockComparison) {
+    use crate::clock_analysis::PeerMetricPolarity;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Peer Comparison — vs. {}", peer.rating_band_label))
+                .small()
+                .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(peer.source.label(peer.live_peer_games))
+                    .small()
+                    .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgb(0x17, 0x1A, 0x20))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0x26, 0x2B, 0x35)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            let total_w = ui.available_width().max(320.0);
+            let label_w = (total_w * 0.29).clamp(130.0, 215.0);
+            let right_w = (total_w * 0.30).clamp(145.0, 230.0);
+            let bar_w = (total_w - label_w - right_w - 24.0).max(110.0);
+
+            // Column headers
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Behavior")
+                                .size(10.5)
+                                .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(bar_w, 16.0),
+                    Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        ui.label(
+                            RichText::new("← Less · Peer Mean · More →")
+                                .size(10.0)
+                                .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 16.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("You vs Peers")
+                                .size(10.5)
+                                .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
+                        );
+                    },
+                );
+            });
+            ui.add_space(2.0);
+            let (sep_r, _) = ui.allocate_exact_size(vec2(total_w, 1.0), Sense::hover());
+            ui.painter_at(sep_r)
+                .rect_filled(sep_r, 0.0, Color32::from_rgb(0x26, 0x2B, 0x35));
+            ui.add_space(4.0);
+
+            let fmt_v = |v: f64, unit: &str| -> String {
+                match unit {
+                    "%" => format!("{v:.0}%"),
+                    "moves" => format!("Mv {v:.1}"),
+                    "r" | "" => format!("{v:+.2}"),
+                    u => format!("{v:.1}{u}"),
+                }
+            };
+
+            for m in &peer.metrics {
+                let abs_z = m.z_score.abs();
+                let favorable = match m.polarity {
+                    PeerMetricPolarity::HigherBetter => m.z_score > 0.0,
+                    PeerMetricPolarity::LowerBetter => m.z_score < 0.0,
+                    PeerMetricPolarity::NeutralBalance => false,
+                };
+                let bar_col = if abs_z < 0.45 {
+                    Color32::from_rgb(0x6C, 0x84, 0xA3)
+                } else if m.polarity == PeerMetricPolarity::NeutralBalance {
+                    Color32::from_rgb(0xE6, 0xB4, 0x50)
+                } else if favorable {
+                    Color32::from_rgb(0x5B, 0xB8, 0x74)
+                } else if abs_z >= 1.15 {
+                    Color32::from_rgb(0xE0, 0x6C, 0x75)
+                } else {
+                    Color32::from_rgb(0xE6, 0xB4, 0x50)
+                };
+
+                let row_resp = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.allocate_ui_with_layout(
+                            vec2(label_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let prefix = if m.engine_derived { "★ " } else { "" };
+                                let lbl = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{prefix}{}", m.label))
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
+                                    )
+                                    .truncate(),
+                                );
+                                if m.engine_derived {
+                                    lbl.on_hover_text("Engine-verified metric");
+                                }
+                            },
+                        );
+
+                        // Diverging bar canvas
+                        let (brect, bresp) =
+                            ui.allocate_exact_size(vec2(bar_w, 18.0), Sense::hover());
+                        let p = ui.painter_at(brect);
+                        let track = Rect::from_min_max(
+                            pos2(brect.left(), brect.center().y - 5.0),
+                            pos2(brect.right(), brect.center().y + 5.0),
+                        );
+                        p.rect_filled(track, 2.0, Color32::from_rgb(0x1E, 0x22, 0x2A));
+                        let cx = track.center().x;
+                        let half_w = track.width() * 0.5;
+                        let norm = (m.z_score / 2.5).clamp(-1.0, 1.0) as f32;
+                        if norm.abs() > 0.02 {
+                            let x_end = cx + norm * (half_w - 2.0);
+                            let fill = Rect::from_min_max(
+                                pos2(cx.min(x_end), track.top() + 1.0),
+                                pos2(cx.max(x_end), track.bottom() - 1.0),
+                            );
+                            p.rect_filled(fill, 1.5, bar_col);
+                        }
+                        // Dashed center peer-mean marker
+                        p.line_segment(
+                            [pos2(cx, brect.top() + 1.0), pos2(cx, brect.bottom() - 1.0)],
+                            Stroke::new(1.3, Color32::from_rgb(0xEC, 0xEF, 0xF4)),
+                        );
+                        let tip = format!(
+                            "{}\nYou: {}  |  Peer Mean: {} (σ={:.1})\nz-score: {:+.2}\n{}",
+                            m.label,
+                            fmt_v(m.player_value, &m.unit),
+                            fmt_v(m.peer_mean, &m.unit),
+                            m.peer_std,
+                            m.z_score,
+                            m.detail
+                        );
+                        bresp.on_hover_text(tip);
+
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, 22.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&m.summary_tag)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(bar_col),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} vs {}",
+                                        fmt_v(m.player_value, &m.unit),
+                                        fmt_v(m.peer_mean, &m.unit)
+                                    ))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+                                );
+                            },
+                        );
+                    })
+                    .response;
+                let _ = row_resp;
+            }
+
+            if !peer.takeaway.is_empty() {
+                ui.add_space(6.0);
+                let (sep_r, _) = ui.allocate_exact_size(vec2(total_w, 1.0), Sense::hover());
+                ui.painter_at(sep_r)
+                    .rect_filled(sep_r, 0.0, Color32::from_rgb(0x26, 0x2B, 0x35));
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("Insight:").small().strong().color(GOLD));
+                    ui.label(
+                        RichText::new(&peer.takeaway)
+                            .small()
+                            .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
+                    );
+                });
+            }
+        });
+}
+
+fn draw_time_complexity_scatter(
+    ui: &mut Ui,
+    report: &crate::clock_analysis::ClockAnalysisReport,
+) -> Option<(String, usize, String)> {
+    let mut clicked = None;
+    let width = ui.available_width().max(260.0);
+    let height = 248.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, Color32::from_rgb(0x16, 0x18, 0x1C));
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_rgb(0x26, 0x2B, 0x35)), StrokeKind::Inside);
+
+    let pad_l = 36.0;
+    let pad_r = 12.0;
+    let pad_t = 28.0;
+    let pad_b = 26.0;
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + pad_l, rect.top() + pad_t),
+        pos2(rect.right() - pad_r, rect.bottom() - pad_b),
+    );
+    let x_for = |c: f64| plot.left() + (c as f32 / 100.0).clamp(0.0, 1.0) * plot.width();
+    // Square-root scale on relative time (0x..5x) so 0.5x/1x/2x/4x spread legibly
+    let y_for = |rt: f64| {
+        let norm = (rt.clamp(0.0, 5.0).sqrt() / 5.0_f64.sqrt()) as f32;
+        plot.bottom() - norm * plot.height()
+    };
+
+    // Legend along top
+    let ly = rect.top() + 14.0;
+    let mut lx = plot.left();
+    for (col, name) in [
+        (Color32::from_rgb(0x5B, 0xB8, 0x74), "OK"),
+        (Color32::from_rgb(0xE6, 0xB4, 0x50), "?!"),
+        (Color32::from_rgb(0xE8, 0x92, 0x4A), "?"),
+        (Color32::from_rgb(0xE0, 0x6C, 0x75), "??"),
+    ] {
+        p.circle_filled(pos2(lx + 4.0, ly), 3.2, col);
+        p.text(
+            pos2(lx + 10.0, ly),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::monospace(9.5),
+            Color32::from_rgb(0x9A, 0xA3, 0xB2),
+        );
+        lx += 34.0;
+    }
+    if let Some(r) = report.time_complexity_r {
+        let rcol = if r >= 0.25 {
+            Color32::from_rgb(0x5B, 0xB8, 0x74)
+        } else if r <= -0.1 {
+            Color32::from_rgb(0xE0, 0x6C, 0x75)
+        } else {
+            Color32::from_rgb(0x9A, 0xA3, 0xB2)
+        };
+        p.text(
+            pos2(plot.right(), ly),
+            Align2::RIGHT_CENTER,
+            format!("r = {r:+.2}"),
+            FontId::monospace(10.0),
+            rcol,
+        );
+    }
+
+    // Horizontal grid guides at 0.5x, 1x, 2x, 4x
+    for rt in [0.5, 1.0, 2.0, 4.0] {
+        let y = y_for(rt);
+        p.line_segment(
+            [pos2(plot.left(), y), pos2(plot.right(), y)],
+            Stroke::new(0.8, Color32::from_rgb(0x22, 0x27, 0x31)),
+        );
+        p.text(
+            pos2(plot.left() - 4.0, y),
+            Align2::RIGHT_CENTER,
+            if rt < 1.0 {
+                "0.5×".to_string()
+            } else {
+                format!("{rt:.0}×")
+            },
+            FontId::monospace(9.0),
+            MUTED,
+        );
+    }
+    for cx in [0, 25, 50, 75, 100] {
+        let x = x_for(cx as f64);
+        p.text(
+            pos2(x, plot.bottom() + 4.0),
+            Align2::CENTER_TOP,
+            format!("{cx}"),
+            FontId::monospace(9.0),
+            MUTED,
+        );
+    }
+    p.text(
+        pos2(plot.center().x, rect.bottom() - 2.0),
+        Align2::CENTER_BOTTOM,
+        "Position Complexity (0–100)",
+        FontId::proportional(9.0),
+        MUTED,
+    );
+
+    // Quadrant dividers (Complexity = 35, Relative Time = 1.5x)
+    let qx = x_for(35.0);
+    let qy = y_for(1.5);
+    let qcol = Color32::from_rgba_unmultiplied(0x9A, 0xA3, 0xB2, 75);
+    let mut d = plot.top();
+    while d < plot.bottom() {
+        p.line_segment(
+            [pos2(qx, d), pos2(qx, (d + 4.0).min(plot.bottom()))],
+            Stroke::new(1.0, qcol),
+        );
+        d += 8.0;
+    }
+    let mut dx = plot.left();
+    while dx < plot.right() {
+        p.line_segment(
+            [pos2(dx, qy), pos2((dx + 4.0).min(plot.right()), qy)],
+            Stroke::new(1.0, qcol),
+        );
+        dx += 8.0;
+    }
+    let q_lbl_col = Color32::from_rgba_unmultiplied(0x9A, 0xA3, 0xB2, 110);
+    p.text(pos2(plot.left() + 5.0, plot.top() + 4.0), Align2::LEFT_TOP, "OVERTHINK", FontId::monospace(8.5), q_lbl_col);
+    p.text(pos2(plot.right() - 5.0, plot.top() + 4.0), Align2::RIGHT_TOP, "CLUTCH", FontId::monospace(8.5), q_lbl_col);
+    p.text(pos2(plot.left() + 5.0, plot.bottom() - 4.0), Align2::LEFT_BOTTOM, "ROUTINE", FontId::monospace(8.5), q_lbl_col);
+    p.text(pos2(plot.right() - 5.0, plot.bottom() - 4.0), Align2::RIGHT_BOTTOM, "RUSH RISK", FontId::monospace(8.5), q_lbl_col);
+
+    // Subtle OLS trendline when r is available
+    let pts = &report.scatter_points;
+    if pts.len() >= 6 && report.time_complexity_r.is_some() {
+        let n = pts.len() as f64;
+        let mx = pts.iter().map(|pt| pt.complexity).sum::<f64>() / n;
+        let my = pts.iter().map(|pt| pt.rel_time).sum::<f64>() / n;
+        let mut cov = 0.0;
+        let mut vx = 0.0;
+        for pt in pts {
+            let ex = pt.complexity - mx;
+            cov += ex * (pt.rel_time - my);
+            vx += ex * ex;
+        }
+        if vx > 1e-6 {
+            let slope = cov / vx;
+            let y0 = (my + slope * (0.0 - mx)).clamp(0.1, 4.8);
+            let y1 = (my + slope * (95.0 - mx)).clamp(0.1, 4.8);
+            p.line_segment(
+                [pos2(x_for(0.0), y_for(y0)), pos2(x_for(95.0), y_for(y1))],
+                Stroke::new(1.3, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 95)),
+            );
+        }
+    }
+
+    // Plot dots (draw errors on top so they remain readable)
+    let mut hovered_idx: Option<usize> = None;
+    let ptr_pos = response.hover_pos();
+    let mut best_dist = 11.0f32;
+    for pass in 0..=3u8 {
+        for (idx, pt) in pts.iter().enumerate() {
+            if pt.quality_code != pass {
+                continue;
+            }
+            let pos = pos2(x_for(pt.complexity), y_for(pt.rel_time));
+            let (col, rad) = match pt.quality_code {
+                3 => (Color32::from_rgb(0xE0, 0x6C, 0x75), 4.6),
+                2 => (Color32::from_rgb(0xE8, 0x92, 0x4A), 3.8),
+                1 => (Color32::from_rgb(0xE6, 0xB4, 0x50), 3.3),
+                _ => (Color32::from_rgba_unmultiplied(0x5B, 0xB8, 0x74, 175), 2.7),
+            };
+            p.circle_filled(pos, rad, col);
+            if pt.quality_code == 3 {
+                p.circle_stroke(pos, rad + 1.0, Stroke::new(1.0, Color32::from_rgb(0xFF, 0xD0, 0xD4)));
+            }
+            if let Some(ptr) = ptr_pos {
+                let d = pos.distance(ptr);
+                if d <= best_dist {
+                    best_dist = d;
+                    hovered_idx = Some(idx);
+                }
+            }
+        }
+    }
+
+    if let Some(idx) = hovered_idx
+        && let Some(pt) = pts.get(idx)
+    {
+        let pos = pos2(x_for(pt.complexity), y_for(pt.rel_time));
+        p.circle_stroke(pos, 7.0, Stroke::new(1.5, Color32::WHITE));
+        let spent_s = crate::clock_analysis::format_spent_duration(pt.move_time_secs);
+        let tip = format!(
+            "{} · {}\nSpent: {} ({:.1}× median) · Rem: {}\nComplexity: {:.0} · Win drop: -{:.0}%\nClick to inspect on main board",
+            pt.game_label,
+            pt.move_label,
+            spent_s,
+            pt.rel_time,
+            crate::clock_analysis::format_clock_readout(pt.remaining_secs),
+            pt.complexity,
+            pt.win_drop_pct
+        );
+        response.clone().on_hover_text(tip);
+        if response.clicked() {
+            clicked = Some((pt.game_label.clone(), pt.node, pt.fen.clone()));
+        }
+    }
+    clicked
+}
+
+fn draw_clock_behavior_bars(ui: &mut Ui, report: &crate::clock_analysis::ClockAnalysisReport) {
+    let total_moves: usize = report.state_buckets.iter().map(|b| b.moves).sum();
+    egui::Frame::new()
+        .fill(Color32::from_rgb(0x17, 0x1A, 0x20))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0x26, 0x2B, 0x35)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            let w = ui.available_width().max(220.0);
+            let mut worst_leak: Option<(f64, String)> = None;
+            let normal_acc = report
+                .state_buckets
+                .first()
+                .and_then(|b| b.avg_accuracy)
+                .unwrap_or(85.0);
+
+            for (idx, b) in report.state_buckets.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(7.0);
+                }
+                let share = if total_moves > 0 {
+                    b.moves as f64 / total_moves as f64 * 100.0
+                } else {
+                    0.0
+                };
+                if idx >= 2
+                    && b.moves >= 3
+                    && let Some(acc) = b.avg_accuracy
+                {
+                    let drop = normal_acc - acc;
+                    if drop >= 6.0 && worst_leak.as_ref().is_none_or(|(d, _)| drop > *d) {
+                        worst_leak = Some((
+                            drop,
+                            format!(
+                                "{} drops accuracy by {drop:.0}% ({acc:.0}% vs {normal_acc:.0}% normal).",
+                                b.label
+                            ),
+                        ));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&b.label)
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cx_s = b
+                            .avg_complexity
+                            .map(|c| format!(" · C {c:.0}"))
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("{} mv ({share:.0}%){cx_s}", b.moves))
+                                .size(10.0)
+                                .monospace()
+                                .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                // Accuracy bar (with peer tick)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let bar_w = (w - 46.0).max(90.0);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 10.0), Sense::hover());
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(rect, 2.0, Color32::from_rgb(0x1E, 0x22, 0x2A));
+                    if let Some(acc) = b.avg_accuracy {
+                        let frac = (acc / 100.0).clamp(0.0, 1.0) as f32;
+                        let col = if acc >= 82.0 {
+                            Color32::from_rgb(0x5B, 0xB8, 0x74)
+                        } else if acc >= 68.0 {
+                            Color32::from_rgb(0xE6, 0xB4, 0x50)
+                        } else {
+                            Color32::from_rgb(0xE0, 0x6C, 0x75)
+                        };
+                        p.rect_filled(
+                            Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height())),
+                            2.0,
+                            col,
+                        );
+                    }
+                    if let Some(pacc) = b.peer_avg_accuracy {
+                        let px = rect.left() + (pacc / 100.0).clamp(0.0, 1.0) as f32 * rect.width();
+                        p.line_segment(
+                            [pos2(px, rect.top() - 1.5), pos2(px, rect.bottom() + 1.5)],
+                            Stroke::new(1.5, Color32::WHITE),
+                        );
+                        resp.on_hover_text(format!(
+                            "Peer mean accuracy: {pacc:.0}% (white tick)"
+                        ));
+                    }
+                    ui.label(
+                        RichText::new(
+                            b.avg_accuracy
+                                .map(|a| format!("{a:.0}%"))
+                                .unwrap_or_else(|| "—".to_string()),
+                        )
+                        .size(10.5)
+                        .monospace()
+                        .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
+                    );
+                });
+                // Stacked error strip (per-move share of ?!, ?, ??)
+                if b.moves > 0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let strip_w = (w - 110.0).max(70.0);
+                        let (srect, _) =
+                            ui.allocate_exact_size(vec2(strip_w, 5.0), Sense::hover());
+                        let p = ui.painter_at(srect);
+                        p.rect_filled(srect, 1.5, Color32::from_rgb(0x1E, 0x22, 0x2A));
+                        let denom = b.moves as f32;
+                        let mut x = srect.left();
+                        for (cnt, col) in [
+                            (b.inaccuracies, Color32::from_rgb(0xE6, 0xB4, 0x50)),
+                            (b.mistakes, Color32::from_rgb(0xE8, 0x92, 0x4A)),
+                            (b.blunders, Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                        ] {
+                            let seg_w = ((cnt as f32 / denom) * srect.width())
+                                .min(srect.right() - x);
+                            if seg_w > 0.5 {
+                                p.rect_filled(
+                                    Rect::from_min_size(pos2(x, srect.top()), vec2(seg_w, 5.0)),
+                                    1.0,
+                                    col,
+                                );
+                                x += seg_w;
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ?! · {} ? · {} ??",
+                                b.inaccuracies, b.mistakes, b.blunders
+                            ))
+                            .size(9.5)
+                            .monospace()
+                            .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+                        );
+                    });
+                }
+            }
+
+            if let Some((_, msg)) = worst_leak {
+                ui.add_space(8.0);
+                let (sep_r, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+                ui.painter_at(sep_r)
+                    .rect_filled(sep_r, 0.0, Color32::from_rgb(0x26, 0x2B, 0x35));
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new("Coaching Diagnosis:")
+                            .size(10.5)
+                            .strong()
+                            .color(GOLD),
+                    );
+                    ui.label(
+                        RichText::new(msg)
+                            .size(10.5)
+                            .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
+                    );
+                });
+            }
+        });
 }
 
 /// Visual clock drop badge matching the main-board clock strip aesthetic:
@@ -3210,8 +3941,13 @@ pub struct App {
     clock_analysis_player_key: Option<String>,
     clock_analysis_player_name: String,
     clock_analysis_player_aliases: Vec<String>,
+    clock_analysis_player_elo: Option<u16>,
     clock_analysis_game_indices: Vec<usize>,
     clock_analysis_scan_limit: usize,
+    clock_analysis_game_limit: Option<usize>,
+    clock_analysis_pre_estimate: Option<crate::clock_analysis::EngineRunEstimate>,
+    clock_analysis_observed_spp: [Option<f64>; 3],
+    clock_analysis_moment_filter: u8,
     clock_analysis_single_game_side: Option<Color>,
     clock_analysis_running: bool,
     clock_analysis_progress: (usize, usize, usize, usize),
@@ -4230,8 +4966,13 @@ impl App {
             clock_analysis_player_key: None,
             clock_analysis_player_name: String::new(),
             clock_analysis_player_aliases: Vec::new(),
+            clock_analysis_player_elo: None,
             clock_analysis_game_indices: Vec::new(),
             clock_analysis_scan_limit: 2_000,
+            clock_analysis_game_limit: None,
+            clock_analysis_pre_estimate: None,
+            clock_analysis_observed_spp: [None; 3],
+            clock_analysis_moment_filter: 0,
             clock_analysis_single_game_side: None,
             clock_analysis_running: false,
             clock_analysis_progress: (0, 0, 0, 0),
@@ -5849,6 +6590,7 @@ impl App {
                     }
                 }
                 FileDialogTarget::SaveClockReport => {
+                    let mut saved = false;
                     if let Some(report) = &self.clock_analysis_report {
                         let is_json = path
                             .extension()
@@ -5863,14 +6605,19 @@ impl App {
                             Ok(()) => {
                                 self.clock_analysis_status =
                                     format!("Saved report to {}.", path.display());
+                                saved = true;
                             }
                             Err(e) => {
                                 self.clock_analysis_status = format!("Save failed: {e}");
                             }
                         }
                     }
+                    if saved {
+                        self.remember_print_dir(&path);
+                    }
                 }
                 FileDialogTarget::PrintClockReport => {
+                    let mut saved_typ_path = None;
                     if let Some(report) = &self.clock_analysis_report {
                         let typ_path = if path
                             .extension()
@@ -5883,6 +6630,7 @@ impl App {
                         };
                         match crate::print::typst::write_clock_report_bundle(&typ_path, report) {
                             Ok(bundle) => {
+                                saved_typ_path = Some(typ_path.clone());
                                 let pdf_path = typ_path.with_extension("pdf");
                                 match crate::print::typst::compile_pdf(&bundle.source, &pdf_path) {
                                     Ok(()) => {
@@ -5903,6 +6651,9 @@ impl App {
                                     format!("Print bundle failed: {err:#}");
                             }
                         }
+                    }
+                    if let Some(typ_path) = saved_typ_path {
+                        self.remember_print_dir(&typ_path);
                     }
                 }
             },
@@ -9036,6 +9787,22 @@ impl App {
         self.print_export_open = true;
     }
 
+    fn default_print_dir(&self) -> PathBuf {
+        resolved_print_dir(self.last_print_dir.as_deref())
+    }
+
+    fn default_clock_export_path(&self, subject_name: &str, ext: &str) -> PathBuf {
+        let slug = subject_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_ascii_lowercase();
+        let slug = if slug.is_empty() { "report" } else { &slug };
+        self.default_print_dir()
+            .join(format!("clock-analysis-{slug}.{ext}"))
+    }
+
     fn default_print_export_path(&self) -> PathBuf {
         default_print_path(self.last_print_dir.as_deref(), self.current.as_ref())
     }
@@ -9354,12 +10121,11 @@ impl App {
             open_local_file(ctx, &pdf);
         }
         if browse {
-            let default = PathBuf::from(self.print_export_path.trim());
-            let default = if default.as_os_str().is_empty() {
-                self.default_print_export_path_for_mode(self.print_export_mode)
-            } else {
-                default
-            };
+            let default = resolve_print_browse_default(
+                &self.print_export_path,
+                self.last_print_dir.as_deref(),
+                self.default_print_export_path_for_mode(self.print_export_mode),
+            );
             self.spawn_file_dialog(FileDialogTarget::PrintExportBrowse, move || {
                 save_print_dialog(&default)
             });
@@ -10718,7 +11484,7 @@ impl App {
         } else {
             Some(parent.to_path_buf())
         };
-        let Some(parent) = parent else {
+        let Some(parent) = parent.filter(|p| p.is_dir()) else {
             return;
         };
         if self.last_print_dir.as_ref() != Some(&parent) {
@@ -11516,6 +12282,11 @@ impl App {
         self.prep_recent_games_height =
             (bundle.display.prep_recent_games_height as f32).clamp(120.0, 900.0);
         self.last_twic_issue = bundle.display.last_twic_issue;
+        if let Some(dir) = &bundle.display.last_print_dir
+            && dir.is_dir()
+        {
+            self.last_print_dir = Some(dir.clone());
+        }
         self.league_prefs = bundle.leagues.clone();
         let _ = self.league_prefs.save();
 
@@ -20418,9 +21189,80 @@ impl App {
         (all_games, clocked_subject, scanned, has_more)
     }
 
+    fn refresh_clock_analysis_estimate(&mut self) {
+        let level_idx = match self.clock_analysis_level {
+            crate::clock_analysis::ClockAnalysisLevel::Quick => 0,
+            crate::clock_analysis::ClockAnalysisLevel::Standard => 1,
+            crate::clock_analysis::ClockAnalysisLevel::Thorough => 2,
+        };
+        let threads = self.review_engine_options().threads.max(1) as usize;
+        self.clock_analysis_pre_estimate = crate::clock_analysis::estimate_engine_run(
+            &self.clock_analysis_subject_games,
+            self.clock_analysis_level,
+            self.clock_analysis_game_limit,
+            threads,
+            self.analysis_cache.as_ref(),
+            self.clock_analysis_observed_spp[level_idx],
+        );
+    }
+
+    fn sample_peer_clock_games(
+        &self,
+        player_elo: Option<u16>,
+        limit: usize,
+    ) -> Vec<Game> {
+        let Some(lib) = &self.library else {
+            return Vec::new();
+        };
+        let total = lib.len();
+        if total == 0 || limit == 0 {
+            return Vec::new();
+        }
+        // Strictly cap total disk loads at 100 so opening Clock Analysis stays instant on Mega.
+        let max_loads = 100usize.min(total);
+        let step = (total / max_loads).max(1);
+        let mut out = Vec::new();
+        let mut idx = total.saturating_sub(1);
+        for _ in 0..max_loads {
+            let loaded = self
+                .session
+                .source_slot(idx)
+                .and_then(|sid| self.edited.get(&sid).cloned())
+                .or_else(|| lib.load(idx).ok());
+            if let Some(g) = loaded
+                && g.has_clocks()
+            {
+                let elo_ok = match player_elo {
+                    Some(pe) => {
+                        let we = g.header("WhiteElo").and_then(|s| s.trim().parse::<u16>().ok());
+                        let be = g.header("BlackElo").and_then(|s| s.trim().parse::<u16>().ok());
+                        we.is_some_and(|e| e.abs_diff(pe) <= 300)
+                            || be.is_some_and(|e| e.abs_diff(pe) <= 300)
+                    }
+                    None => true,
+                };
+                if elo_ok {
+                    out.push(g);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            if idx < step {
+                break;
+            }
+            idx -= step;
+        }
+        out
+    }
+
     fn rebuild_clock_analysis_quick_report(&mut self) {
         let level = self.clock_analysis_level;
         let decay = self.clock_analysis_decay;
+        let elo_hint = self.clock_analysis_player_elo;
+        let limit_key = self
+            .clock_analysis_game_limit
+            .unwrap_or_else(|| level.max_games());
         if let Some(pkey) = self.clock_analysis_player_key.clone() {
             let pname = self.clock_analysis_player_name.clone();
             let aliases = self.clock_analysis_player_aliases.clone();
@@ -20430,14 +21272,22 @@ impl App {
                 .collect_clock_analysis_games_for_player(
                     &pkey, &pname, &aliases, &indices, scan_limit,
                 );
-            let cache_key = format!(
-                "player:{pkey}:{}:{}:{}",
-                subject_games.len(),
-                level.config_value(),
-                decay.config_value()
-            );
+            let cache_key = if level.engine_depth().is_some() {
+                format!(
+                    "player:{pkey}:{}:{}:{}:{limit_key}:v2",
+                    subject_games.len(),
+                    level.config_value(),
+                    decay.config_value()
+                )
+            } else {
+                format!(
+                    "player:{pkey}:{}:quick:{}:v2",
+                    subject_games.len(),
+                    decay.config_value()
+                )
+            };
             let quick_key = format!(
-                "player:{pkey}:{}:quick:{}",
+                "player:{pkey}:{}:quick:{}:v2",
                 subject_games.len(),
                 decay.config_value()
             );
@@ -20451,13 +21301,20 @@ impl App {
                     format!("Loaded cached {} report.", rep.level.short_label());
                 rep
             } else {
-                let rep = crate::clock_analysis::build_quick_report_with_decay(
+                let extra_peers = if subject_games.len() < 30 {
+                    self.sample_peer_clock_games(elo_hint, 80)
+                } else {
+                    Vec::new()
+                };
+                let rep = crate::clock_analysis::build_quick_report_full(
                     &pname,
                     &quick_key,
                     &games,
                     scanned,
                     has_more,
                     decay,
+                    elo_hint,
+                    &extra_peers,
                     |raw| {
                         players::player_key(raw).as_deref() == Some(pkey.as_str())
                             || raw.eq_ignore_ascii_case(&pname)
@@ -20481,9 +21338,15 @@ impl App {
             } else {
                 game.black().to_string()
             };
+            let g_elo = match side {
+                Color::White => game.header("WhiteElo"),
+                Color::Black => game.header("BlackElo"),
+            }
+            .and_then(|s| s.trim().parse::<u16>().ok());
+            self.clock_analysis_player_elo = g_elo;
             let g_lbl = format!("{} – {} ({})", game.white(), game.black(), game.date());
             let cache_key = format!(
-                "game:{}:{}:{}:{}:{}:{}",
+                "game:{}:{}:{}:{}:{}:{}:v2",
                 game.white(),
                 game.black(),
                 game.date(),
@@ -20491,13 +21354,16 @@ impl App {
                 level.config_value(),
                 decay.config_value()
             );
-            let mut rep = crate::clock_analysis::build_quick_report_with_decay(
+            let extra_peers = self.sample_peer_clock_games(g_elo, 80);
+            let mut rep = crate::clock_analysis::build_quick_report_full(
                 &subject,
                 &cache_key,
                 std::slice::from_ref(&game),
                 1,
                 false,
                 decay,
+                g_elo,
+                &extra_peers,
                 |raw| raw.eq_ignore_ascii_case(&subject),
             );
             if self.is_viewing_reviewed_game()
@@ -20517,6 +21383,7 @@ impl App {
             self.clock_analysis_subject_games = vec![(g_lbl, game, side)];
             self.clock_analysis_report = Some(rep);
         }
+        self.refresh_clock_analysis_estimate();
     }
 
     fn open_player_clock_analysis(&mut self, player: &PlayerSummary, game_indices: &[usize]) {
@@ -20531,8 +21398,11 @@ impl App {
         self.clock_analysis_player_key = Some(player.key.clone());
         self.clock_analysis_player_name = player.name.clone();
         self.clock_analysis_player_aliases = aliases;
+        self.clock_analysis_player_elo = player.display_elo();
         self.clock_analysis_game_indices = game_indices.to_vec();
         self.clock_analysis_scan_limit = scan_limit;
+        self.clock_analysis_game_limit = None;
+        self.clock_analysis_moment_filter = 0;
         self.clock_analysis_single_game_side = None;
         self.clock_analysis_save_to_cache = self.cache_engine_analysis;
         self.rebuild_clock_analysis_quick_report();
@@ -20552,7 +21422,14 @@ impl App {
             game.black().to_string()
         };
         self.clock_analysis_player_aliases.clear();
+        self.clock_analysis_player_elo = match side {
+            Color::White => game.header("WhiteElo"),
+            Color::Black => game.header("BlackElo"),
+        }
+        .and_then(|s| s.trim().parse::<u16>().ok());
         self.clock_analysis_game_indices.clear();
+        self.clock_analysis_game_limit = None;
+        self.clock_analysis_moment_filter = 0;
         self.clock_analysis_single_game_side = Some(side);
         self.clock_analysis_save_to_cache = self.cache_engine_analysis;
         self.rebuild_clock_analysis_quick_report();
@@ -20582,14 +21459,19 @@ impl App {
             self.clock_analysis_status = "No clocked games available to analyze.".to_string();
             return;
         }
-        let max_games = level.max_games();
+        let max_games = self
+            .clock_analysis_game_limit
+            .unwrap_or_else(|| level.max_games());
         let total_avail = self.clock_analysis_subject_games.len();
         let start = total_avail.saturating_sub(max_games);
         let jobs = self.clock_analysis_subject_games[start..].to_vec();
         let total_games = jobs.len();
         let total_plies: usize = jobs
             .iter()
-            .map(|(_, g, _)| g.mainline_len().saturating_add(1))
+            .map(|(_, g, _)| {
+                let skip = crate::clock_analysis::fast_opening_skip_plies(g);
+                g.mainline_len().saturating_sub(skip).saturating_add(1)
+            })
             .sum();
 
         let engine_path = {
@@ -20612,14 +21494,14 @@ impl App {
         let cache = self.analysis_cache.clone();
         let cache_key = if let Some(pkey) = &self.clock_analysis_player_key {
             format!(
-                "player:{pkey}:{}:{}:{}",
+                "player:{pkey}:{}:{}:{}:{max_games}:v2",
                 self.clock_analysis_subject_games.len(),
                 level.config_value(),
                 decay.config_value()
             )
         } else if let Some((_, g, side)) = jobs.first() {
             format!(
-                "game:{}:{}:{}:{}:{}:{}",
+                "game:{}:{}:{}:{}:{}:{}:v2",
                 g.white(),
                 g.black(),
                 g.date(),
@@ -20643,7 +21525,7 @@ impl App {
         self.clock_analysis_cache_hits = 0;
         self.clock_analysis_eta_secs = None;
         self.clock_analysis_status = format!(
-            "Starting {} pass (depth {depth}, MultiPV 3) on {total_games} game{} (~{total_plies} positions)…",
+            "Starting {} pass (depth {depth}, MultiPV 3/2) on {total_games} game{} (~{total_plies} positions)…",
             level.short_label(),
             if total_games == 1 { "" } else { "s" }
         );
@@ -20708,13 +21590,15 @@ impl App {
                     if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
+                    let skip = crate::clock_analysis::fast_opening_skip_plies(&game);
                     let mut rev = ReviewState::new(
                         &game,
                         ReviewConfig {
                             limit: SearchLimit::Depth(depth),
                         },
-                        0,
+                        skip,
                     );
+                    rev.set_clock_focus_side(target_color);
                     if let Some(ref c) = cache {
                         let hits = rev.seed_from_analysis_cache(c, depth);
                         done_plies += hits;
@@ -20825,7 +21709,7 @@ impl App {
                     .collect();
                 crate::clock_analysis::enrich_report_from_reviews(&mut report, level, &refs);
                 let _ = crate::clock_analysis::save_cached_report(&report);
-                let _ = tx.send(ClockAnalysisWorkerMsg::Finished(report));
+                let _ = tx.send(ClockAnalysisWorkerMsg::Finished(report, ema_secs_per_ply));
                 ctx_bg.request_repaint_of(clock_analysis_viewport_id());
                 ctx_bg.request_repaint();
             })
@@ -20870,7 +21754,15 @@ impl App {
                         (done_games + 1).min(total_games)
                     );
                 }
-                ClockAnalysisWorkerMsg::Finished(report) => {
+                ClockAnalysisWorkerMsg::Finished(report, observed_spp) => {
+                    let level_idx = match report.level {
+                        crate::clock_analysis::ClockAnalysisLevel::Quick => 0,
+                        crate::clock_analysis::ClockAnalysisLevel::Standard => 1,
+                        crate::clock_analysis::ClockAnalysisLevel::Thorough => 2,
+                    };
+                    if let Some(spp) = observed_spp {
+                        self.clock_analysis_observed_spp[level_idx] = Some(spp);
+                    }
                     let msg_txt = format!(
                         "{} ({}) finished.",
                         report.subject_name,
@@ -20887,6 +21779,7 @@ impl App {
                     self.clock_analysis_running = false;
                     self.clock_analysis_cancel = None;
                     self.clock_analysis_eta_secs = None;
+                    self.refresh_clock_analysis_estimate();
                     keep = false;
                     notify = Some(msg_txt);
                 }
@@ -21068,21 +21961,17 @@ impl App {
             });
         });
 
-        // Second header bar: Engine action + caching toggle + older scan
+        // Second header bar: Engine action + game-count selector + rough ETA + caching toggle + older scan
         ui.horizontal_wrapped(|ui| {
             if self.clock_analysis_running {
                 if ui.button("Cancel").clicked() {
                     *cancel_engine = true;
                 }
             } else if self.clock_analysis_level.engine_depth().is_some() {
-                let max_g = self.clock_analysis_level.max_games();
                 let avail_g = self.clock_analysis_subject_games.len();
-                let n_g = avail_g.min(max_g);
-                let est_pos: usize = self.clock_analysis_subject_games
-                    [avail_g.saturating_sub(n_g)..]
-                    .iter()
-                    .map(|(_, g, _)| g.mainline_len().saturating_add(1))
-                    .sum();
+                let effective_limit = self
+                    .clock_analysis_game_limit
+                    .unwrap_or_else(|| self.clock_analysis_level.max_games());
                 if ui
                     .button(RichText::new("Run Engine Analysis").strong())
                     .on_hover_text(self.clock_analysis_level.description())
@@ -21090,17 +21979,61 @@ impl App {
                 {
                     *run_engine = true;
                 }
+                if avail_g > 1 {
+                    ui.separator();
+                    ui.label(RichText::new("Games:").small().weak());
+                    let prev_lim = self.clock_analysis_game_limit;
+                    for preset in [10usize, 25, 50] {
+                        if preset < avail_g {
+                            let selected = effective_limit == preset;
+                            if ui.selectable_label(selected, format!("{preset}")).clicked() {
+                                self.clock_analysis_game_limit = Some(preset);
+                            }
+                        }
+                    }
+                    let all_sel = effective_limit >= avail_g;
+                    if ui
+                        .selectable_label(all_sel, format!("All ({avail_g})"))
+                        .clicked()
+                    {
+                        self.clock_analysis_game_limit = Some(avail_g);
+                    }
+                    if self.clock_analysis_game_limit != prev_lim {
+                        self.refresh_clock_analysis_estimate();
+                        *rebuild_quick = true;
+                    }
+                }
+                if let Some(est) = self.clock_analysis_pre_estimate {
+                    let est_range = format_duration_range(est.min_secs, est.max_secs);
+                    let cache_part = if est.cached_positions > 0 {
+                        format!(" ({} cached)", est.cached_positions)
+                    } else {
+                        String::new()
+                    };
+                    let est_col = if est.max_secs >= 300.0 {
+                        Color32::from_rgb(0xE6, 0xB4, 0x50)
+                    } else {
+                        Color32::from_rgb(0x9A, 0xA3, 0xB2)
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of {} games · {} pos{cache_part} · Est. {est_range}",
+                            est.games_selected, est.total_available, est.total_positions
+                        ))
+                        .small()
+                        .monospace()
+                        .color(est_col),
+                    )
+                    .on_hover_text(
+                        "Rough pre-run estimate adjusted for thread count, analysis.db cache hits, and smart opening skip.",
+                    );
+                }
                 ui.checkbox(
                     &mut self.clock_analysis_save_to_cache,
                     "Save evals to analysis.db",
                 )
                 .on_hover_text(
-                    "Store computed evaluations in the shared SQLite analysis.db cache so Game Review can reuse them instantly (Standard d12 → Fast review; Thorough d18 → Fast/Balanced/Deep review). Existing cached evals are always read.",
-                );
-                ui.label(
-                    RichText::new(format!("({n_g} games · ~{est_pos} positions)"))
-                        .small()
-                        .weak(),
+                    "Store computed evaluations in the shared SQLite analysis.db cache so Game Review can reuse them instantly. Existing cached evals are always read.",
                 );
             }
             if let Some(rep) = &self.clock_analysis_report
@@ -21153,99 +22086,186 @@ impl App {
             .id_salt("clock-analysis-body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Summary metric strip
+                // Header + 5-segment Operate-mode KPI strip separated by 1px hairlines
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&rep.subject_name).size(15.5).strong());
-                    ui.separator();
-                    egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(3.0)
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(rep.archetype.label())
-                                    .small()
-                                    .strong()
-                                    .color(GOLD),
-                            )
-                            .on_hover_text(rep.archetype.description());
-                        });
-                    if let Some(ewma) = rep.ewma_score {
+                    if let Some(pc) = &rep.peer_comparison {
                         ui.label(
-                            RichText::new(format!("Score: {ewma:.0}/100"))
+                            RichText::new(format!("({})", pc.rating_band_label))
                                 .small()
-                                .monospace(),
-                        )
-                        .on_hover_text(
-                            "Time-weighted EWMA pacing score across games (0–100)",
+                                .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
                         );
                     }
-                    ui.label(
-                        RichText::new(format!("TT: {:.0}%", rep.time_trouble_rate_pct))
-                            .small()
-                            .monospace(),
-                    )
-                    .on_hover_text("Weighted share of clocked games entering time trouble");
-                    ui.label(
-                        RichText::new(format!(
-                            "Games: {} (N_eff {:.1})/{}",
-                            rep.games_analyzed, rep.effective_games, rep.games_scanned
-                        ))
-                        .small()
-                        .monospace()
-                        .weak(),
-                    )
-                    .on_hover_text(
-                        "Clocked games analyzed, Kish effective sample size after temporal decay, and total games scanned",
-                    );
-                    if let Some((mv, dt)) = rep.prep_exit_move {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Prep exit: Move {mv} ({})",
-                                crate::clock_analysis::format_spent_duration(dt)
+                                "{} · {}",
+                                rep.level.short_label(),
+                                rep.decay_mode.short_label()
                             ))
                             .small()
-                            .monospace(),
+                            .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
                         );
-                    }
-                    if let Some(r) = rep.time_complexity_r {
-                        ui.label(
-                            RichText::new(format!("Time–Complexity r={r:+.2}"))
-                                .small()
-                                .monospace()
-                                .color(if r >= 0.25 {
-                                    Color32::from_rgb(0x63, 0xD4, 0x85)
-                                } else if r <= -0.1 {
-                                    Color32::from_rgb(0xF8, 0x71, 0x71)
-                                } else {
-                                    MUTED
-                                }),
-                        )
-                        .on_hover_text(
-                            "Pearson correlation between normalized move think time and 4-signal Position Complexity",
-                        );
-                    }
+                    });
                 });
+                ui.add_space(5.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x17, 0x1A, 0x20))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x26, 0x2B, 0x35)))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        let kpi_w = ui.available_width().max(320.0);
+                        let seg_w = (kpi_w - 4.0) / 5.0;
+                        let cell = |ui: &mut Ui, label: &str, value: String, sub: String, col: Color32, tip: &str| {
+                            ui.allocate_ui_with_layout(
+                                vec2(seg_w, 40.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(RichText::new(label).size(9.5).color(Color32::from_rgb(0x65, 0x6E, 0x7E)));
+                                    let vr = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value).size(13.0).strong().monospace().color(col),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if !sub.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub).size(9.5).color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    vr.on_hover_text(tip);
+                                },
+                            );
+                        };
+                        let vdiv = |ui: &mut Ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(1.0, 34.0), Sense::hover());
+                            ui.painter_at(r).rect_filled(r, 0.0, Color32::from_rgb(0x26, 0x2B, 0x35));
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let ewma_s = rep
+                                .ewma_score
+                                .map(|s| format!("{s:.0}/100"))
+                                .unwrap_or_else(|| "—".to_string());
+                            cell(
+                                ui,
+                                "ARCHETYPE & EWMA",
+                                rep.archetype.label().split(' ').next().unwrap_or("Balanced").to_string(),
+                                format!("Score {ewma_s}"),
+                                GOLD,
+                                rep.archetype.description(),
+                            );
+                            vdiv(ui);
+                            let tt_col = if rep.time_trouble_rate_pct >= 40.0 {
+                                Color32::from_rgb(0xE0, 0x6C, 0x75)
+                            } else if rep.time_trouble_rate_pct >= 25.0 {
+                                GOLD
+                            } else {
+                                Color32::from_rgb(0x5B, 0xB8, 0x74)
+                            };
+                            let peer_tt_sub = rep
+                                .peer_comparison
+                                .as_ref()
+                                .and_then(|pc| pc.metrics.iter().find(|m| m.id == "time_trouble"))
+                                .map(|m| format!("Peers {:.0}%", m.peer_mean))
+                                .unwrap_or_default();
+                            cell(
+                                ui,
+                                "TIME TROUBLE",
+                                format!("{:.0}%", rep.time_trouble_rate_pct),
+                                peer_tt_sub,
+                                tt_col,
+                                "Weighted share of clocked games entering time trouble",
+                            );
+                            vdiv(ui);
+                            let prep_s = rep
+                                .prep_exit_move
+                                .map(|(m, _)| format!("P~{m}"))
+                                .unwrap_or_else(|| "P—".to_string());
+                            let eg_s = rep
+                                .endgame_start_move
+                                .map(|m| format!("EG~{m}+"))
+                                .unwrap_or_else(|| "EG—".to_string());
+                            let prep_dt = rep
+                                .prep_exit_move
+                                .map(|(_, dt)| format!("Exit think {}", crate::clock_analysis::format_spent_duration(dt)))
+                                .unwrap_or_else(|| "Insufficient exit spikes".to_string());
+                            cell(
+                                ui,
+                                "AVG PHASES",
+                                format!("{prep_s} · {eg_s}"),
+                                prep_dt,
+                                Color32::from_rgb(0x7A, 0xB3, 0xFF),
+                                "Median theory-exit move (Prep) and median endgame start (piece phase <= 8)",
+                            );
+                            vdiv(ui);
+                            let (r_val, r_col, r_sub) = match rep.time_complexity_r {
+                                Some(r) => (
+                                    format!("{r:+.2}"),
+                                    if r >= 0.25 {
+                                        Color32::from_rgb(0x5B, 0xB8, 0x74)
+                                    } else if r <= -0.1 {
+                                        Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                    } else {
+                                        Color32::from_rgb(0xEC, 0xEF, 0xF4)
+                                    },
+                                    format!("{} eng games", rep.engine_games_analyzed),
+                                ),
+                                None => (
+                                    "—".to_string(),
+                                    MUTED,
+                                    "Run engine pass".to_string(),
+                                ),
+                            };
+                            cell(
+                                ui,
+                                "COMPLEXITY r",
+                                r_val,
+                                r_sub,
+                                r_col,
+                                "Pearson correlation between normalized think time and 4-signal Position Complexity",
+                            );
+                            vdiv(ui);
+                            let peer_n = rep
+                                .peer_comparison
+                                .as_ref()
+                                .map(|pc| format!("{} peer games", pc.live_peer_games))
+                                .unwrap_or_default();
+                            cell(
+                                ui,
+                                "SAMPLE & PEERS",
+                                format!("{} / {}", rep.games_analyzed, rep.games_scanned),
+                                format!("N_eff {:.1} · {peer_n}", rep.effective_games),
+                                Color32::from_rgb(0xEC, 0xEF, 0xF4),
+                                "Clocked games analyzed / total scanned, Kish effective sample size, and live peer count",
+                            );
+                        });
+                    });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Remaining Clock Curve — Move 1 Discounted · Optimal S-Curve vs Actual")
+                    RichText::new("Remaining Clock Curve — Avg Prep, Middlegame & Endgame Zones")
                         .small()
                         .strong(),
                 );
-                draw_clock_curve_canvas(ui, &rep.curve);
+                ui.add_space(3.0);
+                draw_clock_curve_canvas(ui, &rep);
 
                 if let Some(eg) = &rep.endgame_stats
                     && eg.games_reaching_endgame > 0
                 {
-                    ui.add_space(6.0);
+                    ui.add_space(5.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("Endgame (Move 41+):")
+                            RichText::new("Move 41+ Clocks:")
                                 .small()
                                 .strong()
-                                .color(GOLD),
+                                .color(Color32::from_rgb(0xE0, 0xA0, 0x89)),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -21297,99 +22317,99 @@ impl App {
                     });
                 }
 
-                ui.add_space(10.0);
+                if let Some(pc) = &rep.peer_comparison
+                    && !pc.metrics.is_empty()
+                {
+                    ui.add_space(12.0);
+                    draw_peer_comparison_panel(ui, pc);
+                }
+
+                ui.add_space(12.0);
                 ui.label(
-                    RichText::new("Accuracy & Errors by Clock State")
+                    RichText::new("Time Allocation vs. Complexity & Behavioral Impact")
                         .small()
                         .strong(),
                 );
+                ui.add_space(4.0);
                 if rep.state_buckets.is_empty() {
                     ui.label(
                         RichText::new(
-                            "Select Standard (Depth 12) or Thorough (Depth 18) and click Run Engine Analysis to compute 4-signal Position Complexity and error correlation by clock state.",
+                            "Select Standard (Depth 12) or Thorough (Depth 16) and click Run Engine Analysis to populate the interactive Time–Complexity scatter plot and visual behavior impact bars.",
                         )
                         .small()
                         .weak(),
                     );
                 } else {
-                    egui::Grid::new("clock-state-buckets-grid")
-                        .num_columns(7)
-                        .spacing([14.0, 4.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for h in [
-                                "Clock State",
-                                "Moves",
-                                "?!",
-                                "?",
-                                "??",
-                                "Accuracy",
-                                "Avg C",
-                            ] {
-                                ui.label(RichText::new(h).small().strong().color(MUTED));
-                            }
-                            ui.end_row();
-                            for b in &rep.state_buckets {
-                                ui.label(RichText::new(&b.label).small());
-                                ui.label(RichText::new(format!("{}", b.moves)).small().monospace());
-                                ui.label(
-                                    RichText::new(format!("{}", b.inaccuracies))
-                                        .small()
-                                        .monospace(),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{}", b.mistakes))
-                                        .small()
-                                        .monospace()
-                                        .color(if b.mistakes > 0 { GOLD } else { MUTED }),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{}", b.blunders))
-                                        .small()
-                                        .monospace()
-                                        .color(if b.blunders > 0 {
-                                            Color32::from_rgb(0xE0, 0x6C, 0x75)
-                                        } else {
-                                            MUTED
-                                        }),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        b.avg_accuracy
-                                            .map(|v| format!("{v:.0}%"))
-                                            .unwrap_or_else(|| "—".to_string()),
-                                    )
-                                    .small()
-                                    .monospace(),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        b.avg_complexity
-                                            .map(|v| format!("{v:.0}"))
-                                            .unwrap_or_else(|| "—".to_string()),
-                                    )
-                                    .small()
-                                    .monospace(),
-                                );
-                                ui.end_row();
-                            }
+                    let avail = ui.available_width();
+                    if avail >= 840.0 {
+                        let gap = 12.0;
+                        let left_w = ((avail - gap) * 0.54).max(340.0);
+                        let right_w = (avail - gap - left_w).max(260.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.allocate_ui(vec2(left_w, 260.0), |ui| {
+                                if let Some(hit) = draw_time_complexity_scatter(ui, &rep) {
+                                    *open_moment = Some(hit);
+                                }
+                            });
+                            ui.allocate_ui(vec2(right_w, 260.0), |ui| {
+                                draw_clock_behavior_bars(ui, &rep);
+                            });
                         });
+                    } else {
+                        if let Some(hit) = draw_time_complexity_scatter(ui, &rep) {
+                            *open_moment = Some(hit);
+                        }
+                        ui.add_space(8.0);
+                        draw_clock_behavior_bars(ui, &rep);
+                    }
                 }
 
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Notable Clock Moments & Long Thinks")
-                        .small()
-                        .strong(),
-                );
-                if rep.key_moments.is_empty() {
+                ui.add_space(12.0);
+                let has_engine_tags = rep.key_moments.iter().any(|m| {
+                    m.tag_label.contains("Rushed")
+                        || m.tag_label.contains("Overthink")
+                        || m.tag_label.contains("Time trouble")
+                        || m.tag_label.contains("Clutch")
+                });
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("No notable clock moments recorded.")
+                        RichText::new("Notable Clock Moments & Long Thinks")
+                            .small()
+                            .strong(),
+                    );
+                    if has_engine_tags {
+                        ui.separator();
+                        for (code, lbl) in [
+                            (0u8, "All"),
+                            (1, "⚡ Rushed"),
+                            (2, "⏳ Overthink"),
+                            (3, "🔥 Time Trouble"),
+                            (4, "🎯 Clutch"),
+                        ] {
+                            ui.selectable_value(&mut self.clock_analysis_moment_filter, code, lbl);
+                        }
+                    }
+                });
+                let filtered_moments: Vec<&crate::clock_analysis::ClockMoment> = rep
+                    .key_moments
+                    .iter()
+                    .filter(|m| match self.clock_analysis_moment_filter {
+                        1 => m.tag_label.contains("Rushed"),
+                        2 => m.tag_label.contains("Overthink"),
+                        3 => m.tag_label.contains("Time trouble"),
+                        4 => m.tag_label.contains("Clutch"),
+                        _ => true,
+                    })
+                    .collect();
+                if filtered_moments.is_empty() {
+                    ui.label(
+                        RichText::new("No notable clock moments match the active filter.")
                             .small()
                             .weak(),
                     );
                 } else {
-                    for (idx, m) in rep.key_moments.iter().enumerate() {
+                    for (idx, m) in filtered_moments.into_iter().enumerate() {
                         if idx > 0 {
                             ui.add_space(6.0);
                             ui.separator();
@@ -21539,14 +22559,7 @@ impl App {
         if save_report
             && let Some(rep) = &self.clock_analysis_report
         {
-            let slug = rep
-                .subject_name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_ascii_lowercase();
-            let default_path = documents_path().join(format!("clock-analysis-{slug}.md"));
+            let default_path = self.default_clock_export_path(&rep.subject_name, "md");
             self.spawn_file_dialog(FileDialogTarget::SaveClockReport, move || {
                 save_file_dialog(
                     "Save Clock Usage Analysis Report",
@@ -21558,14 +22571,7 @@ impl App {
         if print_report
             && let Some(rep) = &self.clock_analysis_report
         {
-            let slug = rep
-                .subject_name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_ascii_lowercase();
-            let default_path = documents_path().join(format!("clock-analysis-{slug}.typ"));
+            let default_path = self.default_clock_export_path(&rep.subject_name, "typ");
             self.spawn_file_dialog(FileDialogTarget::PrintClockReport, move || {
                 save_file_dialog(
                     "Print Clock Usage Analysis (Typst / PDF)",
@@ -62898,22 +63904,46 @@ fn save_print_dialog(default_path: &std::path::Path) -> Option<std::path::PathBu
     )
 }
 
+/// Canonical directory for print exports: `directory` if it exists and is a
+/// directory, otherwise `documents_path()`.
+fn resolved_print_dir(directory: Option<&Path>) -> PathBuf {
+    directory
+        .filter(|path| path.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(documents_path)
+}
+
 /// Default print export path for the given directory and game.
 /// If `directory` is absent or not a directory, falls back to `documents_path()`.
 fn default_print_path(directory: Option<&Path>, game: Option<&Game>) -> PathBuf {
-    let dir = directory
-        .filter(|path| path.is_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(documents_path);
-    dir.join(default_print_filename(game))
+    resolved_print_dir(directory).join(default_print_filename(game))
 }
 
 fn default_print_path_with_stem(directory: Option<&Path>, stem: &str) -> PathBuf {
-    let dir = directory
-        .filter(|path| path.is_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(documents_path);
-    dir.join(format!("{}.typ", sanitize_print_stem(stem)))
+    resolved_print_dir(directory).join(format!("{}.typ", sanitize_print_stem(stem)))
+}
+
+fn resolve_print_browse_default(
+    raw: &str,
+    last_print_dir: Option<&Path>,
+    fallback_path: PathBuf,
+) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback_path;
+    }
+    let path = PathBuf::from(trimmed);
+    if path
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty() && p.is_dir())
+    {
+        return path;
+    }
+    let file_name = path
+        .file_name()
+        .or_else(|| fallback_path.file_name())
+        .unwrap_or_else(|| std::ffi::OsStr::new("game.typ"));
+    resolved_print_dir(last_print_dir).join(file_name)
 }
 
 fn default_prep_dossier_stem(player_name: &str, color: Color) -> String {
@@ -63166,13 +64196,107 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     )
 }
 
+/// Parse `XDG_DOCUMENTS_DIR` from an XDG `user-dirs.dirs` file.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn parse_xdg_documents_dir(contents: &str, home: &Path) -> Option<PathBuf> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("XDG_DOCUMENTS_DIR=") else {
+            continue;
+        };
+        let raw_val = rest.trim();
+        let unquoted = raw_val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw_val);
+        let mut unescaped = String::with_capacity(unquoted.len());
+        let mut chars = unquoted.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => unescaped.push('"'),
+                    Some('\\') => unescaped.push('\\'),
+                    Some(other) => {
+                        unescaped.push('\\');
+                        unescaped.push(other);
+                    }
+                    None => unescaped.push('\\'),
+                }
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        let path = if unescaped == "$HOME" {
+            home.to_path_buf()
+        } else if let Some(rel) = unescaped.strip_prefix("$HOME/") {
+            home.join(rel)
+        } else {
+            PathBuf::from(unescaped)
+        };
+        return path.is_absolute().then_some(path);
+    }
+    None
+}
+
 /// User's Documents folder, falling back to the home directory when it does
 /// not exist. Print exports default here so a compiled PDF is easy to find.
 fn documents_path() -> PathBuf {
-    home_path("Documents")
-        .filter(|path| path.is_dir())
-        .or_else(|| home_path(""))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_DOCUMENTS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+        {
+            return dir;
+        }
+        if let Some(home) = crate::settings::home_dir() {
+            let user_dirs = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("user-dirs.dirs");
+            if let Ok(contents) = std::fs::read_to_string(user_dirs)
+                && let Some(dir) =
+                    parse_xdg_documents_dir(&contents, &home).filter(|p| p.is_dir())
+            {
+                return dir;
+            }
+        }
+        home_path("Documents")
+            .filter(|path| path.is_dir())
+            .or_else(|| home_path("").filter(|path| path.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_path("Documents")
+            .filter(|path| path.is_dir())
+            .or_else(|| home_path("").filter(|path| path.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = home_path("Documents").filter(|path| path.is_dir()) {
+            return dir;
+        }
+        for var in ["OneDrive", "OneDriveConsumer"] {
+            if let Some(dir) = std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("Documents"))
+                .filter(|p| p.is_dir())
+            {
+                return dir;
+            }
+        }
+        home_path("OneDrive\\Documents")
+            .filter(|path| path.is_dir())
+            .or_else(|| home_path("").filter(|path| path.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 fn send_os_notification(title: &str, body: &str) {
@@ -64637,8 +65761,13 @@ mod tests {
             clock_analysis_player_key: None,
             clock_analysis_player_name: String::new(),
             clock_analysis_player_aliases: Vec::new(),
+            clock_analysis_player_elo: None,
             clock_analysis_game_indices: Vec::new(),
             clock_analysis_scan_limit: 2_000,
+            clock_analysis_game_limit: None,
+            clock_analysis_pre_estimate: None,
+            clock_analysis_observed_spp: [None; 3],
+            clock_analysis_moment_filter: 0,
             clock_analysis_single_game_side: None,
             clock_analysis_running: false,
             clock_analysis_progress: (0, 0, 0, 0),
@@ -68228,6 +69357,134 @@ mod tests {
         assert_eq!(
             app.default_print_export_path(),
             temp_dir.join("Paul Morphy - Duke Karl and Count Isouard.typ")
+        );
+    }
+
+    #[test]
+    fn parse_xdg_documents_dir_handles_home_expansion_absolute_and_comments() {
+        let home = PathBuf::from("/home/tester");
+        let sample = "\
+# This file is written by xdg-user-dirs-update
+XDG_DESKTOP_DIR=\"$HOME/Desktop\"
+XDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"
+";
+        assert_eq!(
+            parse_xdg_documents_dir(sample, &home),
+            Some(PathBuf::from("/home/tester/Dokumente"))
+        );
+
+        assert_eq!(
+            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\n", &home),
+            Some(PathBuf::from("/home/tester/Documents"))
+        );
+        assert_eq!(
+            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"/mnt/docs/\\\"chess\\\"\"\n", &home),
+            Some(PathBuf::from("/mnt/docs/\"chess\""))
+        );
+        assert_eq!(
+            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"$HOME\"\n", &home),
+            Some(PathBuf::from("/home/tester"))
+        );
+        assert_eq!(
+            parse_xdg_documents_dir("# XDG_DOCUMENTS_DIR=\"$HOME/Ignored\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n", &home),
+            None
+        );
+        assert_eq!(
+            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"relative/docs\"\n", &home),
+            None
+        );
+    }
+
+    #[test]
+    fn clock_export_default_path_remembers_existing_dir_and_falls_back_to_documents() {
+        let docs = documents_path();
+        let mut app = test_app();
+        app.last_print_dir = None;
+        assert_eq!(
+            app.default_clock_export_path("Magnus Carlsen", "typ"),
+            docs.join("clock-analysis-magnus-carlsen.typ")
+        );
+        assert_eq!(
+            app.default_clock_export_path("!!!", "md"),
+            docs.join("clock-analysis-report.md")
+        );
+
+        let missing_dir = PathBuf::from("/nonexistent/brett-clock-dir");
+        app.last_print_dir = Some(missing_dir.clone());
+        assert_eq!(
+            app.default_clock_export_path("Magnus Carlsen", "typ"),
+            docs.join("clock-analysis-magnus-carlsen.typ")
+        );
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "brett-clock-print-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_file = temp_dir.join("report.typ");
+        app.remember_print_dir(&fake_file);
+        assert_eq!(app.last_print_dir, Some(temp_dir.clone()));
+        assert_eq!(
+            app.default_clock_export_path("Magnus Carlsen", "md"),
+            temp_dir.join("clock-analysis-magnus-carlsen.md")
+        );
+
+        // Non-existent parent is ignored by remember_print_dir
+        app.remember_print_dir(&missing_dir.join("ignored.typ"));
+        assert_eq!(app.last_print_dir, Some(temp_dir.clone()));
+
+        std::fs::remove_dir_all(&temp_dir).unwrap();
+        assert_eq!(
+            app.default_clock_export_path("Magnus Carlsen", "typ"),
+            docs.join("clock-analysis-magnus-carlsen.typ")
+        );
+    }
+
+    #[test]
+    fn print_browse_default_recovers_existing_dir_when_parent_is_missing_or_relative() {
+        let docs = documents_path();
+        let fallback = docs.join("fallback.typ");
+        assert_eq!(
+            resolve_print_browse_default("   ", None, fallback.clone()),
+            fallback
+        );
+
+        let temp_dir = std::env::temp_dir();
+        let existing = temp_dir.join("existing.typ");
+        assert_eq!(
+            resolve_print_browse_default(
+                &existing.display().to_string(),
+                None,
+                fallback.clone()
+            ),
+            existing
+        );
+
+        assert_eq!(
+            resolve_print_browse_default("bare.typ", Some(&temp_dir), fallback.clone()),
+            temp_dir.join("bare.typ")
+        );
+
+        let missing = PathBuf::from("/nonexistent/brett-missing-dir/missing.typ");
+        assert_eq!(
+            resolve_print_browse_default(
+                &missing.display().to_string(),
+                Some(&temp_dir),
+                fallback.clone()
+            ),
+            temp_dir.join("missing.typ")
+        );
+        assert_eq!(
+            resolve_print_browse_default(
+                &missing.display().to_string(),
+                None,
+                fallback.clone()
+            ),
+            docs.join("missing.typ")
         );
     }
 

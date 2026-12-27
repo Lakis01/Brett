@@ -743,10 +743,11 @@ pub fn write_structure_handout_bundle(
     })
 }
 
-/// Render an SVG chart comparing the ideal remaining-clock curve against actual player pacing.
+/// Render an SVG chart comparing the ideal remaining-clock curve against peer mean and actual pacing,
+/// with visually shaded Avg Prep, Middlegame, and Avg Endgame phase zones.
 fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -> String {
-    let w = 520.0f32;
-    let h = 190.0f32;
+    let w = 540.0f32;
+    let h = 210.0f32;
     let max_move = report
         .curve
         .iter()
@@ -756,36 +757,107 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
         .max(40);
     let pad_l = 40.0f32;
     let pad_r = 18.0f32;
-    let pad_t = 18.0f32;
+    let pad_t = 32.0f32;
     let pad_b = 30.0f32;
     let inner_w = w - pad_l - pad_r;
     let inner_h = h - pad_t - pad_b;
-    let x_for = |mv: u32| pad_l + ((mv as f32).clamp(0.0, max_move as f32) / max_move as f32) * inner_w;
+    let x_for =
+        |mv: u32| pad_l + ((mv as f32).clamp(0.0, max_move as f32) / max_move as f32) * inner_w;
     let y_for = |pct: f64| pad_t + (1.0 - (pct as f32).clamp(0.0, 100.0) / 100.0) * inner_h;
 
-    let mut svg = String::with_capacity(2048);
+    let prep_end = report
+        .prep_exit_move
+        .map(|(m, _)| m)
+        .unwrap_or(10)
+        .clamp(4, max_move.saturating_sub(6));
+    let eg_start = report
+        .endgame_start_move
+        .unwrap_or(35)
+        .max(prep_end.saturating_add(4))
+        .min(max_move.saturating_sub(2));
+    let has_prep_data = report.prep_exit_move.is_some();
+
+    let mut svg = String::with_capacity(4096);
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\">"
     ));
     svg.push_str(&format!(
         "<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"#fafbfc\" stroke=\"#d0d7de\" rx=\"4\"/>"
     ));
+
+    // Shaded phase zones: Avg Prep, Middlegame, Avg Endgame
+    let x0 = x_for(0);
+    let x_prep = x_for(prep_end);
+    let x_eg = x_for(eg_start);
+    let x_end = x_for(max_move);
+    svg.push_str(&format!(
+        "<rect x=\"{x0:.1}\" y=\"{pad_t:.1}\" width=\"{:.1}\" height=\"{inner_h:.1}\" fill=\"#dbeafe\" fill-opacity=\"0.42\"/>",
+        (x_prep - x0).max(0.0)
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"{x_prep:.1}\" y=\"{pad_t:.1}\" width=\"{:.1}\" height=\"{inner_h:.1}\" fill=\"#ccfbf1\" fill-opacity=\"0.24\"/>",
+        (x_eg - x_prep).max(0.0)
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"{x_eg:.1}\" y=\"{pad_t:.1}\" width=\"{:.1}\" height=\"{inner_h:.1}\" fill=\"#ffedd5\" fill-opacity=\"0.48\"/>",
+        (x_end - x_eg).max(0.0)
+    ));
+    // Dashed phase boundary dividers
+    svg.push_str(&format!(
+        "<line x1=\"{x_prep:.1}\" y1=\"{pad_t:.1}\" x2=\"{x_prep:.1}\" y2=\"{:.1}\" stroke=\"#2563eb\" stroke-width=\"1\" stroke-dasharray=\"3,3\" stroke-opacity=\"0.65\"/>",
+        pad_t + inner_h
+    ));
+    svg.push_str(&format!(
+        "<line x1=\"{x_eg:.1}\" y1=\"{pad_t:.1}\" x2=\"{x_eg:.1}\" y2=\"{:.1}\" stroke=\"#c2410c\" stroke-width=\"1\" stroke-dasharray=\"3,3\" stroke-opacity=\"0.65\"/>",
+        pad_t + inner_h
+    ));
+    // Phase header labels inside the top of each zone (short fallback when narrow)
+    let prep_w = x_prep - x0;
+    let prep_lbl = if prep_w >= 80.0 {
+        if has_prep_data {
+            format!("Avg Prep (0–{prep_end})")
+        } else {
+            format!("Opening (0–{prep_end})")
+        }
+    } else {
+        "Prep".to_string()
+    };
+    let mg_w = x_eg - x_prep;
+    let mg_lbl = if mg_w >= 72.0 { "Middlegame" } else { "MG" };
+    let eg_w = x_end - x_eg;
+    let eg_lbl = if eg_w >= 84.0 {
+        format!("Avg Endgame ({eg_start}+)")
+    } else {
+        "Endgame".to_string()
+    };
+    svg.push_str(&format!(
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"8\" font-weight=\"bold\" fill=\"#1d4ed8\" text-anchor=\"middle\">{prep_lbl}</text>",
+        (x0 + x_prep) * 0.5,
+        pad_t + 10.0
+    ));
+    svg.push_str(&format!(
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"8\" font-weight=\"bold\" fill=\"#0f766e\" text-anchor=\"middle\">{mg_lbl}</text>",
+        (x_prep + x_eg) * 0.5,
+        pad_t + 10.0
+    ));
+    svg.push_str(&format!(
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"8\" font-weight=\"bold\" fill=\"#9a3412\" text-anchor=\"middle\">{eg_lbl}</text>",
+        (x_eg + x_end) * 0.5,
+        pad_t + 10.0
+    ));
     if max_move > 40 {
         let x40 = x_for(40);
-        let eg_w = (w - pad_r) - x40;
         svg.push_str(&format!(
-            "<rect x=\"{x40:.1}\" y=\"{pad_t:.1}\" width=\"{eg_w:.1}\" height=\"{inner_h:.1}\" fill=\"#fff8c5\" fill-opacity=\"0.38\"/>"
-        ));
-        svg.push_str(&format!(
-            "<line x1=\"{x40:.1}\" y1=\"{pad_t:.1}\" x2=\"{x40:.1}\" y2=\"{:.1}\" stroke=\"#9a6700\" stroke-width=\"1\" stroke-dasharray=\"3,3\"/>",
+            "<line x1=\"{x40:.1}\" y1=\"{pad_t:.1}\" x2=\"{x40:.1}\" y2=\"{:.1}\" stroke=\"#9a6700\" stroke-width=\"0.9\" stroke-dasharray=\"2,3\" stroke-opacity=\"0.65\"/>",
             pad_t + inner_h
         ));
         svg.push_str(&format!(
-            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"8\" fill=\"#7a5400\">Endgame (41+)</text>",
-            x40 + 4.0,
-            pad_t + 10.0
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"7.5\" fill=\"#9a6700\" text-anchor=\"end\">TC 40</text>",
+            x40 - 3.0,
+            pad_t + inner_h - 4.0
         ));
     }
+
     for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
         let y = y_for(pct);
         svg.push_str(&format!(
@@ -823,7 +895,7 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
         ideal_pts.push_str(&format!("{:.1},{:.1}", x_for(mv), y_for(pct)));
     }
     svg.push_str(&format!(
-        "<polyline points=\"{ideal_pts}\" fill=\"none\" stroke=\"#2da44e\" stroke-width=\"2\" stroke-dasharray=\"5,3\"/>"
+        "<polyline points=\"{ideal_pts}\" fill=\"none\" stroke=\"#2da44e\" stroke-width=\"1.8\" stroke-dasharray=\"5,3\"/>"
     ));
     // Dotted reserve guide past Move 40
     if max_move > 40 {
@@ -834,6 +906,25 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
             y_for(p40),
             x_for(max_move),
             y_for(p40)
+        ));
+    }
+    // Peer mean curve (dashed teal)
+    let has_peer_curve = report
+        .peer_comparison
+        .as_ref()
+        .is_some_and(|pc| pc.peer_curve.len() >= 2);
+    if let Some(pc) = &report.peer_comparison
+        && pc.peer_curve.len() >= 2
+    {
+        let mut peer_pts = String::new();
+        for &(pmv, ppct) in &pc.peer_curve {
+            if !peer_pts.is_empty() {
+                peer_pts.push(' ');
+            }
+            peer_pts.push_str(&format!("{:.1},{:.1}", x_for(pmv), y_for(ppct)));
+        }
+        svg.push_str(&format!(
+            "<polyline points=\"{peer_pts}\" fill=\"none\" stroke=\"#0f766e\" stroke-width=\"1.8\" stroke-dasharray=\"4,2\"/>"
         ));
     }
     // Actual curve (solid blue)
@@ -860,13 +951,20 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
             ));
         }
     }
+    // Dedicated top legend bar above plot area (never overlaps phase labels)
+    let mut lx = w - pad_r;
     svg.push_str(&format!(
-        "<text x=\"{:.1}\" y=\"13\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#2da44e\" text-anchor=\"end\">-- Optimal S-Curve</text>",
-        w - pad_r - 78.0
+        "<text x=\"{lx:.1}\" y=\"16\" font-family=\"sans-serif\" font-size=\"8.8\" fill=\"#0969da\" text-anchor=\"end\">— Actual</text>"
     ));
+    lx -= 54.0;
+    if has_peer_curve {
+        svg.push_str(&format!(
+            "<text x=\"{lx:.1}\" y=\"16\" font-family=\"sans-serif\" font-size=\"8.8\" fill=\"#0f766e\" text-anchor=\"end\">-- Peer Mean</text>"
+        ));
+        lx -= 72.0;
+    }
     svg.push_str(&format!(
-        "<text x=\"{:.1}\" y=\"13\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#0969da\" text-anchor=\"end\">— Actual</text>",
-        w - pad_r
+        "<text x=\"{lx:.1}\" y=\"16\" font-family=\"sans-serif\" font-size=\"8.8\" fill=\"#2da44e\" text-anchor=\"end\">-- Optimal S-Curve</text>"
     ));
     svg.push_str("</svg>");
     svg
@@ -977,15 +1075,57 @@ pub fn write_clock_report_bundle(
         report.time_trouble_rate_pct,
         typst_string(&corr),
     ));
+    let eg_start_s = report
+        .endgame_start_move
+        .map(|m| format!("Move {m}+"))
+        .unwrap_or_else(|| "—".to_string());
     out.push_str(&format!(
-        "#text(size: 8.5pt, fill: luma(80))[Median prep exit: #text({}) · #text({})]\n\n",
+        "#text(size: 8.5pt, fill: luma(80))[Median prep exit: #text({}) · Avg endgame start: #text({}) · #text({})]\n\n",
         typst_string(&exit_s),
+        typst_string(&eg_start_s),
         typst_string(report.archetype.description())
     ));
-    out.push_str("== Remaining Clock Curve (Move 1 discounted; Ideal vs Actual)\n");
+    out.push_str("== Remaining Clock Curve (Move 1 discounted; Ideal vs Peers vs Actual)\n");
     out.push_str(&format!(
         "#image(\"{folder_name}/clock-curve.svg\", width: 100%)\n\n"
     ));
+
+    if let Some(pc) = &report.peer_comparison
+        && !pc.metrics.is_empty()
+    {
+        out.push_str(&format!(
+            "== Peer Comparison (vs. {})\n",
+            typst_string(&pc.rating_band_label)
+        ));
+        out.push_str(&format!(
+            "#text(size: 8pt, fill: luma(95))[{}]\n\n",
+            typst_string(&pc.source.label(pc.live_peer_games))
+        ));
+        out.push_str("#table(columns: (2fr, 1fr, 1fr, 1.3fr), inset: 4.5pt, stroke: 0.4pt + luma(195),\n");
+        out.push_str("[*Behavior*], [*You*], [*Peer Mean*], [*Tendency*],\n");
+        for m in &pc.metrics {
+            let fmt_v = |v: f64| match m.unit.as_str() {
+                "%" => format!("{v:.1}%"),
+                "moves" => format!("Mv {v:.1}"),
+                "r" | "" => format!("{v:+.2}"),
+                u => format!("{v:.1} {u}"),
+            };
+            out.push_str(&format!(
+                "[#text({})], [{}], [{}], [#text({})],\n",
+                typst_string(&m.label),
+                fmt_v(m.player_value),
+                fmt_v(m.peer_mean),
+                typst_string(&m.summary_tag),
+            ));
+        }
+        out.push_str(")\n");
+        if !pc.takeaway.is_empty() {
+            out.push_str(&format!(
+                "#text(size: 8.5pt, fill: luma(65))[*Insight:* #text({})]\n\n",
+                typst_string(&pc.takeaway)
+            ));
+        }
+    }
 
     if let Some(eg) = &report.endgame_stats
         && eg.games_reaching_endgame > 0

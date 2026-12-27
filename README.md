@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="ROADMAP.md">Roadmap</a> ·
+  <a href="#performance--benchmarks">Benchmarks</a> ·
   <a href="https://github.com/Lakis01/Brett/releases">Releases</a> ·
   <a href="#dependencies">Dependencies</a> ·
   <a href="https://github.com/Lakis01/Brett/issues/new?template=feature_request.yml">Suggest a Feature</a> ·
@@ -24,22 +25,55 @@
 
 > **Releases & Dependencies at a Glance:** Prebuilt packages (Linux `.AppImage`, `.deb`, `.flatpak`, `.tar.gz`, experimental Windows `.zip`, and macOS `.dmg`) live on **[GitHub Releases](https://github.com/Lakis01/Brett/releases)**. Built on a pure-Rust, zero-GPL permissive stack (`eframe`/`egui`, `cozy-chess`, `rusqlite`, `memmap2`, `rayon`, `ureq`) with optional runtime integrations for Stockfish / `lc0`, Typst PDF export, and `libnotify` desktop alerts — see **[Dependencies](#dependencies)** for full build & runtime details.
 
-Brett is a free, open-source pure-Rust chess preparation and database suite.
-It is built for opening preparation, multi-source opponent scouting,
-database management, game review, and deep position analysis.
+Brett is a free, open-source pure-Rust chess preparation and database suite built for opening preparation, multi-source opponent scouting, database management, game review, and deep position analysis. It handles multi-million-game archives such as Mega Database 2026 (~12M games) with background indexing so the workspace stays responsive.
 
-It supports reading and writing common database formats (`.2cbh`, `.cbh`,
-`.si4`, `.pgn`) and opening books (`.bin`, `.ctg`, `.bkt`, `.abk`)
-and handles multi-million-game archives such as Mega Database 2026
-(~12M games; the initial load/indexing pass runs in the background so the
-workspace stays responsive). Brett also integrates Lichess (opening explorer &
-cloud evaluation), `chessdb.cn` (deep cloud analysis), ChessABC, and
-Wikipedia/Wikidata metadata.
+### Supported Formats & Sources
+
+<p align="center">
+  <strong>Databases:</strong>&nbsp;
+  <a href="#databases"><img src="https://img.shields.io/badge/2CBH%20(.2cbh)-Read%20%26%20Write-2EA043?style=flat-square" alt="2CBH (.2cbh) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/CBH%20(.cbh)-Read%20%26%20Write-2EA043?style=flat-square" alt="CBH (.cbh) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/SCID4%20(.si4)-Read%20%26%20Write-2EA043?style=flat-square" alt="SCID4 (.si4) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/PGN%20(.pgn)-Read%20%26%20Write-2EA043?style=flat-square" alt="PGN (.pgn) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/SCID3%20(.si3)-Read-4C9AFF?style=flat-square" alt="SCID3 (.si3) Read"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/CBV%20(.cbv)-Unpack-4C9AFF?style=flat-square" alt="CBV (.cbv) Unpack"></a>
+</p>
+<p align="center">
+  <strong>Opening Books &amp; Print:</strong>&nbsp;
+  <a href="#tree-workspace-and-position-index"><img src="https://img.shields.io/badge/Polyglot-.bin-5865F2?style=flat-square" alt="Polyglot .bin"></a>
+  <a href="#tree-workspace-and-position-index"><img src="https://img.shields.io/badge/ChessBase-.ctg-5865F2?style=flat-square" alt="ChessBase .ctg"></a>
+  <a href="#tree-workspace-and-position-index"><img src="https://img.shields.io/badge/Arena-.abk-5865F2?style=flat-square" alt="Arena .abk"></a>
+  <a href="#tree-workspace-and-position-index"><img src="https://img.shields.io/badge/Shredder-.bkt-5865F2?style=flat-square" alt="Shredder .bkt"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/Print%20Studio-Typst%20%2F%20PDF-8B5CF6?style=flat-square" alt="Print Studio Typst / PDF"></a>
+</p>
+<p align="center">
+  <strong>Cloud &amp; Metadata:</strong>&nbsp;
+  <a href="#tree-cloud-evaluation-and-online-accounts"><img src="https://img.shields.io/badge/Lichess-Explorer%20%26%20Cloud%20Eval-38434F?style=flat-square" alt="Lichess Explorer & Cloud Eval"></a>
+  <a href="#online-imports"><img src="https://img.shields.io/badge/Chess.com-Imports%20%26%20Live-38434F?style=flat-square" alt="Chess.com Imports & Live"></a>
+  <a href="#tree-workspace-and-position-index"><img src="https://img.shields.io/badge/ChessABC-OTB%20Tree%20%26%20Games-38434F?style=flat-square" alt="ChessABC OTB Tree & Games"></a>
+  <a href="#tree-cloud-evaluation-and-online-accounts"><img src="https://img.shields.io/badge/chessdb.cn-Deep%20Cloud-38434F?style=flat-square" alt="chessdb.cn Deep Cloud"></a>
+  <a href="#code-map"><img src="https://img.shields.io/badge/Syzygy-7--man%20TB-38434F?style=flat-square" alt="Syzygy 7-man TB"></a>
+  <a href="#settings"><img src="https://img.shields.io/badge/Wikipedia%20%2F%20Wikidata-Bios%20%26%20Titles-38434F?style=flat-square" alt="Wikipedia / Wikidata Bios & Titles"></a>
+</p>
 
 ### Recommended Setup (Optional, ~1 min)
 
 - **ICCF Correspondence Reference Base:** Strongly recommended for opening preparation and engine verification (~88k high-level ICCF games, 2350+ Elo). Brett offers a one-click download on first launch, or grab it manually from [Lakis01/brett-correspondence_reference_base](https://github.com/Lakis01/brett-correspondence_reference_base) (includes both Git CLI and non-technical ZIP instructions and default folders; see also [ICCF database notice](#iccf-database-notice)).
 - **Personal Lichess API Token (~1 min):** Strongly recommended to unlock the full Lichess Opening Explorer (**Lichess** & **Both** tabs in **Tree**), faster account imports, and higher-limit cloud eval lookups (no scopes/permissions needed). Follow the **[1-Minute Lichess API Token Recipe](#lichess-api-token-setup)** below.
+
+## Performance & Benchmarks
+
+Measured on a Linux release build (Intel Core i7-1355U, 32 GiB RAM) across `Mega Database 2026.2cbh` (**12,057,231 games**, 11.3 GiB core set: 2.2 GiB `.2cbh`, 3.5 GiB `.2cbg`, 2.8 GiB `.2cba`, 2.0 GiB `.2lid`, 764 MiB `.2lgd`), `Correspondence_2350.si4` (**87,927 games**), and `My Games.2cbh` (**3,128 games**):
+
+| Operation | Dataset | Result | Breakdown / Notes |
+| --- | --- | ---: | --- |
+| **Open & index 2CBH archive** | `Mega Database 2026.2cbh` (12,057,231 games) | **1.82 s** | 2.21 s end-to-end UI open (container 0.01 s, `.2lid` 0.00 s, 12.06M entry scan 1.80 s, `.2lgd` attach 0.00 s, install 0.02 s) |
+| **Load Player Directory** | `Mega Database 2026` (484,775 players) | **2.05 s** | Cached `.brettplayers` sidecar hit |
+| **Bitboard position + model-game search** | `Mega Database 2026` (12,057,231 games) | **~10 s** | Maróczy Bind (no K-side fianchetto) + `[Mod]` flag returning **~200** model games |
+| **Open SCID4 database** | `Correspondence_2350.si4` (87,927 games) | **0.62 s** | Direct native `.si4`/`.sn4`/`.sg4` reader |
+| **Open personal 2CBH & build players** | `My Games.2cbh` (3,128 games) | **0.41 s** | Warm open (0.68–0.76 s cold startup); 2,170-player directory built in **0.05 s** |
+| **Lazy player-header reads** | `Mega Database 2026` (100,000 games) | **100.6 ms** | ~1.0 µs/game (`game_players`) |
+| **Strided full game decode + structure match** | `Mega Database 2026` (10,000 games / 787,987 plies) | **1.29 s** | Warm (~7,800 games/s, 0 decode errors); 20.1 s cold random seeks |
 
 ## Roadmap & How You Can Help
 
@@ -626,23 +660,10 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
   stored in `references.json` only if you save it here. See
   [Lichess API token setup](#lichess-api-token-setup).
 
-### Benchmarks
-
-On `Mega Database 2026.2cbh` (**12,057,231 games**, 11.3 GiB core set:
-2.2 GiB `.2cbh`, 3.5 GiB `.2cbg`, 2.8 GiB `.2cba`, 2.0 GiB `.2lid`,
-764 MiB `.2lgd`), release profile on an Intel Core i7-1355U (32 GiB RAM):
-
-- database open & lazy index initialization (`TwoCbhLibrary::open`): **4.94 s**;
-- 100,000 lazy player-header reads (`game_players`): **100.6 ms** (~1.0 µs/game);
-- 10,000 evenly strided full game decodes across the entire 12.06M-game archive
-  (787,987 mainline plies): **0 decode errors** (**20.1 s** cold random seeks,
-  **1.29 s** warm with dual bitboard `StructurePreset` matching: ~7,800 games/s);
-- Maróczy Bind / Carlsbad hits in that 10k uniform sample: **94** / **241** games.
+## Development
 
 For SCID databases, `cargo run --example scid_report -- file.si4` decodes
 every game and reports failures; use it after format changes.
-
-## Development
 
 New contributors should read [CONTRIBUTING.md](CONTRIBUTING.md) first. It
 covers the Linux prerequisites, build/test commands, secret hygiene, read-only

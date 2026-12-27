@@ -22,7 +22,7 @@ pub enum ClockAnalysisLevel {
     Quick,
     /// Fast engine pass (Depth 12, MultiPV 3) correlating move time, complexity, and errors.
     Standard,
-    /// Deep engine pass (Depth 18, MultiPV 3 + full depth-flip instability tracking).
+    /// Deep engine pass (Depth 16, MultiPV 3 on subject / MultiPV 2 on opponent + depth-flip instability).
     Thorough,
 }
 
@@ -34,7 +34,7 @@ impl ClockAnalysisLevel {
         match self {
             Self::Quick => "Quick (Clock-Only)",
             Self::Standard => "Standard (Depth 12)",
-            Self::Thorough => "Thorough (Depth 18)",
+            Self::Thorough => "Thorough (Depth 16)",
         }
     }
 
@@ -52,7 +52,7 @@ impl ClockAnalysisLevel {
         match self {
             Self::Quick => None,
             Self::Standard => Some(12),
-            Self::Thorough => Some(18),
+            Self::Thorough => Some(16),
         }
     }
 
@@ -65,25 +65,30 @@ impl ClockAnalysisLevel {
     }
 
     #[must_use]
-    pub const fn max_games(self) -> usize {
+    pub const fn default_games(self) -> usize {
         match self {
             Self::Quick => 120,
-            Self::Standard => 10,
+            Self::Standard => 20,
             Self::Thorough => 15,
         }
+    }
+
+    #[must_use]
+    pub const fn max_games(self) -> usize {
+        self.default_games()
     }
 
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
             Self::Quick => {
-                "Instant clock-only curve, archetype, EWMA score, and top long thinks. No engine complexity."
+                "Instant clock-only curve, phase markers, peer comparison, EWMA score, and top long thinks. No engine needed."
             }
             Self::Standard => {
-                "Depth 12 · MultiPV 3 (reuses analysis.db cache). Adds position complexity & error correlation."
+                "Depth 12 · MultiPV 3 on your turns / MultiPV 2 on opponent turns (reuses analysis.db cache). Adds complexity & error correlation."
             }
             Self::Thorough => {
-                "Depth 18 · MultiPV 3 + depth-flip instability. Thorough background report; auto-saved when done."
+                "Depth 16 · MultiPV 3 on your turns / MultiPV 2 on opponent turns + depth-flip instability & smart opening skip. Auto-saved when done."
             }
         }
     }
@@ -358,6 +363,25 @@ fn piece_material_weight(role: Role) -> f64 {
     }
 }
 
+/// Classical piece phase summing both sides (`N/B = 1, R = 2, Q = 4`; start = `24`).
+#[must_use]
+pub fn board_piece_phase(pos: &Chess) -> u32 {
+    let board = pos.board();
+    let mut phase = 0u32;
+    for (role, w) in [
+        (Role::Knight, 1u32),
+        (Role::Bishop, 1),
+        (Role::Rook, 2),
+        (Role::Queen, 4),
+    ] {
+        phase += (board.colored_pieces_mask(Color::White, role)
+            | board.colored_pieces_mask(Color::Black, role))
+        .count_ones()
+            * w;
+    }
+    phase
+}
+
 /// Fast geometric tactical-tension proxy (`0.0..=1.0`).
 ///
 /// Combines captures available, pawn-tension pairs, checks available, and
@@ -488,6 +512,136 @@ pub struct ClockStateBucket {
     pub blunders: usize,
     pub avg_accuracy: Option<f64>,
     pub avg_complexity: Option<f64>,
+    pub peer_avg_accuracy: Option<f64>,
+    pub peer_move_share_pct: Option<f64>,
+}
+
+/// Source used to derive the rating-group peer baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerBaselineSource {
+    /// Derived from live opponent / same-database clocked games in the matching rating window.
+    LiveCohort,
+    /// Empirical rating-band reference norms (used when live sample < 8).
+    #[default]
+    RatingNorms,
+    /// Blended combination of live cohort statistics and rating-band norms.
+    Blended,
+}
+
+impl PeerBaselineSource {
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::LiveCohort => "live",
+            Self::RatingNorms => "norms",
+            Self::Blended => "blended",
+        }
+    }
+
+    #[must_use]
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "live" => Self::LiveCohort,
+            "blended" => Self::Blended,
+            _ => Self::RatingNorms,
+        }
+    }
+
+    #[must_use]
+    pub fn label(self, live_count: usize) -> String {
+        match self {
+            Self::LiveCohort => format!("Live: {live_count} peer games"),
+            Self::RatingNorms => "Rating-band reference norms".to_string(),
+            Self::Blended => format!("Blended ({live_count} live + norms)"),
+        }
+    }
+}
+
+/// Semantic polarity for interpreting whether higher or lower values vs peers are preferable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerMetricPolarity {
+    HigherBetter,
+    LowerBetter,
+    #[default]
+    NeutralBalance,
+}
+
+impl PeerMetricPolarity {
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::HigherBetter => "higher",
+            Self::LowerBetter => "lower",
+            Self::NeutralBalance => "neutral",
+        }
+    }
+
+    #[must_use]
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "higher" => Self::HigherBetter,
+            "lower" => Self::LowerBetter,
+            _ => Self::NeutralBalance,
+        }
+    }
+}
+
+/// One metric comparing the subject player against their rating-group peer mean.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerMetricComparison {
+    pub id: String,
+    pub label: String,
+    pub player_value: f64,
+    pub peer_mean: f64,
+    pub peer_std: f64,
+    pub z_score: f64,
+    pub unit: String,
+    pub polarity: PeerMetricPolarity,
+    pub summary_tag: String,
+    pub detail: String,
+    pub engine_derived: bool,
+}
+
+/// Aggregated peer rating-group comparison shown in the diverging bar chart and clock curve.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerClockComparison {
+    pub player_elo: Option<u16>,
+    pub rating_band_label: String,
+    pub source: PeerBaselineSource,
+    pub live_peer_games: usize,
+    pub peer_curve: Vec<(u32, f64)>,
+    pub metrics: Vec<PeerMetricComparison>,
+    pub takeaway: String,
+}
+
+/// Single move sample for the interactive Time vs. Position Complexity scatter plot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockScatterPoint {
+    pub game_label: String,
+    pub move_label: String,
+    pub node: usize,
+    pub fen: String,
+    pub complexity: f64,
+    pub rel_time: f64,
+    pub move_time_secs: f64,
+    pub remaining_secs: f64,
+    /// `0=Best/Good`, `1=Inaccuracy`, `2=Mistake`, `3=Blunder`.
+    pub quality_code: u8,
+    pub win_drop_pct: f64,
+    /// `0=None`, `1=Rushed`, `2=Overthink`, `3=TimeTrouble`, `4=Clutch`.
+    pub tag_code: u8,
+}
+
+/// Pre-run duration and cache-hit estimate before launching an engine clock analysis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineRunEstimate {
+    pub games_selected: usize,
+    pub total_available: usize,
+    pub total_positions: usize,
+    pub cached_positions: usize,
+    pub positions_to_search: usize,
+    pub min_secs: f64,
+    pub max_secs: f64,
 }
 
 /// Endgame clock usage metrics collected past Move 40.
@@ -533,15 +687,19 @@ pub struct ClockAnalysisReport {
     pub effective_games: f64,
     pub games_analyzed: usize,
     pub games_scanned: usize,
+    pub engine_games_analyzed: usize,
     pub has_more_unscanned: bool,
     pub ewma_score: Option<f64>,
     pub archetype: ClockArchetype,
     pub time_trouble_rate_pct: f64,
     pub prep_exit_move: Option<(u32, f64)>,
+    pub endgame_start_move: Option<u32>,
     pub curve: Vec<CurvePoint>,
     /// Pearson correlation `r ∈ [-1, 1]` between normalized move time and position complexity.
     pub time_complexity_r: Option<f64>,
     pub state_buckets: Vec<ClockStateBucket>,
+    pub scatter_points: Vec<ClockScatterPoint>,
+    pub peer_comparison: Option<PeerClockComparison>,
     pub endgame_stats: Option<EndgameClockStats>,
     pub key_moments: Vec<ClockMoment>,
     pub generated_at_unix: i64,
@@ -559,11 +717,13 @@ impl ClockAnalysisReport {
             "effective_games": self.effective_games,
             "games_analyzed": self.games_analyzed,
             "games_scanned": self.games_scanned,
+            "engine_games_analyzed": self.engine_games_analyzed,
             "has_more_unscanned": self.has_more_unscanned,
             "ewma_score": self.ewma_score,
             "archetype": self.archetype.config_value(),
             "time_trouble_rate_pct": self.time_trouble_rate_pct,
             "prep_exit_move": self.prep_exit_move.map(|(m, s)| json!([m, s])),
+            "endgame_start_move": self.endgame_start_move,
             "curve": self.curve.iter().map(|p| json!({
                 "move": p.move_number,
                 "ideal_pct": p.ideal_pct,
@@ -579,7 +739,43 @@ impl ClockAnalysisReport {
                 "blunders": b.blunders,
                 "avg_accuracy": b.avg_accuracy,
                 "avg_complexity": b.avg_complexity,
+                "peer_avg_accuracy": b.peer_avg_accuracy,
+                "peer_move_share_pct": b.peer_move_share_pct,
             })).collect::<Vec<_>>(),
+            "scatter_points": self.scatter_points.iter().map(|pt| json!({
+                "game_label": pt.game_label,
+                "move_label": pt.move_label,
+                "node": pt.node,
+                "fen": pt.fen,
+                "complexity": pt.complexity,
+                "rel_time": pt.rel_time,
+                "move_time_secs": pt.move_time_secs,
+                "remaining_secs": pt.remaining_secs,
+                "quality_code": pt.quality_code,
+                "win_drop_pct": pt.win_drop_pct,
+                "tag_code": pt.tag_code,
+            })).collect::<Vec<_>>(),
+            "peer_comparison": self.peer_comparison.as_ref().map(|pc| json!({
+                "player_elo": pc.player_elo,
+                "rating_band_label": pc.rating_band_label,
+                "source": pc.source.config_value(),
+                "live_peer_games": pc.live_peer_games,
+                "peer_curve": pc.peer_curve.iter().map(|(m, v)| json!([m, v])).collect::<Vec<_>>(),
+                "metrics": pc.metrics.iter().map(|m| json!({
+                    "id": m.id,
+                    "label": m.label,
+                    "player_value": m.player_value,
+                    "peer_mean": m.peer_mean,
+                    "peer_std": m.peer_std,
+                    "z_score": m.z_score,
+                    "unit": m.unit,
+                    "polarity": m.polarity.config_value(),
+                    "summary_tag": m.summary_tag,
+                    "detail": m.detail,
+                    "engine_derived": m.engine_derived,
+                })).collect::<Vec<_>>(),
+                "takeaway": pc.takeaway,
+            })),
             "endgame_stats": self.endgame_stats.as_ref().map(|e| json!({
                 "games_reaching_endgame": e.games_reaching_endgame,
                 "sudden_death_games": e.sudden_death_games,
@@ -646,6 +842,10 @@ impl ClockAnalysisReport {
                     arr.get(1)?.as_f64()?,
                 ))
             });
+        let endgame_start_move = v
+            .get("endgame_start_move")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
         let curve = v
             .get("curve")
             .and_then(Value::as_array)
@@ -681,11 +881,141 @@ impl ClockAnalysisReport {
                                 as usize,
                             avg_accuracy: b.get("avg_accuracy").and_then(Value::as_f64),
                             avg_complexity: b.get("avg_complexity").and_then(Value::as_f64),
+                            peer_avg_accuracy: b.get("peer_avg_accuracy").and_then(Value::as_f64),
+                            peer_move_share_pct: b
+                                .get("peer_move_share_pct")
+                                .and_then(Value::as_f64),
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let scatter_points = v
+            .get("scatter_points")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|pt| {
+                        Some(ClockScatterPoint {
+                            game_label: pt.get("game_label")?.as_str()?.to_string(),
+                            move_label: pt.get("move_label")?.as_str()?.to_string(),
+                            node: pt.get("node").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            fen: pt.get("fen")?.as_str()?.to_string(),
+                            complexity: pt.get("complexity")?.as_f64()?,
+                            rel_time: pt.get("rel_time")?.as_f64()?,
+                            move_time_secs: pt
+                                .get("move_time_secs")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            remaining_secs: pt
+                                .get("remaining_secs")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            quality_code: pt
+                                .get("quality_code")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as u8,
+                            win_drop_pct: pt
+                                .get("win_drop_pct")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            tag_code: pt.get("tag_code").and_then(Value::as_u64).unwrap_or(0) as u8,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let peer_comparison = v.get("peer_comparison").and_then(|pc| {
+            if pc.is_null() {
+                return None;
+            }
+            let player_elo = pc
+                .get("player_elo")
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            let rating_band_label = pc
+                .get("rating_band_label")
+                .and_then(Value::as_str)
+                .unwrap_or("All peers")
+                .to_string();
+            let source = pc
+                .get("source")
+                .and_then(Value::as_str)
+                .map(PeerBaselineSource::from_config)
+                .unwrap_or_default();
+            let live_peer_games = pc
+                .get("live_peer_games")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let peer_curve = pc
+                .get("peer_curve")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let pair = p.as_array()?;
+                            Some((u32::try_from(pair.first()?.as_u64()?).ok()?, pair.get(1)?.as_f64()?))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let metrics = pc
+                .get("metrics")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            Some(PeerMetricComparison {
+                                id: m.get("id")?.as_str()?.to_string(),
+                                label: m.get("label")?.as_str()?.to_string(),
+                                player_value: m.get("player_value")?.as_f64()?,
+                                peer_mean: m.get("peer_mean")?.as_f64()?,
+                                peer_std: m.get("peer_std").and_then(Value::as_f64).unwrap_or(1.0),
+                                z_score: m.get("z_score").and_then(Value::as_f64).unwrap_or(0.0),
+                                unit: m
+                                    .get("unit")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                polarity: m
+                                    .get("polarity")
+                                    .and_then(Value::as_str)
+                                    .map(PeerMetricPolarity::from_config)
+                                    .unwrap_or_default(),
+                                summary_tag: m
+                                    .get("summary_tag")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                detail: m
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                engine_derived: m
+                                    .get("engine_derived")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let takeaway = pc
+                .get("takeaway")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some(PeerClockComparison {
+                player_elo,
+                rating_band_label,
+                source,
+                live_peer_games,
+                peer_curve,
+                metrics,
+                takeaway,
+            })
+        });
         let endgame_stats = v.get("endgame_stats").and_then(|e| {
             if e.is_null() {
                 return None;
@@ -785,6 +1115,10 @@ impl ClockAnalysisReport {
             effective_games,
             games_analyzed,
             games_scanned: v.get("games_scanned").and_then(Value::as_u64).unwrap_or(0) as usize,
+            engine_games_analyzed: v
+                .get("engine_games_analyzed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
             has_more_unscanned: v
                 .get("has_more_unscanned")
                 .and_then(Value::as_bool)
@@ -796,9 +1130,12 @@ impl ClockAnalysisReport {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0),
             prep_exit_move,
+            endgame_start_move,
             curve,
             time_complexity_r: v.get("time_complexity_r").and_then(Value::as_f64),
             state_buckets,
+            scatter_points,
+            peer_comparison,
             endgame_stats,
             key_moments,
             generated_at_unix: v
@@ -836,10 +1173,37 @@ impl ClockAnalysisReport {
                 format_spent_duration(dt)
             ));
         }
+        if let Some(eg_mv) = self.endgame_start_move {
+            out.push_str(&format!(
+                "- **Avg Endgame Start (phase ≤ 8):** Move {eg_mv}\n"
+            ));
+        }
         if let Some(r) = self.time_complexity_r {
             out.push_str(&format!(
                 "- **Time–Complexity Alignment (Pearson r):** {r:+.2}\n"
             ));
+        }
+        if let Some(pc) = &self.peer_comparison
+            && !pc.metrics.is_empty()
+        {
+            out.push_str(&format!(
+                "\n## Peer Comparison (vs. {}, {})\n\n",
+                pc.rating_band_label,
+                pc.source.label(pc.live_peer_games)
+            ));
+            out.push_str("| Behavior | You | Peer Mean | Tendency |\n|---|---:|---:|---|\n");
+            for m in &pc.metrics {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    m.label,
+                    format_peer_value(m.player_value, &m.unit),
+                    format_peer_value(m.peer_mean, &m.unit),
+                    m.summary_tag
+                ));
+            }
+            if !pc.takeaway.is_empty() {
+                out.push_str(&format!("\n> **Insight:** {}\n", pc.takeaway));
+            }
         }
         out.push_str("\n## Remaining Clock Curve (Move 1 discounted; Ideal vs Actual)\n\n");
         out.push_str("| Move | Ideal % | Actual % | Samples |\n|---:|---:|---:|---:|\n");
@@ -1052,9 +1416,460 @@ pub fn parse_tc_stages(tc: Option<&str>) -> (Option<u32>, Option<f64>, f64, Opti
     (stage1_moves, base, inc.unwrap_or(0.0), stage2_bonus)
 }
 
-fn parse_tc_base_inc(tc: Option<&str>) -> (Option<f64>, f64) {
-    let (_, base, inc, _) = parse_tc_stages(tc);
-    (base, inc)
+fn format_peer_value(v: f64, unit: &str) -> String {
+    match unit {
+        "%" => format!("{v:.1}%"),
+        "moves" => format!("Mv {v:.1}"),
+        "r" => format!("{v:+.2}"),
+        "" => format!("{v:+.2}"),
+        u => format!("{v:.1} {u}"),
+    }
+}
+
+/// Human-readable rating band label (`2000–2199 Elo`, `<1200 Elo`, `2600+ Elo`, or `All peers`).
+#[must_use]
+pub fn rating_band_label(elo: Option<u16>) -> String {
+    match elo {
+        Some(e) if e < 1200 => "<1200 Elo".to_string(),
+        Some(e) if e >= 2600 => "2600+ Elo".to_string(),
+        Some(e) => {
+            let lo = (e / 200) * 200;
+            format!("{lo}–{} Elo", lo + 199)
+        }
+        None => "All peers".to_string(),
+    }
+}
+
+/// Leading rapid opening plies to skip during clock-analysis engine runs (capped at 6).
+#[must_use]
+pub fn fast_opening_skip_plies(game: &Game) -> usize {
+    let mainline = game.mainline();
+    if mainline.len() <= 8 {
+        return 0;
+    }
+    let max_skip = 6usize.min(mainline.len().saturating_sub(4));
+    let (_, tc_base, inc, _) = parse_tc_stages(game.header("TimeControl"));
+    let mut prev_w = tc_base;
+    let mut prev_b = tc_base;
+    let mut skip = 0usize;
+    for &node in mainline.iter().take(max_skip) {
+        let Some(ply) = game.nodes[node].mv.as_ref() else {
+            break;
+        };
+        let slot = match ply.color {
+            Color::White => &mut prev_w,
+            Color::Black => &mut prev_b,
+        };
+        let Some(clk) = game.nodes[node].clock else {
+            if ply.number <= 1 {
+                skip += 1;
+                continue;
+            }
+            break;
+        };
+        let rem = clk.centis as f64 / 100.0;
+        let dt = slot.map(|p| (p - rem + inc).max(0.0));
+        *slot = Some(rem);
+        if ply.number <= 1 || dt.is_some_and(|d| d < 8.0) {
+            skip += 1;
+        } else {
+            break;
+        }
+    }
+    skip
+}
+
+/// Estimate total positions, cache hits, and rough wall-clock duration range
+/// before starting a Standard/Thorough engine clock analysis run.
+#[must_use]
+pub fn estimate_engine_run(
+    games: &[(String, Game, Color)],
+    level: ClockAnalysisLevel,
+    game_limit: Option<usize>,
+    threads: usize,
+    cache: Option<&crate::analysis_cache::AnalysisCacheHandle>,
+    observed_secs_per_ply: Option<f64>,
+) -> Option<EngineRunEstimate> {
+    let target_depth = level.engine_depth()?;
+    if games.is_empty() {
+        return None;
+    }
+    let n = game_limit
+        .unwrap_or_else(|| level.max_games())
+        .min(games.len())
+        .max(1);
+    let start = games.len().saturating_sub(n);
+    let selected = &games[start..];
+
+    let mut total_positions = 0usize;
+    let mut cached_positions = 0usize;
+    for (_, g, _) in selected {
+        let mainline = g.mainline();
+        let skip = fast_opening_skip_plies(g).min(mainline.len());
+        let nodes_iter = if mainline.is_empty() {
+            vec![0usize]
+        } else if skip >= mainline.len() {
+            Vec::new()
+        } else if skip == 0 {
+            let mut v = Vec::with_capacity(mainline.len() + 1);
+            v.push(0);
+            v.extend_from_slice(&mainline);
+            v
+        } else {
+            let mut v = Vec::with_capacity(mainline.len() - skip + 1);
+            v.push(mainline[skip - 1]);
+            v.extend_from_slice(&mainline[skip..]);
+            v
+        };
+        total_positions += nodes_iter.len();
+        if let Some(c) = cache {
+            for node in nodes_iter {
+                let hash = g.nodes[node].pos.position_hash();
+                let entries = c.query_position(hash);
+                if entries.iter().any(|e| {
+                    e.multipv == 1
+                        && e.depth >= target_depth
+                        && matches!(
+                            e.engine_family,
+                            crate::analysis_cache::EngineFamily::Stockfish
+                                | crate::analysis_cache::EngineFamily::Generic
+                        )
+                }) {
+                    cached_positions += 1;
+                }
+            }
+        }
+    }
+    let positions_to_search = total_positions.saturating_sub(cached_positions);
+    let t_scale = (threads.max(1) as f64 / 4.0).powf(0.55).clamp(0.45, 2.5);
+    let (spp_lo, spp_hi) = if let Some(obs) = observed_secs_per_ply.filter(|v| *v > 0.005) {
+        (obs * 0.75, obs * 1.35)
+    } else if target_depth <= 12 {
+        (0.045 / t_scale, 0.11 / t_scale)
+    } else {
+        (0.24 / t_scale, 0.60 / t_scale)
+    };
+    Some(EngineRunEstimate {
+        games_selected: selected.len(),
+        total_available: games.len(),
+        total_positions,
+        cached_positions,
+        positions_to_search,
+        min_secs: spp_lo * positions_to_search as f64,
+        max_secs: spp_hi * positions_to_search as f64,
+    })
+}
+
+fn parse_elo_header(raw: Option<&str>) -> Option<u16> {
+    raw?.trim().parse::<u16>().ok().filter(|&e| (400..=3500).contains(&e))
+}
+
+#[derive(Clone, Debug)]
+struct SideClockFeatures {
+    elo: Option<u16>,
+    cp_pcts: [Option<f64>; 12],
+    in_time_trouble: bool,
+    prep_exit_move: Option<u32>,
+    deep_tank_rate_pct: f64,
+    fast_mg_rush_rate_pct: f64,
+    pacing_cv: f64,
+}
+
+fn extract_side_clock_features(game: &Game, side: Color) -> Option<SideClockFeatures> {
+    const CHECKPOINTS: [u32; 12] = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
+    let (_, tc_base, inc, _) = parse_tc_stages(game.header("TimeControl"));
+    let mut prev_rem = tc_base;
+    let mut pts: Vec<(u32, f64, Option<f64>, Option<f64>)> = Vec::new();
+    for node in game.mainline() {
+        let Some(ply) = game.nodes[node].mv.as_ref() else {
+            continue;
+        };
+        if ply.color != side {
+            continue;
+        }
+        let Some(clk) = game.nodes[node].clock else {
+            continue;
+        };
+        let rem = clk.centis as f64 / 100.0;
+        let prev_before = prev_rem;
+        let jumped_up = prev_before.is_some_and(|p| ply.number >= 38 && rem > p + inc + 120.0);
+        let dt = if jumped_up {
+            None
+        } else {
+            prev_before.map(|p| (p - rem + inc).max(0.0))
+        };
+        prev_rem = Some(rem);
+        pts.push((ply.number, rem, prev_before, dt));
+    }
+    if pts.len() < 4 {
+        return None;
+    }
+    let rem_m1 = pts
+        .iter()
+        .find(|(m, _, _, _)| *m == 1)
+        .map(|(_, r, _, _)| *r)
+        .filter(|r| *r > 0.0);
+    let effective_initial = match (rem_m1, tc_base) {
+        (Some(r1), Some(base)) => r1.min(base),
+        (Some(r1), None) => r1,
+        (None, Some(base)) => base,
+        (None, None) => pts.first().map(|(_, r, _, _)| *r).unwrap_or(0.0),
+    };
+    let trouble_thresh = if effective_initial >= 2_400.0 {
+        300.0
+    } else if effective_initial >= 480.0 {
+        30.0
+    } else {
+        10.0
+    };
+    let in_time_trouble = pts.iter().any(|(_, r, _, _)| *r <= trouble_thresh);
+
+    let mut cp_pcts = [None; 12];
+    if effective_initial > 0.0 {
+        for (ci, &cp) in CHECKPOINTS.iter().enumerate() {
+            if let Some((_, rem, _, _)) = pts.iter().find(|(m, _, _, _)| *m == cp) {
+                cp_pcts[ci] = Some((*rem / effective_initial * 100.0).clamp(0.0, 120.0));
+            }
+        }
+    }
+
+    let mut dts_non_m1: Vec<f64> = pts
+        .iter()
+        .filter(|(m, _, _, _)| *m > 1)
+        .filter_map(|(_, _, _, dt)| *dt)
+        .collect();
+    dts_non_m1.sort_by(|a, b| a.total_cmp(b));
+    let med = dts_non_m1
+        .get(dts_non_m1.len() / 2)
+        .copied()
+        .unwrap_or(10.0)
+        .max(2.0);
+
+    let mut non_m1_total = 0usize;
+    let mut deep_tanks = 0usize;
+    let mut mg_total = 0usize;
+    let mut mg_rush = 0usize;
+    let mut cv_dts = Vec::new();
+    let tc_fast_cap = if effective_initial >= 2_400.0 {
+        8.0
+    } else if effective_initial >= 480.0 {
+        3.0
+    } else {
+        1.5
+    };
+    for &(mv_no, rem, prev_opt, dt_opt) in &pts {
+        let Some(dt) = dt_opt else {
+            continue;
+        };
+        if mv_no == 1 {
+            continue;
+        }
+        non_m1_total += 1;
+        if let Some(prev) = prev_opt
+            && prev > 0.0
+            && dt >= (med * 3.0).max(15.0)
+            && (dt / prev) >= 0.08
+        {
+            deep_tanks += 1;
+        }
+        if (11..=35).contains(&mv_no) {
+            mg_total += 1;
+            if dt <= (med * 0.35).max(3.0)
+                && dt <= tc_fast_cap
+                && rem > effective_initial * 0.35
+            {
+                mg_rush += 1;
+            }
+        }
+        if (5..=40).contains(&mv_no) {
+            cv_dts.push(dt);
+        }
+    }
+    let pacing_cv = if cv_dts.len() >= 4 {
+        let mean = cv_dts.iter().sum::<f64>() / cv_dts.len() as f64;
+        if mean > 0.5 {
+            let var = cv_dts
+                .iter()
+                .map(|x| {
+                    let d = x - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / cv_dts.len() as f64;
+            (var.sqrt() / mean).clamp(0.0, 4.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let min_spike = (effective_initial * 0.06).clamp(15.0, 120.0);
+    let mut early_sum = 0.0;
+    let mut early_cnt = 0usize;
+    let mut prep_exit_move = None;
+    for &(mv_no, _, _, dt_opt) in &pts {
+        let Some(dt) = dt_opt else {
+            continue;
+        };
+        if mv_no == 1 {
+            continue;
+        }
+        if (4..=25).contains(&mv_no) {
+            let early_avg = if early_cnt > 0 {
+                (early_sum / early_cnt as f64).max(3.0)
+            } else {
+                8.0
+            };
+            if dt >= min_spike && dt >= early_avg * 3.0 {
+                prep_exit_move = Some(mv_no);
+                break;
+            }
+        }
+        if mv_no <= 10 {
+            early_sum += dt;
+            early_cnt += 1;
+        }
+    }
+
+    let elo = match side {
+        Color::White => parse_elo_header(game.header("WhiteElo")),
+        Color::Black => parse_elo_header(game.header("BlackElo")),
+    };
+    Some(SideClockFeatures {
+        elo,
+        cp_pcts,
+        in_time_trouble,
+        prep_exit_move,
+        deep_tank_rate_pct: if non_m1_total > 0 {
+            deep_tanks as f64 / non_m1_total as f64 * 100.0
+        } else {
+            0.0
+        },
+        fast_mg_rush_rate_pct: if mg_total > 0 {
+            mg_rush as f64 / mg_total as f64 * 100.0
+        } else {
+            0.0
+        },
+        pacing_cv,
+    })
+}
+
+/// Smooth empirical rating-band clock norms `(mean, std)` used as fallback/blending
+/// when live peer samples are small (< 8 games).
+#[derive(Clone, Copy, Debug)]
+struct RatingBandNorms {
+    move20_reserve: (f64, f64),
+    prep_depth: (f64, f64),
+    deep_tank_rate: (f64, f64),
+    fast_mg_rush_rate: (f64, f64),
+    time_trouble_rate: (f64, f64),
+    overthink_engine_pct: (f64, f64),
+    rush_engine_pct: (f64, f64),
+    clutch_engine_pct: (f64, f64),
+    complexity_r: (f64, f64),
+}
+
+fn rating_band_clock_norms(elo: Option<u16>) -> RatingBandNorms {
+    let e = elo.unwrap_or(1900) as f64;
+    // Normalized skill factor t ∈ [0, 1] spanning 1200 -> 2600 Elo.
+    let t = ((e - 1200.0) / 1400.0).clamp(0.0, 1.0);
+    RatingBandNorms {
+        move20_reserve: (68.0 - 10.0 * t, 14.0),
+        prep_depth: (5.5 + 8.0 * t, 3.2),
+        deep_tank_rate: (9.5 - 2.0 * t, 4.5),
+        fast_mg_rush_rate: (16.0 - 8.5 * t, 7.5),
+        time_trouble_rate: (36.0 - 10.0 * t, 16.0),
+        overthink_engine_pct: (6.5 - 2.5 * t, 3.2),
+        rush_engine_pct: (8.0 - 4.0 * t, 3.5),
+        clutch_engine_pct: (4.5 + 4.5 * t, 3.0),
+        complexity_r: (0.14 + 0.24 * t, 0.16),
+    }
+}
+
+fn mean_std(vals: &[f64]) -> Option<(f64, f64)> {
+    if vals.is_empty() {
+        return None;
+    }
+    let m = vals.iter().sum::<f64>() / vals.len() as f64;
+    let var = if vals.len() >= 3 {
+        vals.iter()
+            .map(|v| {
+                let d = v - m;
+                d * d
+            })
+            .sum::<f64>()
+            / vals.len() as f64
+    } else {
+        0.0
+    };
+    Some((m, var.sqrt()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_peer_metric(
+    id: &str,
+    label: &str,
+    player_value: f64,
+    peer_mean: f64,
+    peer_std: f64,
+    unit: &str,
+    polarity: PeerMetricPolarity,
+    low_tag: &str,
+    high_tag: &str,
+    detail: String,
+    engine_derived: bool,
+) -> PeerMetricComparison {
+    let safe_std = peer_std.max(0.5);
+    let z = ((player_value - peer_mean) / safe_std).clamp(-3.0, 3.0);
+    let summary_tag = if z.abs() < 0.45 {
+        "On par".to_string()
+    } else if z > 0.0 {
+        high_tag.to_string()
+    } else {
+        low_tag.to_string()
+    };
+    PeerMetricComparison {
+        id: id.to_string(),
+        label: label.to_string(),
+        player_value,
+        peer_mean,
+        peer_std: safe_std,
+        z_score: z,
+        unit: unit.to_string(),
+        polarity,
+        summary_tag,
+        detail,
+        engine_derived,
+    }
+}
+
+fn compose_peer_takeaway(band: &str, metrics: &[PeerMetricComparison]) -> String {
+    let mut notable: Vec<&PeerMetricComparison> = metrics
+        .iter()
+        .filter(|m| m.z_score.abs() >= 0.65)
+        .collect();
+    notable.sort_by(|a, b| b.z_score.abs().total_cmp(&a.z_score.abs()));
+    if notable.is_empty() {
+        return format!(
+            "Clock habits closely match the {band} mean across pacing, prep depth, and time-trouble exposure."
+        );
+    }
+    let parts: Vec<String> = notable
+        .into_iter()
+        .take(3)
+        .map(|m| {
+            let diff = m.player_value - m.peer_mean;
+            let diff_s = match m.unit.as_str() {
+                "%" => format!("{diff:+.1}%"),
+                "moves" => format!("{diff:+.1} mv"),
+                "r" | "" => format!("{diff:+.2}"),
+                u => format!("{diff:+.1} {u}"),
+            };
+            format!("{} ({diff_s})", m.summary_tag.to_lowercase())
+        })
+        .collect();
+    format!("Compared to {band} peers: {}.", parts.join(", "))
 }
 
 fn classify_archetype(curve: &[CurvePoint], time_trouble_rate_pct: f64, game_scores: &[f64]) -> ClockArchetype {
@@ -1129,6 +1944,34 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
     decay_mode: ClockDecayMode,
     matches_player: F,
 ) -> ClockAnalysisReport {
+    build_quick_report_full(
+        subject_name,
+        cache_key,
+        games,
+        games_scanned,
+        has_more_unscanned,
+        decay_mode,
+        None,
+        &[],
+        matches_player,
+    )
+}
+
+/// Build an instant **Quick (Clock-Only)** report with temporal decay, chess-phase
+/// endgame boundary detection, and apples-to-apples rating-group peer comparison.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_quick_report_full<F: Fn(&str) -> bool>(
+    subject_name: &str,
+    cache_key: &str,
+    games: &[Game],
+    games_scanned: usize,
+    has_more_unscanned: bool,
+    decay_mode: ClockDecayMode,
+    subject_elo_hint: Option<u16>,
+    extra_peer_games: &[Game],
+    matches_player: F,
+) -> ClockAnalysisReport {
     const CHECKPOINTS: [u32; 12] = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
     const BASELINE_COUNT: usize = 8; // 5..=40
 
@@ -1165,6 +2008,11 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
     let mut game_scores: Vec<f64> = Vec::new();
     let mut game_weights: Vec<f64> = Vec::new();
     let mut exit_moves: Vec<(u32, f64, f64)> = Vec::new(); // (move, dt, weight)
+    let mut endgame_starts: Vec<(u32, f64)> = Vec::new(); // (move, weight)
+    let mut player_deep_tank_wsum = 0.0f64;
+    let mut player_rush_wsum = 0.0f64;
+    let mut player_elo_samples: Vec<u16> = Vec::new();
+    let mut raw_peer_features: Vec<SideClockFeatures> = Vec::new();
     let mut ranked_thinks: Vec<(f64, ClockMoment)> = Vec::new();
     let mut clocked_games = 0usize;
     let mut sum_w = 0.0f64;
@@ -1189,6 +2037,7 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
             parse_tc_stages(game.header("TimeControl"));
         let mut prev_rem = tc_base;
         let mut has_stage_bonus = stage2_bonus.is_some();
+        let mut game_eg_start: Option<u32> = None;
         struct PlyClk {
             mv_no: u32,
             node: usize,
@@ -1204,6 +2053,12 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
             let Some(ply) = game.nodes[node].mv.as_ref() else {
                 continue;
             };
+            if game_eg_start.is_none()
+                && ply.number >= 12
+                && board_piece_phase(&game.nodes[node].pos) <= 8
+            {
+                game_eg_start = Some(ply.number);
+            }
             if ply.color != target_color {
                 continue;
             }
@@ -1254,6 +2109,22 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
         clocked_games += 1;
         sum_w += weight;
         sum_w2 += weight * weight;
+        if let Some(eg_mv) = game_eg_start {
+            endgame_starts.push((eg_mv, weight));
+        }
+
+        // Extract shared clock features for player + opponent (zero extra I/O!)
+        if let Some(pf) = extract_side_clock_features(game, target_color) {
+            if let Some(e) = pf.elo {
+                player_elo_samples.push(e);
+            }
+            player_deep_tank_wsum += pf.deep_tank_rate_pct * weight;
+            player_rush_wsum += pf.fast_mg_rush_rate_pct * weight;
+            let _ = pf.pacing_cv;
+        }
+        if let Some(of) = extract_side_clock_features(game, target_color.other()) {
+            raw_peer_features.push(of);
+        }
 
         // Discount Move 1 thinking / arrival delay across the entire game so the curve
         // genuinely starts at 100% on Move 0/1.
@@ -1489,8 +2360,8 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
         games_reaching_endgame: eg_games,
         sudden_death_games: eg_sudden_death,
         stage_bonus_games: eg_stage_bonus,
-        avg_move_time_secs: (eg_dt_w > 0.0).then(|| eg_dt_wsum / eg_dt_w),
-        middlegame_avg_move_time_secs: (mg_dt_w > 0.0).then(|| mg_dt_wsum / mg_dt_w),
+        avg_move_time_secs: (eg_dt_w > 0.0).then_some(eg_dt_wsum / eg_dt_w),
+        middlegame_avg_move_time_secs: (mg_dt_w > 0.0).then_some(mg_dt_wsum / mg_dt_w),
         endgame_time_trouble_rate_pct: if eg_wsum_games > 0.0 {
             (eg_tt_wsum / eg_wsum_games * 100.0).clamp(0.0, 100.0)
         } else {
@@ -1498,6 +2369,218 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
         },
         avg_endgame_accuracy: None,
         endgame_blunders: 0,
+    });
+
+    let endgame_start_move = (!endgame_starts.is_empty()).then(|| {
+        endgame_starts.sort_by_key(|&(mv, _)| mv);
+        let total_ew: f64 = endgame_starts.iter().map(|(_, w)| *w).sum();
+        let half = total_ew * 0.5;
+        let mut acc = 0.0;
+        let mut med_mv = endgame_starts[endgame_starts.len() / 2].0;
+        for &(mv, w) in &endgame_starts {
+            acc += w;
+            if acc >= half {
+                med_mv = mv;
+                break;
+            }
+        }
+        med_mv
+    });
+
+    // Collect extra database peer samples (excluding subject player).
+    for g in extra_peer_games {
+        if !matches_player(g.white())
+            && let Some(f) = extract_side_clock_features(g, Color::White)
+        {
+            raw_peer_features.push(f);
+        }
+        if !matches_player(g.black())
+            && let Some(f) = extract_side_clock_features(g, Color::Black)
+        {
+            raw_peer_features.push(f);
+        }
+    }
+
+    let player_elo = subject_elo_hint.or_else(|| {
+        if player_elo_samples.is_empty() {
+            return None;
+        }
+        player_elo_samples.sort_unstable();
+        Some(player_elo_samples[player_elo_samples.len() / 2])
+    });
+    let band_label = rating_band_label(player_elo);
+    let norms = rating_band_clock_norms(player_elo);
+
+    // Filter peers to ±250 Elo when enough rated peers exist; else keep all same-DB/opponent peers.
+    let peers: Vec<&SideClockFeatures> = if let Some(pe) = player_elo {
+        let filtered: Vec<&SideClockFeatures> = raw_peer_features
+            .iter()
+            .filter(|f| f.elo.is_some_and(|e| e.abs_diff(pe) <= 250))
+            .collect();
+        if filtered.len() >= 8 {
+            filtered
+        } else {
+            raw_peer_features.iter().collect()
+        }
+    } else {
+        raw_peer_features.iter().collect()
+    };
+    let live_peer_games = peers.len();
+    let peer_source = if live_peer_games >= 12 {
+        PeerBaselineSource::LiveCohort
+    } else if live_peer_games >= 4 {
+        PeerBaselineSource::Blended
+    } else {
+        PeerBaselineSource::RatingNorms
+    };
+
+    // Build peer curve aligned with report.curve checkpoints.
+    let mut peer_curve: Vec<(u32, f64)> = Vec::new();
+    if clocked_games > 0 {
+        peer_curve.push((0, 100.0));
+        for cp_point in &curve {
+            let mv = cp_point.move_number;
+            if mv == 0 {
+                continue;
+            }
+            if let Some(ci) = CHECKPOINTS.iter().position(|&c| c == mv) {
+                let vals: Vec<f64> = peers.iter().filter_map(|p| p.cp_pcts[ci]).collect();
+                if vals.len() >= 4 {
+                    let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+                    peer_curve.push((mv, avg));
+                } else {
+                    // Fallback anchored to ideal curve slightly shifted for rating band.
+                    let shift = (norms.move20_reserve.0 - ideal_remaining_fraction(20, 40) * 100.0)
+                        * if mv <= 20 { mv as f64 / 20.0 } else { (40.0 - mv.min(40) as f64) / 20.0 };
+                    peer_curve.push((mv, (cp_point.ideal_pct + shift * 0.5).clamp(5.0, 100.0)));
+                }
+            }
+        }
+    }
+
+    let blend_stat = |live_vals: &[f64], norm: (f64, f64)| -> (f64, f64) {
+        if let Some((lm, ls)) = mean_std(live_vals) {
+            if live_vals.len() >= 12 {
+                (lm, ls.max(norm.1 * 0.5))
+            } else if live_vals.len() >= 4 {
+                let alpha = (live_vals.len() as f64 / 12.0).clamp(0.25, 0.85);
+                let bm = alpha * lm + (1.0 - alpha) * norm.0;
+                let bs = (alpha * ls + (1.0 - alpha) * norm.1).max(norm.1 * 0.5);
+                (bm, bs)
+            } else {
+                norm
+            }
+        } else {
+            norm
+        }
+    };
+
+    let peer_comparison = (clocked_games > 0).then(|| {
+        let mut metrics = Vec::with_capacity(5);
+        if let Some(m20) = curve
+            .iter()
+            .find(|p| p.move_number == 20)
+            .and_then(|p| p.actual_pct)
+        {
+            let live: Vec<f64> = peers.iter().filter_map(|p| p.cp_pcts[3]).collect();
+            let (pm, ps) = blend_stat(&live, norms.move20_reserve);
+            metrics.push(build_peer_metric(
+                "move20_reserve",
+                "Move-20 Clock Reserve",
+                m20,
+                pm,
+                ps,
+                "%",
+                PeerMetricPolarity::NeutralBalance,
+                "Drains faster",
+                "More reserve",
+                "Remaining clock share at move 20 vs rating-group mean (Move 1 discounted).".to_string(),
+                false,
+            ));
+        }
+        if let Some((mv, _)) = prep_exit_move {
+            let live: Vec<f64> = peers
+                .iter()
+                .filter_map(|p| p.prep_exit_move.map(|v| v as f64))
+                .collect();
+            let (pm, ps) = blend_stat(&live, norms.prep_depth);
+            metrics.push(build_peer_metric(
+                "prep_depth",
+                "Prep Depth",
+                mv as f64,
+                pm,
+                ps,
+                "moves",
+                PeerMetricPolarity::HigherBetter,
+                "Exits earlier",
+                "Deeper prep",
+                "Median move where fast opening play gives way to the first major think.".to_string(),
+                false,
+            ));
+        }
+        if sum_w > 0.0 {
+            let player_dt = player_deep_tank_wsum / sum_w;
+            let live_dt: Vec<f64> = peers.iter().map(|p| p.deep_tank_rate_pct).collect();
+            let (pm, ps) = blend_stat(&live_dt, norms.deep_tank_rate);
+            metrics.push(build_peer_metric(
+                "overthink_proxy",
+                "Deep-Tank / Overthink Rate",
+                player_dt,
+                pm,
+                ps,
+                "%",
+                PeerMetricPolarity::LowerBetter,
+                "Fewer long tanks",
+                "More long tanks",
+                "Share of moves spending >3x your median think and >=8% of remaining clock. Run Standard/Thorough to separate flat overthinks from critical invests.".to_string(),
+                false,
+            ));
+
+            let player_rush = player_rush_wsum / sum_w;
+            let live_rush: Vec<f64> = peers.iter().map(|p| p.fast_mg_rush_rate_pct).collect();
+            let (pm, ps) = blend_stat(&live_rush, norms.fast_mg_rush_rate);
+            metrics.push(build_peer_metric(
+                "rush_proxy",
+                "Fast Middlegame Play (Rush)",
+                player_rush,
+                pm,
+                ps,
+                "%",
+                PeerMetricPolarity::LowerBetter,
+                "More deliberate",
+                "Plays faster",
+                "Share of moves 11–35 played rapidly while >35% clock remained. Run Standard/Thorough to verify rushed mistakes.".to_string(),
+                false,
+            ));
+        }
+        let live_tt: Vec<f64> = peers
+            .iter()
+            .map(|p| if p.in_time_trouble { 100.0 } else { 0.0 })
+            .collect();
+        let (tt_pm, tt_ps) = blend_stat(&live_tt, norms.time_trouble_rate);
+        metrics.push(build_peer_metric(
+            "time_trouble",
+            "Time-Trouble Exposure",
+            tt_rate,
+            tt_pm,
+            tt_ps.max(8.0),
+            "%",
+            PeerMetricPolarity::LowerBetter,
+            "Less TT",
+            "More TT",
+            "Share of clocked games dropping into time trouble (<5m classical, <30s rapid, <10s blitz).".to_string(),
+            false,
+        ));
+        let takeaway = compose_peer_takeaway(&band_label, &metrics);
+        PeerClockComparison {
+            player_elo,
+            rating_band_label: band_label,
+            source: peer_source,
+            live_peer_games,
+            peer_curve,
+            metrics,
+            takeaway,
+        }
     });
 
     ClockAnalysisReport {
@@ -1508,14 +2591,18 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
         effective_games,
         games_analyzed: clocked_games,
         games_scanned,
+        engine_games_analyzed: 0,
         has_more_unscanned,
         ewma_score: ewma,
         archetype,
         time_trouble_rate_pct: tt_rate,
         prep_exit_move,
+        endgame_start_move,
         curve,
         time_complexity_r: None,
         state_buckets: Vec::new(),
+        scatter_points: Vec::new(),
+        peer_comparison,
         endgame_stats,
         key_moments: top_thinks,
         generated_at_unix: std::time::SystemTime::now()
@@ -1526,60 +2613,111 @@ pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
 }
 
 /// Enrich a [`ClockAnalysisReport`] from reviewed moves (from one or more games)
-/// so Standard/Thorough runs correlate move times, complexity, and errors.
+/// so Standard/Thorough runs correlate move times, complexity, and errors,
+/// emit scatter-plot points, split `Clutch` into its own bucket, and compute
+/// apple-to-apple opponent peer benchmarks.
 pub fn enrich_report_from_reviews(
     report: &mut ClockAnalysisReport,
     level: ClockAnalysisLevel,
     reviewed_games: &[(String, &Game, Color, Vec<MoveReview>)],
 ) {
     report.level = level;
+    report.engine_games_analyzed = reviewed_games.len();
     let mut xs_time = Vec::new();
     let mut ys_comp = Vec::new();
+    let mut opp_xs_time = Vec::new();
+    let mut opp_ys_comp = Vec::new();
     let mut moments = Vec::new();
+    let mut scatter_priority: Vec<ClockScatterPoint> = Vec::new();
+    let mut scatter_normal: Vec<ClockScatterPoint> = Vec::new();
 
-    let mut b_rushed = ClockStateBucket {
-        label: "Rushed (ample clock)".to_string(),
-        ..Default::default()
-    };
-    let mut b_tt = ClockStateBucket {
-        label: "Time trouble".to_string(),
-        ..Default::default()
-    };
-    let mut b_over = ClockStateBucket {
-        label: "Long think / Overthink".to_string(),
-        ..Default::default()
-    };
-    let mut b_normal = ClockStateBucket {
-        label: "Normal pacing".to_string(),
-        ..Default::default()
-    };
-    let mut acc_sums = [0.0f64; 4];
-    let mut acc_cnts = [0usize; 4];
-    let mut cx_sums = [0.0f64; 4];
-    let mut cx_cnts = [0usize; 4];
+    // 5 ordered buckets: Normal, Clutch, Rushed, Overthink, Time Trouble
+    let mut buckets = [
+        ClockStateBucket {
+            label: "Normal pacing".to_string(),
+            ..Default::default()
+        },
+        ClockStateBucket {
+            label: "🎯 Clutch (Deep Critical)".to_string(),
+            ..Default::default()
+        },
+        ClockStateBucket {
+            label: "⚡ Rushed (Ample Clock)".to_string(),
+            ..Default::default()
+        },
+        ClockStateBucket {
+            label: "⏳ Overthink (Flat/Decided)".to_string(),
+            ..Default::default()
+        },
+        ClockStateBucket {
+            label: "🔥 Time Trouble".to_string(),
+            ..Default::default()
+        },
+    ];
+    let mut acc_sums = [0.0f64; 5];
+    let mut acc_cnts = [0usize; 5];
+    let mut cx_sums = [0.0f64; 5];
+    let mut cx_cnts = [0usize; 5];
+
+    let mut opp_moves_total = 0usize;
+    let mut opp_bucket_moves = [0usize; 5];
+    let mut opp_acc_sums = [0.0f64; 5];
+    let mut opp_acc_cnts = [0usize; 5];
+
     let mut eg_acc_sum = 0.0f64;
     let mut eg_acc_cnt = 0usize;
     let mut eg_blunders = 0usize;
 
     for (g_lbl, game, target_color, moves) in reviewed_games {
-        let (_, tc_base, inc) = {
-            let (_, b, i, _) = parse_tc_stages(game.header("TimeControl"));
-            ((), b, i)
+        let (_, tc_base, inc, _) = parse_tc_stages(game.header("TimeControl"));
+        let median_for = |side: Color| -> f64 {
+            let mut dts: Vec<f64> = moves
+                .iter()
+                .filter(|m| m.color == side)
+                .filter_map(|m| m.move_time_secs)
+                .collect();
+            dts.sort_by(|a, b| a.total_cmp(b));
+            dts.get(dts.len() / 2).copied().unwrap_or(10.0).max(2.0)
         };
-        let mut median_dt = moves
-            .iter()
-            .filter(|m| m.color == *target_color)
-            .filter_map(|m| m.move_time_secs)
-            .collect::<Vec<_>>();
-        median_dt.sort_by(|a, b| a.total_cmp(b));
-        let med = median_dt.get(median_dt.len() / 2).copied().unwrap_or(10.0).max(2.0);
-        let mut prev_rem = tc_base;
+        let med_player = median_for(*target_color);
+        let med_opp = median_for(target_color.other());
+        let mut prev_rem_w = tc_base;
+        let mut prev_rem_b = tc_base;
 
-        for mov in moves.iter().filter(|m| m.color == *target_color) {
-            let prev_before = prev_rem;
+        for mov in moves {
+            let prev_slot = match mov.color {
+                Color::White => &mut prev_rem_w,
+                Color::Black => &mut prev_rem_b,
+            };
+            let prev_before = *prev_slot;
             if let Some(rem) = mov.clock_remaining_secs {
-                prev_rem = Some(rem);
+                *prev_slot = Some(rem);
             }
+            let is_player = mov.color == *target_color;
+            let bucket_idx = match mov.time_tag {
+                None => 0,
+                Some(TimeManagementTag::Clutch) => 1,
+                Some(TimeManagementTag::Rushed) => 2,
+                Some(TimeManagementTag::Overthink) => 3,
+                Some(TimeManagementTag::TimeTrouble) => 4,
+            };
+
+            if !is_player {
+                if let Some(dt) = mov.move_time_secs {
+                    opp_moves_total += 1;
+                    opp_bucket_moves[bucket_idx] += 1;
+                    if let Some(cx) = mov.complexity {
+                        opp_xs_time.push((dt / med_opp).clamp(0.0, 8.0));
+                        opp_ys_comp.push(cx);
+                    }
+                    if let Some(acc) = mov.accuracy {
+                        opp_acc_sums[bucket_idx] += acc;
+                        opp_acc_cnts[bucket_idx] += 1;
+                    }
+                }
+                continue;
+            }
+
             if mov.number > 40 {
                 if let Some(acc) = mov.accuracy {
                     eg_acc_sum += acc;
@@ -1592,16 +2730,61 @@ pub fn enrich_report_from_reviews(
             let Some(dt) = mov.move_time_secs else {
                 continue;
             };
-            if let Some(cx) = mov.complexity {
-                xs_time.push((dt / med).clamp(0.0, 8.0));
-                ys_comp.push(cx);
-            }
-            let (bucket_idx, bucket) = match mov.time_tag {
-                Some(TimeManagementTag::Rushed) => (0, &mut b_rushed),
-                Some(TimeManagementTag::TimeTrouble) => (1, &mut b_tt),
-                Some(TimeManagementTag::Overthink) => (2, &mut b_over),
-                Some(TimeManagementTag::Clutch) | None => (3, &mut b_normal),
+            let rel_time = (dt / med_player).clamp(0.0, 8.0);
+            let fen = game
+                .nodes
+                .get(mov.node)
+                .map(|n| {
+                    crate::chess::Fen::from_position(&n.pos, crate::chess::EnPassantMode::Legal)
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let mv_lbl = if mov.color == Color::White {
+                format!("{}. {}", mov.number, mov.san)
+            } else {
+                format!("{}… {}", mov.number, mov.san)
             };
+            let win_drop = mov
+                .win_before
+                .zip(mov.win_after)
+                .map(|(b, a)| (b - a).max(0.0))
+                .unwrap_or(0.0);
+            if let Some(cx) = mov.complexity {
+                xs_time.push(rel_time);
+                ys_comp.push(cx);
+                let quality_code = match mov.quality {
+                    Quality::Inaccuracy => 1,
+                    Quality::Mistake => 2,
+                    Quality::Blunder => 3,
+                    _ => 0,
+                };
+                let tag_code = match mov.time_tag {
+                    None => 0,
+                    Some(TimeManagementTag::Rushed) => 1,
+                    Some(TimeManagementTag::Overthink) => 2,
+                    Some(TimeManagementTag::TimeTrouble) => 3,
+                    Some(TimeManagementTag::Clutch) => 4,
+                };
+                let sp = ClockScatterPoint {
+                    game_label: g_lbl.clone(),
+                    move_label: mv_lbl.clone(),
+                    node: mov.node,
+                    fen: fen.clone(),
+                    complexity: cx,
+                    rel_time: rel_time.min(5.0),
+                    move_time_secs: dt,
+                    remaining_secs: mov.clock_remaining_secs.unwrap_or(0.0),
+                    quality_code,
+                    win_drop_pct: win_drop,
+                    tag_code,
+                };
+                if quality_code >= 2 || tag_code != 0 {
+                    scatter_priority.push(sp);
+                } else {
+                    scatter_normal.push(sp);
+                }
+            }
+            let bucket = &mut buckets[bucket_idx];
             bucket.moves += 1;
             match mov.quality {
                 Quality::Inaccuracy => bucket.inaccuracies += 1,
@@ -1618,26 +2801,11 @@ pub fn enrich_report_from_reviews(
                 cx_cnts[bucket_idx] += 1;
             }
             if let Some(tag) = mov.time_tag {
-                let win_drop = mov
-                    .win_before
-                    .zip(mov.win_after)
-                    .map(|(b, a)| (b - a).max(0.0));
-                let mv_lbl = if mov.color == Color::White {
-                    format!("{}. {}", mov.number, mov.san)
-                } else {
-                    format!("{}… {}", mov.number, mov.san)
-                };
-                let fen = game
-                    .nodes
-                    .get(mov.node)
-                    .map(|n| {
-                        crate::chess::Fen::from_position(&n.pos, crate::chess::EnPassantMode::Legal)
-                            .to_string()
-                    })
-                    .unwrap_or_default();
                 let rem_now = mov.clock_remaining_secs.unwrap_or(0.0);
                 let inferred_prev = prev_before.or_else(|| {
-                    (mov.clock_remaining_secs.is_some()).then(|| (rem_now + dt - inc).max(rem_now))
+                    mov.clock_remaining_secs
+                        .is_some()
+                        .then(|| (rem_now + dt - inc).max(rem_now))
                 });
                 moments.push(ClockMoment {
                     game_label: g_lbl.clone(),
@@ -1648,7 +2816,7 @@ pub fn enrich_report_from_reviews(
                     move_time_secs: dt,
                     remaining_secs: rem_now,
                     complexity: mov.complexity,
-                    win_drop_pct: win_drop,
+                    win_drop_pct: (win_drop > 0.0).then_some(win_drop),
                     note: crate::review::explain_move(mov)
                         .unwrap_or_else(|| tag.tooltip().to_string()),
                     move_uci: (!mov.played.is_empty()).then(|| mov.played.clone()),
@@ -1668,23 +2836,145 @@ pub fn enrich_report_from_reviews(
         eg.endgame_blunders = eg_blunders;
     }
 
-    let finalize = |mut b: ClockStateBucket, idx: usize| -> ClockStateBucket {
+    let player_total_moves: usize = buckets.iter().map(|b| b.moves).sum();
+    for (idx, b) in buckets.iter_mut().enumerate() {
         if acc_cnts[idx] > 0 {
             b.avg_accuracy = Some(acc_sums[idx] / acc_cnts[idx] as f64);
         }
         if cx_cnts[idx] > 0 {
             b.avg_complexity = Some(cx_sums[idx] / cx_cnts[idx] as f64);
         }
-        b
-    };
+        if opp_acc_cnts[idx] >= 8 {
+            b.peer_avg_accuracy = Some(opp_acc_sums[idx] / opp_acc_cnts[idx] as f64);
+        }
+        if opp_moves_total >= 20 {
+            b.peer_move_share_pct = Some(opp_bucket_moves[idx] as f64 / opp_moves_total as f64 * 100.0);
+        }
+    }
+
+    // Cap scatter points at 600, keeping all priority (tagged/mistake/blunder) points.
+    const MAX_SCATTER: usize = 600;
+    let mut scatter_points = scatter_priority;
+    if scatter_points.len() > MAX_SCATTER {
+        scatter_points.truncate(MAX_SCATTER);
+    } else {
+        let room = MAX_SCATTER - scatter_points.len();
+        if scatter_normal.len() <= room {
+            scatter_points.extend(scatter_normal);
+        } else if room > 0 {
+            let step = scatter_normal.len() as f64 / room as f64;
+            for i in 0..room {
+                let idx = ((i as f64 * step) as usize).min(scatter_normal.len() - 1);
+                scatter_points.push(scatter_normal[idx].clone());
+            }
+        }
+    }
 
     report.time_complexity_r = pearson_correlation(&xs_time, &ys_comp);
-    report.state_buckets = vec![
-        finalize(b_rushed, 0),
-        finalize(b_tt, 1),
-        finalize(b_over, 2),
-        finalize(b_normal, 3),
-    ];
+    report.state_buckets = buckets.to_vec();
+    report.scatter_points = scatter_points;
+
+    // Upgrade peer_comparison with engine-verified behavioral rates (opponent cohort when large enough).
+    if player_total_moves >= 10 {
+        let opp_r = pearson_correlation(&opp_xs_time, &opp_ys_comp);
+        let elo = report.peer_comparison.as_ref().and_then(|pc| pc.player_elo);
+        let norms = rating_band_clock_norms(elo);
+        let band_label = rating_band_label(elo);
+
+        let p_clutch = report.state_buckets[1].moves as f64 / player_total_moves as f64 * 100.0;
+        let p_rush = report.state_buckets[2].moves as f64 / player_total_moves as f64 * 100.0;
+        let p_over = report.state_buckets[3].moves as f64 / player_total_moves as f64 * 100.0;
+
+        let opp_has_cohort = opp_moves_total >= 40;
+        let peer_over = if opp_has_cohort {
+            opp_bucket_moves[3] as f64 / opp_moves_total as f64 * 100.0
+        } else {
+            norms.overthink_engine_pct.0
+        };
+        let peer_rush = if opp_has_cohort {
+            opp_bucket_moves[2] as f64 / opp_moves_total as f64 * 100.0
+        } else {
+            norms.rush_engine_pct.0
+        };
+        let peer_clutch = if opp_has_cohort {
+            opp_bucket_moves[1] as f64 / opp_moves_total as f64 * 100.0
+        } else {
+            norms.clutch_engine_pct.0
+        };
+        let peer_r = opp_r.unwrap_or(norms.complexity_r.0);
+
+        let pc = report.peer_comparison.get_or_insert_with(|| PeerClockComparison {
+            player_elo: elo,
+            rating_band_label: band_label.clone(),
+            source: if opp_has_cohort {
+                PeerBaselineSource::Blended
+            } else {
+                PeerBaselineSource::RatingNorms
+            },
+            live_peer_games: reviewed_games.len(),
+            peer_curve: Vec::new(),
+            metrics: Vec::new(),
+            takeaway: String::new(),
+        });
+        pc.metrics
+            .retain(|m| m.id != "overthink_proxy" && m.id != "rush_proxy" && !m.engine_derived);
+        pc.metrics.push(build_peer_metric(
+            "overthink_engine",
+            "Overthinking (Flat/Decided)",
+            p_over,
+            peer_over,
+            norms.overthink_engine_pct.1,
+            "%",
+            PeerMetricPolarity::LowerBetter,
+            "Leaner pacing",
+            "Overthinks more",
+            "Engine-verified share of moves burning >8% clock and >3x median in flat or already-decided positions.".to_string(),
+            true,
+        ));
+        pc.metrics.push(build_peer_metric(
+            "rush_engine",
+            "Impulsive Rushed Errors",
+            p_rush,
+            peer_rush,
+            norms.rush_engine_pct.1,
+            "%",
+            PeerMetricPolarity::LowerBetter,
+            "More composed",
+            "Rushes more",
+            "Engine-verified share of moves making critical mistakes rapidly while ample clock remained.".to_string(),
+            true,
+        ));
+        pc.metrics.push(build_peer_metric(
+            "clutch_engine",
+            "Clutch Deep Finds",
+            p_clutch,
+            peer_clutch,
+            norms.clutch_engine_pct.1,
+            "%",
+            PeerMetricPolarity::HigherBetter,
+            "Fewer clutch finds",
+            "Stronger clutch",
+            "Share of moves investing deep time on critical positions and finding the engine's #1 move.".to_string(),
+            true,
+        ));
+        if let Some(pr) = report.time_complexity_r {
+            pc.metrics.push(build_peer_metric(
+                "complexity_fit",
+                "Time–Complexity Fit (r)",
+                pr,
+                peer_r,
+                norms.complexity_r.1,
+                "r",
+                PeerMetricPolarity::HigherBetter,
+                "Weaker fit",
+                "Sharper allocation",
+                "Pearson correlation between normalized think time and 4-signal Position Complexity.".to_string(),
+                true,
+            ));
+        }
+        pc.takeaway = compose_peer_takeaway(&pc.rating_band_label, &pc.metrics);
+    }
+
     if !moments.is_empty() {
         moments.sort_by(|a, b| {
             b.win_drop_pct
@@ -1692,7 +2982,7 @@ pub fn enrich_report_from_reviews(
                 .total_cmp(&a.win_drop_pct.unwrap_or(0.0))
                 .then_with(|| b.move_time_secs.total_cmp(&a.move_time_secs))
         });
-        moments.truncate(16);
+        moments.truncate(20);
         report.key_moments = moments;
     }
 }
@@ -1917,5 +3207,227 @@ mod tests {
         assert_eq!(parsed.decay_mode, rep.decay_mode);
         assert_eq!(parsed.key_moments[0].prev_remaining_secs, rep.key_moments[0].prev_remaining_secs);
         assert!(rep.to_markdown().contains("Endgame Clock Usage (Move 41+)"));
+    }
+
+    #[test]
+    fn phase_detection_and_endgame_start_move() {
+        let start = Chess::default();
+        assert_eq!(board_piece_phase(&start), 24);
+        assert_eq!(rating_band_label(Some(2050)), "2000–2199 Elo");
+        assert_eq!(rating_band_label(Some(1100)), "<1200 Elo");
+        assert_eq!(rating_band_label(Some(2750)), "2600+ Elo");
+        assert_eq!(rating_band_label(None), "All peers");
+
+        // Trade-down into a pure rook endgame (phase = 4 <= 8) at move 18.
+        let pgn = b"[Event \"EndgamePhase\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[Date \"2026.07.01\"]\n[TimeControl \"900+10\"]\n\n\
+1. e4 {[%clk 0:15:00]} 1... e5 {[%clk 0:15:00]} \
+2. d4 {[%clk 0:14:55]} 2... exd4 {[%clk 0:14:55]} \
+3. Qxd4 {[%clk 0:14:50]} 3... Nc6 {[%clk 0:14:50]} \
+4. Qa4 {[%clk 0:14:40]} 4... Nf6 {[%clk 0:14:40]} \
+5. Nc3 {[%clk 0:14:30]} 5... d5 {[%clk 0:14:30]} \
+6. exd5 {[%clk 0:14:20]} 6... Nxd5 {[%clk 0:14:20]} \
+7. Nxd5 {[%clk 0:14:10]} 7... Qxd5 {[%clk 0:14:10]} \
+8. Nf3 {[%clk 0:14:00]} 8... Bd7 {[%clk 0:14:00]} \
+9. Be3 {[%clk 0:13:40]} 9... Bc5 {[%clk 0:13:40]} \
+10. Bxc5 {[%clk 0:13:20]} 10... Qxc5 {[%clk 0:13:20]} \
+11. O-O-O {[%clk 0:13:00]} 11... O-O-O {[%clk 0:13:00]} \
+12. Bb5 {[%clk 0:12:40]} 12... a6 {[%clk 0:12:40]} \
+13. Bxc6 {[%clk 0:12:20]} 13... Bxc6 {[%clk 0:12:20]} \
+14. Rxd8+ {[%clk 0:12:00]} 14... Rxd8 {[%clk 0:12:00]} \
+15. Qg4+ {[%clk 0:11:40]} 15... f5 {[%clk 0:11:40]} \
+16. Qh3 {[%clk 0:11:20]} 16... Bxf3 {[%clk 0:11:20]} \
+17. Qxf3 {[%clk 0:11:00]} 17... Qd5 {[%clk 0:11:00]} \
+18. Qxd5 {[%clk 0:10:40]} 18... Rxd5 {[%clk 0:10:40]} *\n";
+        let games = crate::domain::parse_pgn(pgn).unwrap();
+        let rep = build_quick_report("Alice", "phase-test", &games, 1, false, |n| n == "Alice");
+        assert_eq!(rep.endgame_start_move, Some(18));
+    }
+
+    #[test]
+    fn peer_comparison_supports_norms_and_live_cohort() {
+        let make_game = |white: &str, black: &str, w_elo: u16, b_elo: u16, w_drop: u32, b_drop: u32| -> String {
+            let mut s = format!(
+                "[Event \"Peer\"]\n[White \"{white}\"]\n[Black \"{black}\"]\n[WhiteElo \"{w_elo}\"]\n[BlackElo \"{b_elo}\"]\n[Date \"2026.06.01\"]\n[TimeControl \"900+0\"]\n\n"
+            );
+            for mv in 1..=22u32 {
+                let wr = 900u32.saturating_sub(mv * w_drop);
+                let br = 900u32.saturating_sub(mv * b_drop);
+                let (ws, bs) = if mv % 2 == 1 { ("Nf3", "Nf6") } else { ("Ng1", "Ng8") };
+                s.push_str(&format!(
+                    "{mv}. {ws} {{[%clk {}]}} {mv}... {bs} {{[%clk {}]}} ",
+                    format_clock_readout(wr as f64),
+                    format_clock_readout(br as f64),
+                ));
+            }
+            s.push_str("*\n\n");
+            s
+        };
+
+        // Single game -> RatingNorms fallback
+        let single_pgn = make_game("Alice", "Opp0", 2050, 2040, 35, 15);
+        let single_games = crate::domain::parse_pgn(single_pgn.as_bytes()).unwrap();
+        let norm_rep = build_quick_report_full(
+            "Alice",
+            "norm-test",
+            &single_games,
+            1,
+            false,
+            ClockDecayMode::AllEqual,
+            Some(2050),
+            &[],
+            |n| n == "Alice",
+        );
+        let pc = norm_rep.peer_comparison.as_ref().expect("peer comparison present");
+        assert_eq!(pc.source, PeerBaselineSource::RatingNorms);
+        assert_eq!(pc.rating_band_label, "2000–2199 Elo");
+        assert!(!pc.peer_curve.is_empty());
+        assert!(pc.metrics.iter().any(|m| m.id == "time_trouble"));
+
+        // 14 games against different peers -> LiveCohort baseline
+        let mut cohort_pgn = String::new();
+        for i in 0..14 {
+            cohort_pgn.push_str(&make_game("Alice", &format!("Peer{i}"), 2050, 2050, 35, 12));
+        }
+        let cohort_games = crate::domain::parse_pgn(cohort_pgn.as_bytes()).unwrap();
+        let live_rep = build_quick_report_full(
+            "Alice",
+            "live-test",
+            &cohort_games,
+            14,
+            false,
+            ClockDecayMode::AllEqual,
+            Some(2050),
+            &[],
+            |n| n == "Alice",
+        );
+        let lpc = live_rep.peer_comparison.as_ref().expect("live peer comparison present");
+        assert_eq!(lpc.source, PeerBaselineSource::LiveCohort);
+        assert_eq!(lpc.live_peer_games, 14);
+        let m20 = lpc.metrics.iter().find(|m| m.id == "move20_reserve").unwrap();
+        assert!(m20.player_value < m20.peer_mean, "Alice drains faster than peers");
+        assert!(m20.z_score < 0.0);
+        assert!(live_rep.to_markdown().contains("## Peer Comparison"));
+    }
+
+    #[test]
+    fn enrich_splits_clutch_builds_scatter_and_upgrades_peer_metrics() {
+        let mut pgn = String::from(
+            "[Event \"Enrich\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[WhiteElo \"2100\"]\n[BlackElo \"2100\"]\n[Date \"2026.06.01\"]\n[TimeControl \"900+10\"]\n\n",
+        );
+        for mv in 1..=14u32 {
+            let (ws, bs) = if mv % 2 == 1 { ("Nf3", "Nf6") } else { ("Ng1", "Ng8") };
+            pgn.push_str(&format!(
+                "{mv}. {ws} {{[%clk {}]}} {mv}... {bs} {{[%clk {}]}} ",
+                format_clock_readout((900 - mv * 20) as f64),
+                format_clock_readout((900 - mv * 20) as f64),
+            ));
+        }
+        pgn.push_str("*\n");
+        let games = crate::domain::parse_pgn(pgn.as_bytes()).unwrap();
+        let game = &games[0];
+        let mut rep = build_quick_report("Alice", "enrich-test", &games, 1, false, |n| n == "Alice");
+
+        let mainline = game.mainline();
+        let mut reviews = Vec::new();
+        for (i, &node) in mainline.iter().enumerate() {
+            let ply = game.nodes[node].mv.as_ref().unwrap();
+            let tag = match (ply.color, i) {
+                (Color::White, 4) => Some(TimeManagementTag::Clutch),
+                (Color::White, 8) => Some(TimeManagementTag::Rushed),
+                (Color::White, 12) => Some(TimeManagementTag::Overthink),
+                (Color::White, 16) => Some(TimeManagementTag::TimeTrouble),
+                _ => None,
+            };
+            reviews.push(MoveReview {
+                node,
+                number: ply.number,
+                color: ply.color,
+                san: ply.san.clone(),
+                played: ply.uci.clone(),
+                eval_before: None,
+                eval_after: None,
+                best: None,
+                best_pv: Vec::new(),
+                cp_loss: None,
+                win_before: Some(55.0),
+                win_after: Some(if tag == Some(TimeManagementTag::Rushed) { 35.0 } else { 54.0 }),
+                accuracy: Some(if tag == Some(TimeManagementTag::Rushed) { 45.0 } else { 90.0 }),
+                quality: if tag == Some(TimeManagementTag::Rushed) {
+                    Quality::Blunder
+                } else {
+                    Quality::Best
+                },
+                criticality: Some(15.0),
+                is_brilliant: false,
+                is_only_move_great: false,
+                move_time_secs: Some(if tag == Some(TimeManagementTag::Overthink) { 90.0 } else { 15.0 }),
+                clock_remaining_secs: Some(600.0),
+                clock_effort: Some(0.05),
+                complexity: Some(25.0 + (i as f64) * 2.0),
+                time_tag: tag,
+                from_cache: false,
+            });
+        }
+        enrich_report_from_reviews(
+            &mut rep,
+            ClockAnalysisLevel::Thorough,
+            &[("Alice – Bob".to_string(), game, Color::White, reviews)],
+        );
+        assert_eq!(ClockAnalysisLevel::Thorough.engine_depth(), Some(16));
+        assert_eq!(rep.engine_games_analyzed, 1);
+        assert_eq!(rep.state_buckets.len(), 5);
+        assert!(rep.state_buckets[1].label.contains("Clutch"));
+        assert_eq!(rep.state_buckets[1].moves, 1);
+        assert_eq!(rep.state_buckets[2].moves, 1);
+        assert_eq!(rep.state_buckets[3].moves, 1);
+        assert_eq!(rep.state_buckets[4].moves, 1);
+        assert_eq!(rep.scatter_points.len(), 14);
+        assert!(rep.peer_comparison.as_ref().unwrap().metrics.iter().any(|m| m.engine_derived));
+
+        // Round-trip v2 JSON and verify legacy v1 JSON without new fields still parses
+        let json_v2 = rep.to_json();
+        let parsed_v2 = ClockAnalysisReport::from_json(&json_v2).unwrap();
+        assert_eq!(parsed_v2.scatter_points.len(), 14);
+        assert_eq!(parsed_v2.state_buckets.len(), 5);
+        assert_eq!(parsed_v2.engine_games_analyzed, 1);
+
+        let legacy_v1 = r#"{
+            "subject_name": "Legacy",
+            "cache_key": "k",
+            "level": "quick",
+            "games_analyzed": 1,
+            "games_scanned": 1,
+            "archetype": "balanced",
+            "time_trouble_rate_pct": 10.0,
+            "curve": [],
+            "state_buckets": [],
+            "key_moments": []
+        }"#;
+        let parsed_v1 = ClockAnalysisReport::from_json(legacy_v1).unwrap();
+        assert_eq!(parsed_v1.subject_name, "Legacy");
+        assert!(parsed_v1.scatter_points.is_empty());
+        assert!(parsed_v1.peer_comparison.is_none());
+        assert_eq!(parsed_v1.endgame_start_move, None);
+    }
+
+    #[test]
+    fn fast_opening_skip_and_engine_estimate_work() {
+        let pgn = b"[Event \"Fast\"]\n[White \"A\"]\n[Black \"B\"]\n[Date \"2026.06.01\"]\n[TimeControl \"900+0\"]\n\n\
+1. e4 {[%clk 0:15:00]} 1... e5 {[%clk 0:15:00]} \
+2. Nf3 {[%clk 0:14:58]} 2... Nc6 {[%clk 0:14:57]} \
+3. Bb5 {[%clk 0:14:55]} 3... a6 {[%clk 0:14:54]} \
+4. Ba4 {[%clk 0:12:00]} 4... Nf6 {[%clk 0:14:50]} \
+5. O-O {[%clk 0:11:30]} 5... Be7 {[%clk 0:14:20]} *\n";
+        let games = crate::domain::parse_pgn(pgn).unwrap();
+        let skip = fast_opening_skip_plies(&games[0]);
+        assert_eq!(skip, 6);
+
+        let jobs = vec![("A – B".to_string(), games[0].clone(), Color::White)];
+        let est_std = estimate_engine_run(&jobs, ClockAnalysisLevel::Standard, None, 4, None, None).unwrap();
+        let est_th = estimate_engine_run(&jobs, ClockAnalysisLevel::Thorough, None, 4, None, None).unwrap();
+        assert_eq!(est_std.games_selected, 1);
+        assert_eq!(est_std.total_positions, 5); // 10 plies - 6 skipped + 1 parent
+        assert!(est_th.max_secs > est_std.max_secs);
+        assert!(estimate_engine_run(&jobs, ClockAnalysisLevel::Quick, None, 4, None, None).is_none());
     }
 }

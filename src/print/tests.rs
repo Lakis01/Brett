@@ -724,8 +724,12 @@ fn clock_report_bundle_renders_arrows_larger_diagrams_numeric_ticks_and_clock_dr
 
     assert!(typ_src.contains("5.8cm"), "diagrams should be enlarged to 5.8cm");
     assert!(typ_src.contains("#clock_drop("), "clock drop graphic should be emitted");
+    assert!(typ_src.contains("== Peer Comparison"), "peer comparison table should be emitted");
     assert!(!curve_svg.contains(">m25<"), "curve ticks should be numeric, not m25");
     assert!(curve_svg.contains(">0<"), "curve should start at move 0");
+    assert!(curve_svg.contains("Prep"), "curve SVG should mark prep phase");
+    assert!(curve_svg.contains("Middlegame") || curve_svg.contains(">MG<"), "curve SVG should mark middlegame phase");
+    assert!(curve_svg.contains("Endgame"), "curve SVG should mark endgame phase");
     assert!(diag_svg.contains("move-arrow-head"), "moment diagram should include move arrow");
 
     std::fs::remove_dir_all(&dir).unwrap();
