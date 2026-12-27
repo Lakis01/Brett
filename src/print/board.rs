@@ -15,8 +15,18 @@ const TEXT: &str = "#333333";
 
 const ATTRIBUTION: &str = "<!-- Pieces: cburnett by Colin M. L. Burnett, CC BY-SA 3.0, https://creativecommons.org/licenses/by-sa/3.0/ -->";
 
-/// Render one position as a standalone SVG diagram.
+/// Render one position as a standalone SVG diagram (White at bottom, no arrow).
 pub(super) fn board_svg(pos: &Chess) -> String {
+    board_svg_oriented_with_arrow(pos, Color::White, None)
+}
+
+/// Render one position as a standalone SVG diagram with optional Black orientation
+/// and an explicit vector move arrow (`from` → `to`) showing where the piece stood before.
+pub(super) fn board_svg_oriented_with_arrow(
+    pos: &Chess,
+    orientation: Color,
+    arrow: Option<(Square, Square)>,
+) -> String {
     let mut svg = String::with_capacity(8 * 1024);
     svg.push_str(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 420\" width=\"420\" height=\"420\" role=\"img\" aria-label=\"Chess diagram\">\n",
@@ -24,11 +34,25 @@ pub(super) fn board_svg(pos: &Chess) -> String {
     svg.push_str(ATTRIBUTION);
     svg.push('\n');
 
-    for rank in 0..8i32 {
-        for file in 0..8i32 {
+    let sq_to_xy = |sq: Square| -> (i32, i32) {
+        let f = sq.file().to_u32() as i32;
+        let r = sq.rank().to_u32() as i32;
+        let (col, row) = match orientation {
+            Color::White => (f, 7 - r),
+            Color::Black => (7 - f, r),
+        };
+        (MARGIN + col * CELL, MARGIN + row * CELL)
+    };
+
+    for row in 0..8i32 {
+        for col in 0..8i32 {
+            let (file, rank) = match orientation {
+                Color::White => (col, 7 - row),
+                Color::Black => (7 - col, row),
+            };
             let dark = (file + rank) % 2 == 0;
-            let x = MARGIN + file * CELL;
-            let y = MARGIN + (7 - rank) * CELL;
+            let x = MARGIN + col * CELL;
+            let y = MARGIN + row * CELL;
             svg.push_str(&format!(
                 "<rect class=\"square\" x=\"{x}\" y=\"{y}\" width=\"{CELL}\" height=\"{CELL}\" fill=\"{}\"/>\n",
                 if dark { DARK } else { LIGHT }
@@ -36,8 +60,21 @@ pub(super) fn board_svg(pos: &Chess) -> String {
         }
     }
 
-    for file in 0..8 {
-        let x = MARGIN + file * CELL + CELL / 2;
+    if let Some((from, to)) = arrow {
+        for sq in [from, to] {
+            let (x, y) = sq_to_xy(sq);
+            svg.push_str(&format!(
+                "<rect class=\"highlight\" x=\"{x}\" y=\"{y}\" width=\"{CELL}\" height=\"{CELL}\" fill=\"#F6D860\" fill-opacity=\"0.42\"/>\n"
+            ));
+        }
+    }
+
+    for col in 0..8i32 {
+        let x = MARGIN + col * CELL + CELL / 2;
+        let file = match orientation {
+            Color::White => col,
+            Color::Black => 7 - col,
+        };
         let letter = (b'a' + file as u8) as char;
         for y in [16, 410] {
             svg.push_str(&format!(
@@ -46,8 +83,12 @@ pub(super) fn board_svg(pos: &Chess) -> String {
         }
     }
 
-    for rank in 0..8 {
-        let y = MARGIN + (7 - rank) * CELL + CELL / 2;
+    for row in 0..8i32 {
+        let y = MARGIN + row * CELL + CELL / 2;
+        let rank = match orientation {
+            Color::White => 7 - row,
+            Color::Black => row,
+        };
         let number = rank + 1;
         for x in [12, 402] {
             svg.push_str(&format!(
@@ -62,8 +103,7 @@ pub(super) fn board_svg(pos: &Chess) -> String {
             let Some(piece) = pos.board().piece_at(square) else {
                 continue;
             };
-            let x = MARGIN + file as i32 * CELL;
-            let y = MARGIN + (7 - rank as i32) * CELL;
+            let (x, y) = sq_to_xy(square);
             let (name, markup) = piece_assets(piece);
             svg.push_str(&format!(
                 "<g class=\"piece\" data-piece=\"{name}\" transform=\"translate({x} {y})\">"
@@ -73,9 +113,51 @@ pub(super) fn board_svg(pos: &Chess) -> String {
         }
     }
 
-    let (side, cy) = match pos.turn() {
-        Color::White => ("white", MARGIN + 7 * CELL + CELL / 2),
-        Color::Black => ("black", MARGIN + CELL / 2),
+    // Explicit vector move arrow (no <marker> tags so Typst/resvg render it identically).
+    if let Some((from, to)) = arrow
+        && from != to
+    {
+        let (fx, fy) = sq_to_xy(from);
+        let (tx, ty) = sq_to_xy(to);
+        let x1 = fx as f32 + CELL as f32 * 0.5;
+        let y1 = fy as f32 + CELL as f32 * 0.5;
+        let x2 = tx as f32 + CELL as f32 * 0.5;
+        let y2 = ty as f32 + CELL as f32 * 0.5;
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1.0 {
+            let ux = dx / len;
+            let uy = dy / len;
+            let px = -uy;
+            let py = ux;
+            let shorten = CELL as f32 * 0.24;
+            let tip_x = x2 - ux * shorten;
+            let tip_y = y2 - uy * shorten;
+            let head_len = CELL as f32 * 0.42;
+            let head_half_w = CELL as f32 * 0.23;
+            let base_x = tip_x - ux * head_len;
+            let base_y = tip_y - uy * head_len;
+            let lx = base_x + px * head_half_w;
+            let ly = base_y + py * head_half_w;
+            let rx = base_x - px * head_half_w;
+            let ry = base_y - py * head_half_w;
+            svg.push_str(&format!(
+                "<line class=\"move-arrow-shaft\" x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{base_x:.1}\" y2=\"{base_y:.1}\" stroke=\"#D98A1A\" stroke-width=\"8\" stroke-linecap=\"round\" stroke-opacity=\"0.84\"/>\n\
+                 <polygon class=\"move-arrow-head\" points=\"{tip_x:.1},{tip_y:.1} {lx:.1},{ly:.1} {rx:.1},{ry:.1}\" fill=\"#D98A1A\" fill-opacity=\"0.84\"/>\n"
+            ));
+        }
+    }
+
+    let side = match pos.turn() {
+        Color::White => "white",
+        Color::Black => "black",
+    };
+    let cy = match (orientation, pos.turn()) {
+        (Color::White, Color::White) | (Color::Black, Color::Black) => {
+            MARGIN + 7 * CELL + CELL / 2
+        }
+        (Color::White, Color::Black) | (Color::Black, Color::White) => MARGIN + CELL / 2,
     };
     svg.push_str(&format!(
         "<circle class=\"side-to-move\" data-side-to-move=\"{side}\" cx=\"414\" cy=\"{cy}\" r=\"5\" fill=\"{TEXT}\"/>\n"

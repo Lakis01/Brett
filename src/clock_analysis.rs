@@ -180,16 +180,151 @@ pub struct DepthTrajectory {
     pub shallow_obvious: bool,
 }
 
+/// Temporal decay mode weighting older games lower than recent games.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClockDecayMode {
+    /// Exponential half-life of 2 years (~730 days) relative to most recent dated game.
+    #[default]
+    HalfLife2Years,
+    /// Exponential half-life of 1 year (~365 days) for sharper focus on recent form.
+    HalfLife1Year,
+    /// Equal weight across all games regardless of age.
+    AllEqual,
+}
+
+impl ClockDecayMode {
+    pub const ALL: [Self; 3] = [Self::HalfLife2Years, Self::HalfLife1Year, Self::AllEqual];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HalfLife2Years => "2y half-life (default)",
+            Self::HalfLife1Year => "1y half-life (recent focus)",
+            Self::AllEqual => "All equal (no decay)",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::HalfLife2Years => "2y half-life",
+            Self::HalfLife1Year => "1y half-life",
+            Self::AllEqual => "All equal",
+        }
+    }
+
+    #[must_use]
+    pub const fn half_life_days(self) -> Option<f64> {
+        match self {
+            Self::HalfLife2Years => Some(730.0),
+            Self::HalfLife1Year => Some(365.0),
+            Self::AllEqual => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::HalfLife2Years => "2y",
+            Self::HalfLife1Year => "1y",
+            Self::AllEqual => "none",
+        }
+    }
+
+    #[must_use]
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1y" => Self::HalfLife1Year,
+            "none" | "equal" | "all" => Self::AllEqual,
+            _ => Self::HalfLife2Years,
+        }
+    }
+}
+
+/// Format a remaining clock readout cleanly (e.g. `1:23:05`, `2:53`, `0:47`).
+#[must_use]
+pub fn format_clock_readout(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Format a spent-time duration cleanly (e.g. `1h 12m`, `1:33`, `47s`).
+#[must_use]
+pub fn format_spent_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    if total >= 3600 {
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        format!("{h}h {m:02}m")
+    } else if total >= 60 {
+        let m = total / 60;
+        let s = total % 60;
+        format!("{m}:{s:02}")
+    } else {
+        format!("{total}s")
+    }
+}
+
+/// Parse a PGN date string (`YYYY.MM.DD`, supporting `??` wildcards) into approximate days.
+fn parse_game_date_days(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split('.');
+    let year_s = parts.next()?.trim();
+    if year_s.len() != 4 || !year_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = year_s.parse().ok()?;
+    if !(1800..=2200).contains(&year) {
+        return None;
+    }
+    let month: i64 = parts
+        .next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|m| (1..=12).contains(m))
+        .unwrap_or(7);
+    let day_default = if month == 7 && raw.contains("??.??") {
+        1
+    } else {
+        15
+    };
+    let day: i64 = parts
+        .next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|d| (1..=31).contains(d))
+        .unwrap_or(day_default);
+    const M_DAYS: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let mut days = (year - 1970) * 365 + (year - 1969).div_euclid(4)
+        - (year - 1901).div_euclid(100)
+        + (year - 1601).div_euclid(400);
+    days += M_DAYS[(month - 1) as usize];
+    if is_leap && month > 2 {
+        days += 1;
+    }
+    days += day - 1;
+    Some(days as f64)
+}
+
 /// ChessDojo-inspired optimal remaining-time fraction `f(move) ∈ [0.08, 1.0]`.
 ///
 /// Normalized to a standard `stage_moves` (e.g. 40) horizon:
-/// - `m = 1`  -> ~0.99 (opening recall / fast setup)
-/// - `m = 10` -> ~0.89 (exit preparation)
-/// - `m = 20` -> ~0.64 (peak middlegame investment)
-/// - `m = 30` -> ~0.34 (late middlegame transition)
-/// - `m = 40` -> ~0.18 (safe buffer at move 40 / time control)
+/// - `Move 0`  -> 1.00 (start of game / after discounting Move 1)
+/// - `Move 1`  -> ~0.99 (opening recall / fast setup)
+/// - `Move 10` -> ~0.89 (exit preparation)
+/// - `Move 20` -> ~0.64 (peak middlegame investment)
+/// - `Move 30` -> ~0.34 (late middlegame transition)
+/// - `Move 40` -> ~0.18 (safe buffer at move 40 / time control)
 #[must_use]
 pub fn ideal_remaining_fraction(move_number: u32, stage_moves: u32) -> f64 {
+    if move_number == 0 {
+        return 1.0;
+    }
     let denom = stage_moves.max(25) as f64;
     let m = (move_number as f64 / denom) * 40.0;
     let s = 1.0 / (1.0 + (-0.15 * (m - 22.0)).exp());
@@ -355,6 +490,19 @@ pub struct ClockStateBucket {
     pub avg_complexity: Option<f64>,
 }
 
+/// Endgame clock usage metrics collected past Move 40.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EndgameClockStats {
+    pub games_reaching_endgame: usize,
+    pub sudden_death_games: usize,
+    pub stage_bonus_games: usize,
+    pub avg_move_time_secs: Option<f64>,
+    pub middlegame_avg_move_time_secs: Option<f64>,
+    pub endgame_time_trouble_rate_pct: f64,
+    pub avg_endgame_accuracy: Option<f64>,
+    pub endgame_blunders: usize,
+}
+
 /// Highlighted move moment for Clock Usage Analysis.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClockMoment {
@@ -368,6 +516,11 @@ pub struct ClockMoment {
     pub complexity: Option<f64>,
     pub win_drop_pct: Option<f64>,
     pub note: String,
+    pub move_uci: Option<String>,
+    pub mover_color: Option<Color>,
+    pub prev_remaining_secs: Option<f64>,
+    pub initial_secs: Option<f64>,
+    pub increment_secs: Option<f64>,
 }
 
 /// Complete Clock Usage Analysis report (Quick, Standard, or Thorough).
@@ -376,6 +529,8 @@ pub struct ClockAnalysisReport {
     pub subject_name: String,
     pub cache_key: String,
     pub level: ClockAnalysisLevel,
+    pub decay_mode: ClockDecayMode,
+    pub effective_games: f64,
     pub games_analyzed: usize,
     pub games_scanned: usize,
     pub has_more_unscanned: bool,
@@ -387,6 +542,7 @@ pub struct ClockAnalysisReport {
     /// Pearson correlation `r ∈ [-1, 1]` between normalized move time and position complexity.
     pub time_complexity_r: Option<f64>,
     pub state_buckets: Vec<ClockStateBucket>,
+    pub endgame_stats: Option<EndgameClockStats>,
     pub key_moments: Vec<ClockMoment>,
     pub generated_at_unix: i64,
 }
@@ -399,6 +555,8 @@ impl ClockAnalysisReport {
             "subject_name": self.subject_name,
             "cache_key": self.cache_key,
             "level": self.level.config_value(),
+            "decay_mode": self.decay_mode.config_value(),
+            "effective_games": self.effective_games,
             "games_analyzed": self.games_analyzed,
             "games_scanned": self.games_scanned,
             "has_more_unscanned": self.has_more_unscanned,
@@ -422,6 +580,16 @@ impl ClockAnalysisReport {
                 "avg_accuracy": b.avg_accuracy,
                 "avg_complexity": b.avg_complexity,
             })).collect::<Vec<_>>(),
+            "endgame_stats": self.endgame_stats.as_ref().map(|e| json!({
+                "games_reaching_endgame": e.games_reaching_endgame,
+                "sudden_death_games": e.sudden_death_games,
+                "stage_bonus_games": e.stage_bonus_games,
+                "avg_move_time_secs": e.avg_move_time_secs,
+                "middlegame_avg_move_time_secs": e.middlegame_avg_move_time_secs,
+                "endgame_time_trouble_rate_pct": e.endgame_time_trouble_rate_pct,
+                "avg_endgame_accuracy": e.avg_endgame_accuracy,
+                "endgame_blunders": e.endgame_blunders,
+            })),
             "key_moments": self.key_moments.iter().map(|m| json!({
                 "game_label": m.game_label,
                 "move_label": m.move_label,
@@ -433,6 +601,11 @@ impl ClockAnalysisReport {
                 "complexity": m.complexity,
                 "win_drop_pct": m.win_drop_pct,
                 "note": m.note,
+                "move_uci": m.move_uci,
+                "mover_color": m.mover_color.map(|c| if c == Color::White { "w" } else { "b" }),
+                "prev_remaining_secs": m.prev_remaining_secs,
+                "initial_secs": m.initial_secs,
+                "increment_secs": m.increment_secs,
             })).collect::<Vec<_>>(),
             "generated_at_unix": self.generated_at_unix,
         }))
@@ -453,6 +626,11 @@ impl ClockAnalysisReport {
             .get("level")
             .and_then(Value::as_str)
             .map(ClockAnalysisLevel::from_config)
+            .unwrap_or_default();
+        let decay_mode = v
+            .get("decay_mode")
+            .and_then(Value::as_str)
+            .map(ClockDecayMode::from_config)
             .unwrap_or_default();
         let archetype = v
             .get("archetype")
@@ -508,6 +686,38 @@ impl ClockAnalysisReport {
                     .collect()
             })
             .unwrap_or_default();
+        let endgame_stats = v.get("endgame_stats").and_then(|e| {
+            if e.is_null() {
+                return None;
+            }
+            Some(EndgameClockStats {
+                games_reaching_endgame: e
+                    .get("games_reaching_endgame")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                sudden_death_games: e
+                    .get("sudden_death_games")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                stage_bonus_games: e
+                    .get("stage_bonus_games")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                avg_move_time_secs: e.get("avg_move_time_secs").and_then(Value::as_f64),
+                middlegame_avg_move_time_secs: e
+                    .get("middlegame_avg_move_time_secs")
+                    .and_then(Value::as_f64),
+                endgame_time_trouble_rate_pct: e
+                    .get("endgame_time_trouble_rate_pct")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                avg_endgame_accuracy: e.get("avg_endgame_accuracy").and_then(Value::as_f64),
+                endgame_blunders: e
+                    .get("endgame_blunders")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+            })
+        });
         let key_moments = v
             .get("key_moments")
             .and_then(Value::as_array)
@@ -539,17 +749,41 @@ impl ClockAnalysisReport {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            move_uci: m
+                                .get("move_uci")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            mover_color: m.get("mover_color").and_then(Value::as_str).and_then(
+                                |c| match c {
+                                    "w" => Some(Color::White),
+                                    "b" => Some(Color::Black),
+                                    _ => None,
+                                },
+                            ),
+                            prev_remaining_secs: m
+                                .get("prev_remaining_secs")
+                                .and_then(Value::as_f64),
+                            initial_secs: m.get("initial_secs").and_then(Value::as_f64),
+                            increment_secs: m.get("increment_secs").and_then(Value::as_f64),
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
 
+        let games_analyzed = v.get("games_analyzed").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let effective_games = v
+            .get("effective_games")
+            .and_then(Value::as_f64)
+            .unwrap_or(games_analyzed as f64);
+
         Some(Self {
             subject_name,
             cache_key,
             level,
-            games_analyzed: v.get("games_analyzed").and_then(Value::as_u64).unwrap_or(0) as usize,
+            decay_mode,
+            effective_games,
+            games_analyzed,
             games_scanned: v.get("games_scanned").and_then(Value::as_u64).unwrap_or(0) as usize,
             has_more_unscanned: v
                 .get("has_more_unscanned")
@@ -565,6 +799,7 @@ impl ClockAnalysisReport {
             curve,
             time_complexity_r: v.get("time_complexity_r").and_then(Value::as_f64),
             state_buckets,
+            endgame_stats,
             key_moments,
             generated_at_unix: v
                 .get("generated_at_unix")
@@ -579,8 +814,10 @@ impl ClockAnalysisReport {
         let mut out = String::with_capacity(2048);
         out.push_str(&format!("# Clock Usage Analysis — {}\n\n", self.subject_name));
         out.push_str(&format!(
-            "- **Analysis Level:** {}\n- **Clocked Games Analyzed:** {} (of {} scanned)\n- **Archetype:** {} — {}\n",
+            "- **Analysis Level:** {}\n- **Temporal Weighting:** {} (effective recent games N_eff = {:.1})\n- **Clocked Games Analyzed:** {} (of {} scanned)\n- **Archetype:** {} — {}\n",
             self.level.label(),
+            self.decay_mode.label(),
+            self.effective_games,
             self.games_analyzed,
             self.games_scanned,
             self.archetype.label(),
@@ -595,7 +832,8 @@ impl ClockAnalysisReport {
         ));
         if let Some((mv, dt)) = self.prep_exit_move {
             out.push_str(&format!(
-                "- **Median Prep Exit:** Move {mv} ({dt:.0}s think)\n"
+                "- **Median Prep Exit:** Move {mv} ({} think)\n",
+                format_spent_duration(dt)
             ));
         }
         if let Some(r) = self.time_complexity_r {
@@ -603,7 +841,7 @@ impl ClockAnalysisReport {
                 "- **Time–Complexity Alignment (Pearson r):** {r:+.2}\n"
             ));
         }
-        out.push_str("\n## Remaining Clock Curve (Ideal vs Actual)\n\n");
+        out.push_str("\n## Remaining Clock Curve (Move 1 discounted; Ideal vs Actual)\n\n");
         out.push_str("| Move | Ideal % | Actual % | Samples |\n|---:|---:|---:|---:|\n");
         for p in &self.curve {
             let act = p
@@ -614,6 +852,35 @@ impl ClockAnalysisReport {
                 "| {} | {:.0}% | {} | {} |\n",
                 p.move_number, p.ideal_pct, act, p.samples
             ));
+        }
+        if let Some(eg) = &self.endgame_stats
+            && eg.games_reaching_endgame > 0
+        {
+            out.push_str("\n## Endgame Clock Usage (Move 41+)\n\n");
+            out.push_str(&format!(
+                "- **Games reaching Move 41+:** {} ({} sudden-death, {} with move-40 time bonus)\n",
+                eg.games_reaching_endgame, eg.sudden_death_games, eg.stage_bonus_games
+            ));
+            if let Some(avg_eg) = eg.avg_move_time_secs {
+                let cmp = eg
+                    .middlegame_avg_move_time_secs
+                    .map(|mg| format!(" (vs {} avg in moves 15–40)", format_spent_duration(mg)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- **Avg think per move (41+):** {}{cmp}\n",
+                    format_spent_duration(avg_eg)
+                ));
+            }
+            out.push_str(&format!(
+                "- **Endgame time-trouble rate:** {:.0}%\n",
+                eg.endgame_time_trouble_rate_pct
+            ));
+            if let Some(acc) = eg.avg_endgame_accuracy {
+                out.push_str(&format!(
+                    "- **Avg endgame accuracy (41+):** {acc:.0}% ({} blunders)\n",
+                    eg.endgame_blunders
+                ));
+            }
         }
         if !self.state_buckets.is_empty() {
             out.push_str("\n## Accuracy & Errors by Clock State\n\n");
@@ -645,16 +912,23 @@ impl ClockAnalysisReport {
                     .win_drop_pct
                     .map(|v| format!(", -{v:.0}% win"))
                     .unwrap_or_default();
+                let drop = if let Some(prev) = m.prev_remaining_secs {
+                    format!(
+                        "{} → {} (spent {})",
+                        format_clock_readout(prev),
+                        format_clock_readout(m.remaining_secs),
+                        format_spent_duration(m.move_time_secs)
+                    )
+                } else {
+                    format!(
+                        "spent {} (rem {})",
+                        format_spent_duration(m.move_time_secs),
+                        format_clock_readout(m.remaining_secs)
+                    )
+                };
                 out.push_str(&format!(
-                    "- **{} · {}** [{}] — spent {:.0}s (rem {:.0}s{}{}): {}\n",
-                    m.game_label,
-                    m.move_label,
-                    m.tag_label,
-                    m.move_time_secs,
-                    m.remaining_secs,
-                    cx,
-                    wd,
-                    m.note
+                    "- **{} · {}** [{}] — {drop}{cx}{wd}: {}\n",
+                    m.game_label, m.move_label, m.tag_label, m.note
                 ));
             }
         }
@@ -727,25 +1001,59 @@ pub fn pearson_correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
     Some((cov / denom).clamp(-1.0, 1.0))
 }
 
-fn parse_tc_base_inc(tc: Option<&str>) -> (Option<f64>, f64) {
+/// Parse PGN `TimeControl` stages: `(stage1_moves, base_secs, inc_secs, stage2_bonus_secs)`.
+///
+/// Supports sudden-death (`900+10`, `180+0`) and multi-stage classical
+/// (`40/5400+30:1800+30`, `40/7200:3600+30`).
+#[must_use]
+pub fn parse_tc_stages(tc: Option<&str>) -> (Option<u32>, Option<f64>, f64, Option<f64>) {
     let Some(raw) = tc
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "-" && *s != "?")
     else {
-        return (None, 0.0);
+        return (None, None, 0.0, None);
     };
-    let stage = raw.split(':').next().unwrap_or(raw);
-    let after_moves = stage.rsplit('/').next().unwrap_or(stage);
+    let mut stage_iter = raw.split(':');
+    let stage1 = stage_iter.next().unwrap_or(raw).trim();
+    let (stage1_moves, after_moves) = if let Some((m_str, rest)) = stage1.split_once('/') {
+        let m = m_str
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v >= 10 && *v <= 120);
+        (m, rest.trim())
+    } else {
+        (None, stage1)
+    };
     let mut parts = after_moves.split('+');
     let base = parts
         .next()
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
-    let inc = parts
+    let mut inc = parts
         .next()
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.0);
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let stage2_bonus = stage_iter.next().and_then(|st2| {
+        let rest = st2.rsplit('/').next().unwrap_or(st2).trim();
+        let mut p2 = rest.split('+');
+        let bonus = p2
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if inc.is_none() {
+            inc = p2
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+        }
+        bonus
+    });
+    (stage1_moves, base, inc.unwrap_or(0.0), stage2_bonus)
+}
+
+fn parse_tc_base_inc(tc: Option<&str>) -> (Option<f64>, f64) {
+    let (_, base, inc, _) = parse_tc_stages(tc);
     (base, inc)
 }
 
@@ -787,7 +1095,8 @@ fn classify_archetype(curve: &[CurvePoint], time_trouble_rate_pct: f64, game_sco
     }
 }
 
-/// Build an instant **Quick (Clock-Only)** report across `games` matching `matches_player`.
+/// Build an instant **Quick (Clock-Only)** report across `games` matching `matches_player`
+/// using the default 2-year temporal decay half-life.
 #[must_use]
 pub fn build_quick_report<F: Fn(&str) -> bool>(
     subject_name: &str,
@@ -797,14 +1106,41 @@ pub fn build_quick_report<F: Fn(&str) -> bool>(
     has_more_unscanned: bool,
     matches_player: F,
 ) -> ClockAnalysisReport {
-    const CHECKPOINTS: [u32; 8] = [5, 10, 15, 20, 25, 30, 35, 40];
-    let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); CHECKPOINTS.len()];
-    let mut game_scores = Vec::new();
-    let mut exit_moves: Vec<(u32, f64)> = Vec::new();
-    let mut top_thinks: Vec<ClockMoment> = Vec::new();
-    let mut clocked_games = 0usize;
-    let mut trouble_games = 0usize;
+    build_quick_report_with_decay(
+        subject_name,
+        cache_key,
+        games,
+        games_scanned,
+        has_more_unscanned,
+        ClockDecayMode::HalfLife2Years,
+        matches_player,
+    )
+}
 
+/// Build an instant **Quick (Clock-Only)** report with configurable temporal decay,
+/// Move-1 time discounting, Move-0 baseline, and Move-41+ endgame clock analytics.
+#[must_use]
+pub fn build_quick_report_with_decay<F: Fn(&str) -> bool>(
+    subject_name: &str,
+    cache_key: &str,
+    games: &[Game],
+    games_scanned: usize,
+    has_more_unscanned: bool,
+    decay_mode: ClockDecayMode,
+    matches_player: F,
+) -> ClockAnalysisReport {
+    const CHECKPOINTS: [u32; 12] = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
+    const BASELINE_COUNT: usize = 8; // 5..=40
+
+    // Pre-pass: gather matched games and find reference date (newest dated game) so
+    // retired/historical players keep meaningful weights while active players emphasize recent years.
+    struct MatchedClockEntry<'a> {
+        game: &'a Game,
+        target_color: Color,
+        game_day: Option<f64>,
+    }
+    let mut matched: Vec<MatchedClockEntry<'_>> = Vec::new();
+    let mut t_ref: Option<f64> = None;
     for game in games {
         let is_w = matches_player(game.white());
         let is_b = matches_player(game.black());
@@ -812,9 +1148,58 @@ pub fn build_quick_report<F: Fn(&str) -> bool>(
             continue;
         }
         let target_color = if is_w { Color::White } else { Color::Black };
-        let (tc_base, inc) = parse_tc_base_inc(game.header("TimeControl"));
+        let gd = parse_game_date_days(game.date());
+        if let Some(d) = gd {
+            t_ref = Some(t_ref.map_or(d, |cur| cur.max(d)));
+        }
+        matched.push(MatchedClockEntry {
+            game,
+            target_color,
+            game_day: gd,
+        });
+    }
+
+    let mut bucket_wsum = [0.0f64; 12];
+    let mut bucket_w = [0.0f64; 12];
+    let mut bucket_n = [0usize; 12];
+    let mut game_scores: Vec<f64> = Vec::new();
+    let mut game_weights: Vec<f64> = Vec::new();
+    let mut exit_moves: Vec<(u32, f64, f64)> = Vec::new(); // (move, dt, weight)
+    let mut ranked_thinks: Vec<(f64, ClockMoment)> = Vec::new();
+    let mut clocked_games = 0usize;
+    let mut sum_w = 0.0f64;
+    let mut sum_w2 = 0.0f64;
+    let mut tt_wsum = 0.0f64;
+
+    // Endgame (move 41+) accumulators
+    let mut eg_games = 0usize;
+    let mut eg_sudden_death = 0usize;
+    let mut eg_stage_bonus = 0usize;
+    let mut eg_wsum_games = 0.0f64;
+    let mut eg_tt_wsum = 0.0f64;
+    let mut eg_dt_wsum = 0.0f64;
+    let mut eg_dt_w = 0.0f64;
+    let mut mg_dt_wsum = 0.0f64;
+    let mut mg_dt_w = 0.0f64;
+
+    for entry in &matched {
+        let game = entry.game;
+        let target_color = entry.target_color;
+        let (stage1_moves, tc_base, inc, stage2_bonus) =
+            parse_tc_stages(game.header("TimeControl"));
         let mut prev_rem = tc_base;
-        let mut clocks: Vec<(u32, usize, f64, Option<f64>, String, String)> = Vec::new();
+        let mut has_stage_bonus = stage2_bonus.is_some();
+        struct PlyClk {
+            mv_no: u32,
+            node: usize,
+            rem: f64,
+            prev_rem: Option<f64>,
+            dt: Option<f64>,
+            mv_lbl: String,
+            uci: String,
+            fen: String,
+        }
+        let mut clocks: Vec<PlyClk> = Vec::new();
         for node in game.mainline() {
             let Some(ply) = game.nodes[node].mv.as_ref() else {
                 continue;
@@ -826,7 +1211,16 @@ pub fn build_quick_report<F: Fn(&str) -> bool>(
                 continue;
             };
             let rem = clk.centis as f64 / 100.0;
-            let dt = prev_rem.map(|p| (p - rem + inc).max(0.0));
+            let prev_before = prev_rem;
+            let jumped_up = prev_before.is_some_and(|p| ply.number >= 38 && rem > p + inc + 120.0);
+            if jumped_up {
+                has_stage_bonus = true;
+            }
+            let dt = if jumped_up {
+                None
+            } else {
+                prev_before.map(|p| (p - rem + inc).max(0.0))
+            };
             prev_rem = Some(rem);
             let mv_lbl = if ply.color == Color::White {
                 format!("{}. {}", ply.number, ply.san)
@@ -838,36 +1232,70 @@ pub fn build_quick_report<F: Fn(&str) -> bool>(
                 crate::chess::EnPassantMode::Legal,
             )
             .to_string();
-            clocks.push((ply.number, node, rem, dt, mv_lbl, fen));
+            clocks.push(PlyClk {
+                mv_no: ply.number,
+                node,
+                rem,
+                prev_rem: prev_before,
+                dt,
+                mv_lbl,
+                uci: ply.uci.clone(),
+                fen,
+            });
         }
         if clocks.len() < 4 {
             continue;
         }
+        let weight = match (decay_mode.half_life_days(), t_ref, entry.game_day) {
+            (Some(hl), Some(tr), Some(gd)) => 0.5_f64.powf(((tr - gd).max(0.0)) / hl),
+            (Some(_), Some(_), None) => 0.25,
+            _ => 1.0,
+        };
         clocked_games += 1;
-        let initial = tc_base
-            .or_else(|| clocks.first().map(|c| c.2))
-            .unwrap_or(0.0);
-        let trouble_thresh = if initial >= 2_400.0 {
+        sum_w += weight;
+        sum_w2 += weight * weight;
+
+        // Discount Move 1 thinking / arrival delay across the entire game so the curve
+        // genuinely starts at 100% on Move 0/1.
+        let rem_m1 = clocks
+            .iter()
+            .find(|c| c.mv_no == 1)
+            .map(|c| c.rem)
+            .filter(|r| *r > 0.0);
+        let effective_initial = match (rem_m1, tc_base) {
+            (Some(r1), Some(base)) => r1.min(base),
+            (Some(r1), None) => r1,
+            (None, Some(base)) => base,
+            (None, None) => clocks.first().map(|c| c.rem).unwrap_or(0.0),
+        };
+        let scale_denom = effective_initial;
+        let _ = stage1_moves;
+        let trouble_thresh = if effective_initial >= 2_400.0 {
             300.0
-        } else if initial >= 480.0 {
+        } else if effective_initial >= 480.0 {
             30.0
         } else {
             10.0
         };
-        let in_tt = clocks.iter().any(|c| c.2 <= trouble_thresh);
+        let in_tt = clocks.iter().any(|c| c.rem <= trouble_thresh);
         if in_tt {
-            trouble_games += 1;
+            tt_wsum += weight;
         }
+
         let mut dev_sum = 0.0f64;
         let mut dev_cnt = 0usize;
-        if initial > 0.0 {
+        if scale_denom > 0.0 {
             for (ci, &cp) in CHECKPOINTS.iter().enumerate() {
-                if let Some(c) = clocks.iter().find(|c| c.0 == cp) {
-                    let act_pct = (c.2 / initial * 100.0).clamp(0.0, 120.0);
-                    buckets[ci].push(act_pct);
-                    let ideal_pct = ideal_remaining_fraction(cp, 40) * 100.0;
-                    dev_sum += (act_pct - ideal_pct).abs();
-                    dev_cnt += 1;
+                if let Some(c) = clocks.iter().find(|c| c.mv_no == cp) {
+                    let act_pct = (c.rem / scale_denom * 100.0).clamp(0.0, 120.0);
+                    bucket_wsum[ci] += act_pct * weight;
+                    bucket_w[ci] += weight;
+                    bucket_n[ci] += 1;
+                    if ci < BASELINE_COUNT {
+                        let ideal_pct = ideal_remaining_fraction(cp, 40) * 100.0;
+                        dev_sum += (act_pct - ideal_pct).abs();
+                        dev_cnt += 1;
+                    }
                 }
             }
         }
@@ -878,96 +1306,206 @@ pub fn build_quick_report<F: Fn(&str) -> bool>(
         };
         let tt_penalty = if in_tt { 15.0 } else { 0.0 };
         game_scores.push((100.0 - mean_dev * 1.4 - tt_penalty).clamp(0.0, 100.0));
+        game_weights.push(weight);
 
-        // Prep exit spike detection
-        let min_spike = (initial * 0.06).clamp(15.0, 120.0);
+        // Endgame tracking (move 41+)
+        let eg_moves: Vec<&PlyClk> = clocks.iter().filter(|c| c.mv_no > 40).collect();
+        if !eg_moves.is_empty() {
+            eg_games += 1;
+            eg_wsum_games += weight;
+            if has_stage_bonus {
+                eg_stage_bonus += 1;
+            } else {
+                eg_sudden_death += 1;
+            }
+            if eg_moves.iter().any(|c| c.rem <= trouble_thresh) {
+                eg_tt_wsum += weight;
+            }
+            for c in &eg_moves {
+                if let Some(dt) = c.dt {
+                    eg_dt_wsum += dt * weight;
+                    eg_dt_w += weight;
+                }
+            }
+        }
+        for c in clocks.iter().filter(|c| (15..=40).contains(&c.mv_no)) {
+            if let Some(dt) = c.dt {
+                mg_dt_wsum += dt * weight;
+                mg_dt_w += weight;
+            }
+        }
+
+        // Prep exit spike detection (skip move 1)
+        let min_spike = (effective_initial * 0.06).clamp(15.0, 120.0);
         let mut early_sum = 0.0;
         let mut early_cnt = 0usize;
         for c in &clocks {
-            let Some(dt) = c.3 else {
+            let Some(dt) = c.dt else {
                 continue;
             };
-            if (4..=25).contains(&c.0) {
+            if c.mv_no == 1 {
+                continue;
+            }
+            if (4..=25).contains(&c.mv_no) {
                 let early_avg = if early_cnt > 0 {
                     (early_sum / early_cnt as f64).max(3.0)
                 } else {
                     8.0
                 };
                 if dt >= min_spike && dt >= early_avg * 3.0 {
-                    exit_moves.push((c.0, dt));
+                    exit_moves.push((c.mv_no, dt, weight));
                     break;
                 }
             }
-            if c.0 <= 10 {
+            if c.mv_no <= 10 {
                 early_sum += dt;
                 early_cnt += 1;
             }
         }
 
-        // Longest single think in this game
+        // Longest single think in this game (skip Move 1 so arrival/first-move latency isn't flagged)
         if let Some(longest) = clocks
             .iter()
-            .filter_map(|c| c.3.map(|dt| (dt, c)))
+            .filter(|c| c.mv_no > 1)
+            .filter_map(|c| c.dt.map(|dt| (dt, c)))
             .max_by(|a, b| a.0.total_cmp(&b.0))
             && longest.0 > 0.0
         {
             let g_lbl = format!("{} – {} ({})", game.white(), game.black(), game.date());
-            let pct_of_init = if initial > 0.0 {
-                format!(" ({:.0}% of start)", longest.0 / initial * 100.0)
+            let pct_of_init = if effective_initial > 0.0 {
+                format!(
+                    " ({:.0}% of start)",
+                    longest.0 / effective_initial * 100.0
+                )
             } else {
                 String::new()
             };
-            top_thinks.push(ClockMoment {
-                game_label: g_lbl,
-                move_label: longest.1.4.clone(),
-                node: longest.1.1,
-                fen: longest.1.5.clone(),
-                tag_label: "Long Think".to_string(),
-                move_time_secs: longest.0,
-                remaining_secs: longest.1.2,
-                complexity: None,
-                win_drop_pct: None,
-                note: format!("Longest think of the game{pct_of_init}"),
-            });
+            let rank_score = if matched.len() > 1 && decay_mode.half_life_days().is_some() {
+                longest.0 * (0.35 + 0.65 * weight.sqrt())
+            } else {
+                longest.0
+            };
+            ranked_thinks.push((
+                rank_score,
+                ClockMoment {
+                    game_label: g_lbl,
+                    move_label: longest.1.mv_lbl.clone(),
+                    node: longest.1.node,
+                    fen: longest.1.fen.clone(),
+                    tag_label: "Long Think".to_string(),
+                    move_time_secs: longest.0,
+                    remaining_secs: longest.1.rem,
+                    complexity: None,
+                    win_drop_pct: None,
+                    note: format!("Longest think of the game{pct_of_init}"),
+                    move_uci: Some(longest.1.uci.clone()),
+                    mover_color: Some(target_color),
+                    prev_remaining_secs: longest.1.prev_rem,
+                    initial_secs: (effective_initial > 0.0).then_some(effective_initial),
+                    increment_secs: Some(inc),
+                },
+            ));
         }
     }
 
-    top_thinks.sort_by(|a, b| b.move_time_secs.total_cmp(&a.move_time_secs));
-    top_thinks.truncate(12);
+    ranked_thinks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked_thinks.truncate(12);
+    let top_thinks: Vec<ClockMoment> = ranked_thinks.into_iter().map(|(_, m)| m).collect();
 
-    let curve: Vec<CurvePoint> = CHECKPOINTS
-        .iter()
-        .enumerate()
-        .map(|(i, &mv)| {
-            let vals = &buckets[i];
-            let actual_pct = (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64);
-            CurvePoint {
-                move_number: mv,
-                ideal_pct: ideal_remaining_fraction(mv, 40) * 100.0,
-                actual_pct,
-                samples: vals.len(),
-            }
-        })
-        .collect();
+    let mut curve: Vec<CurvePoint> = Vec::with_capacity(CHECKPOINTS.len() + 1);
+    if clocked_games > 0 {
+        curve.push(CurvePoint {
+            move_number: 0,
+            ideal_pct: 100.0,
+            actual_pct: Some(100.0),
+            samples: clocked_games,
+        });
+    }
+    for (i, &mv) in CHECKPOINTS.iter().enumerate() {
+        let actual_pct = (bucket_w[i] > 0.0).then(|| bucket_wsum[i] / bucket_w[i]);
+        curve.push(CurvePoint {
+            move_number: mv,
+            ideal_pct: ideal_remaining_fraction(mv, 40) * 100.0,
+            actual_pct,
+            samples: bucket_n[i],
+        });
+    }
+    // Trim trailing >40 checkpoints when no endgame clocks reached them.
+    while let Some(last) = curve.last() {
+        if last.move_number > 40 && last.samples == 0 {
+            curve.pop();
+        } else {
+            break;
+        }
+    }
 
-    let tt_rate = if clocked_games > 0 {
-        trouble_games as f64 / clocked_games as f64 * 100.0
+    let tt_rate = if sum_w > 0.0 {
+        (tt_wsum / sum_w * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
-    let ewma = ewma_time_rating(&game_scores, 0.25);
+    let effective_games = if sum_w2 > 0.0 {
+        (sum_w * sum_w) / sum_w2
+    } else {
+        clocked_games as f64
+    };
+    let ewma = if game_scores.is_empty() {
+        None
+    } else if decay_mode.half_life_days().is_some() && sum_w > 0.0 {
+        let w_mean: f64 = game_scores
+            .iter()
+            .zip(game_weights.iter())
+            .map(|(s, w)| s * w)
+            .sum::<f64>()
+            / sum_w;
+        let raw_ewma = ewma_time_rating(&game_scores, 0.25).unwrap_or(w_mean);
+        Some((0.75 * w_mean + 0.25 * raw_ewma).clamp(0.0, 100.0))
+    } else {
+        ewma_time_rating(&game_scores, 0.25)
+    };
     let archetype = classify_archetype(&curve, tt_rate, &game_scores);
     let prep_exit_move = (!exit_moves.is_empty()).then(|| {
-        exit_moves.sort_by_key(|&(mv, _)| mv);
-        let med_mv = exit_moves[exit_moves.len() / 2].0;
-        let avg_dt = exit_moves.iter().map(|(_, d)| *d).sum::<f64>() / exit_moves.len() as f64;
+        exit_moves.sort_by_key(|&(mv, _, _)| mv);
+        let total_ew: f64 = exit_moves.iter().map(|(_, _, w)| *w).sum();
+        let half = total_ew * 0.5;
+        let mut acc = 0.0;
+        let mut med_mv = exit_moves[exit_moves.len() / 2].0;
+        for &(mv, _, w) in &exit_moves {
+            acc += w;
+            if acc >= half {
+                med_mv = mv;
+                break;
+            }
+        }
+        let avg_dt = if total_ew > 0.0 {
+            exit_moves.iter().map(|(_, d, w)| d * w).sum::<f64>() / total_ew
+        } else {
+            exit_moves.iter().map(|(_, d, _)| *d).sum::<f64>() / exit_moves.len() as f64
+        };
         (med_mv, avg_dt)
+    });
+
+    let endgame_stats = (eg_games > 0).then(|| EndgameClockStats {
+        games_reaching_endgame: eg_games,
+        sudden_death_games: eg_sudden_death,
+        stage_bonus_games: eg_stage_bonus,
+        avg_move_time_secs: (eg_dt_w > 0.0).then(|| eg_dt_wsum / eg_dt_w),
+        middlegame_avg_move_time_secs: (mg_dt_w > 0.0).then(|| mg_dt_wsum / mg_dt_w),
+        endgame_time_trouble_rate_pct: if eg_wsum_games > 0.0 {
+            (eg_tt_wsum / eg_wsum_games * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        },
+        avg_endgame_accuracy: None,
+        endgame_blunders: 0,
     });
 
     ClockAnalysisReport {
         subject_name: subject_name.to_string(),
         cache_key: cache_key.to_string(),
         level: ClockAnalysisLevel::Quick,
+        decay_mode,
+        effective_games,
         games_analyzed: clocked_games,
         games_scanned,
         has_more_unscanned,
@@ -978,6 +1516,7 @@ pub fn build_quick_report<F: Fn(&str) -> bool>(
         curve,
         time_complexity_r: None,
         state_buckets: Vec::new(),
+        endgame_stats,
         key_moments: top_thinks,
         generated_at_unix: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1018,8 +1557,15 @@ pub fn enrich_report_from_reviews(
     let mut acc_cnts = [0usize; 4];
     let mut cx_sums = [0.0f64; 4];
     let mut cx_cnts = [0usize; 4];
+    let mut eg_acc_sum = 0.0f64;
+    let mut eg_acc_cnt = 0usize;
+    let mut eg_blunders = 0usize;
 
     for (g_lbl, game, target_color, moves) in reviewed_games {
+        let (_, tc_base, inc) = {
+            let (_, b, i, _) = parse_tc_stages(game.header("TimeControl"));
+            ((), b, i)
+        };
         let mut median_dt = moves
             .iter()
             .filter(|m| m.color == *target_color)
@@ -1027,8 +1573,22 @@ pub fn enrich_report_from_reviews(
             .collect::<Vec<_>>();
         median_dt.sort_by(|a, b| a.total_cmp(b));
         let med = median_dt.get(median_dt.len() / 2).copied().unwrap_or(10.0).max(2.0);
+        let mut prev_rem = tc_base;
 
         for mov in moves.iter().filter(|m| m.color == *target_color) {
+            let prev_before = prev_rem;
+            if let Some(rem) = mov.clock_remaining_secs {
+                prev_rem = Some(rem);
+            }
+            if mov.number > 40 {
+                if let Some(acc) = mov.accuracy {
+                    eg_acc_sum += acc;
+                    eg_acc_cnt += 1;
+                }
+                if mov.quality == Quality::Blunder {
+                    eg_blunders += 1;
+                }
+            }
             let Some(dt) = mov.move_time_secs else {
                 continue;
             };
@@ -1075,6 +1635,10 @@ pub fn enrich_report_from_reviews(
                             .to_string()
                     })
                     .unwrap_or_default();
+                let rem_now = mov.clock_remaining_secs.unwrap_or(0.0);
+                let inferred_prev = prev_before.or_else(|| {
+                    (mov.clock_remaining_secs.is_some()).then(|| (rem_now + dt - inc).max(rem_now))
+                });
                 moments.push(ClockMoment {
                     game_label: g_lbl.clone(),
                     move_label: mv_lbl,
@@ -1082,14 +1646,26 @@ pub fn enrich_report_from_reviews(
                     fen,
                     tag_label: tag.badge().to_string(),
                     move_time_secs: dt,
-                    remaining_secs: mov.clock_remaining_secs.unwrap_or(0.0),
+                    remaining_secs: rem_now,
                     complexity: mov.complexity,
                     win_drop_pct: win_drop,
                     note: crate::review::explain_move(mov)
                         .unwrap_or_else(|| tag.tooltip().to_string()),
+                    move_uci: (!mov.played.is_empty()).then(|| mov.played.clone()),
+                    mover_color: Some(mov.color),
+                    prev_remaining_secs: inferred_prev,
+                    initial_secs: tc_base,
+                    increment_secs: Some(inc),
                 });
             }
         }
+    }
+
+    if let Some(eg) = report.endgame_stats.as_mut() {
+        if eg_acc_cnt > 0 {
+            eg.avg_endgame_accuracy = Some(eg_acc_sum / eg_acc_cnt as f64);
+        }
+        eg.endgame_blunders = eg_blunders;
     }
 
     let finalize = |mut b: ClockStateBucket, idx: usize| -> ClockStateBucket {
@@ -1212,5 +1788,134 @@ mod tests {
         assert_eq!(parsed.subject_name, "Alice");
         assert_eq!(parsed.games_analyzed, 1);
         assert!(rep.to_markdown().contains("Remaining Clock Curve"));
+    }
+
+    #[test]
+    fn move_zero_starts_at_100_and_discounts_move_one_latency() {
+        // Player arrives 3 minutes late / spends 3 min on Move 1 in a 15+0 game (900s -> 720s).
+        // Move 5 at 648s should therefore be 90% of effective start (720s), not 72% of 900s!
+        let pgn = b"[Event \"Late\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[Date \"2026.05.01\"]\n[TimeControl \"900+0\"]\n\n\
+1. e4 {[%clk 0:12:00]} 1... e5 {[%clk 0:15:00]} \
+2. Nf3 {[%clk 0:11:50]} 2... Nc6 {[%clk 0:14:50]} \
+3. Bb5 {[%clk 0:11:30]} 3... a6 {[%clk 0:14:40]} \
+4. Ba4 {[%clk 0:11:10]} 4... Nf6 {[%clk 0:14:30]} \
+5. O-O {[%clk 0:10:48]} 5... Be7 {[%clk 0:14:20]} *\n";
+        let games = crate::domain::parse_pgn(pgn).unwrap();
+        let rep = build_quick_report("Alice", "alice-m1", &games, 1, false, |n| n == "Alice");
+        assert_eq!(rep.curve[0].move_number, 0);
+        assert_eq!(rep.curve[0].actual_pct, Some(100.0));
+        let p5 = rep.curve.iter().find(|p| p.move_number == 5).unwrap();
+        let act5 = p5.actual_pct.unwrap();
+        assert!((act5 - 90.0).abs() < 1.0, "expected ~90% after discounting move 1, got {act5}");
+        // Longest think must skip Move 1 (so 5. O-O = 22s, not 1. e4 = 180s).
+        let top = &rep.key_moments[0];
+        assert_eq!(top.move_label, "5. O-O");
+        assert_eq!(top.move_uci.as_deref(), Some("e1g1"));
+        assert_eq!(top.mover_color, Some(Color::White));
+        assert!((top.move_time_secs - 22.0).abs() < 0.5);
+        assert!((top.prev_remaining_secs.unwrap() - 670.0).abs() < 0.5);
+        assert!((top.remaining_secs - 648.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn temporal_decay_downweights_decade_old_game_and_tracks_neff() {
+        // Old game (2016): burns down to 10% by move 5 (severe trouble).
+        // Recent game (2026): calm pacing at 95% by move 5.
+        let pgn = b"[Event \"Old\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[Date \"2016.01.01\"]\n[TimeControl \"600+0\"]\n\n\
+1. e4 {[%clk 0:10:00]} 1... e5 {[%clk 0:10:00]} \
+2. Nf3 {[%clk 0:06:00]} 2... Nc6 {[%clk 0:09:50]} \
+3. Bb5 {[%clk 0:04:00]} 3... a6 {[%clk 0:09:40]} \
+4. Ba4 {[%clk 0:02:00]} 4... Nf6 {[%clk 0:09:30]} \
+5. O-O {[%clk 0:01:00]} 5... Be7 {[%clk 0:09:20]} *\n\n\
+[Event \"New\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[Date \"2026.01.01\"]\n[TimeControl \"600+0\"]\n\n\
+1. e4 {[%clk 0:10:00]} 1... e5 {[%clk 0:10:00]} \
+2. Nf3 {[%clk 0:09:55]} 2... Nc6 {[%clk 0:09:50]} \
+3. Bb5 {[%clk 0:09:50]} 3... a6 {[%clk 0:09:40]} \
+4. Ba4 {[%clk 0:09:40]} 4... Nf6 {[%clk 0:09:30]} \
+5. O-O {[%clk 0:09:30]} 5... Be7 {[%clk 0:09:20]} *\n";
+        let games = crate::domain::parse_pgn(pgn).unwrap();
+        let decayed = build_quick_report_with_decay(
+            "Alice",
+            "d",
+            &games,
+            2,
+            false,
+            ClockDecayMode::HalfLife2Years,
+            |n| n == "Alice",
+        );
+        let equal = build_quick_report_with_decay(
+            "Alice",
+            "e",
+            &games,
+            2,
+            false,
+            ClockDecayMode::AllEqual,
+            |n| n == "Alice",
+        );
+        let d5 = decayed.curve.iter().find(|p| p.move_number == 5).unwrap().actual_pct.unwrap();
+        let e5 = equal.curve.iter().find(|p| p.move_number == 5).unwrap().actual_pct.unwrap();
+        assert!(d5 > 90.0, "recent game should dominate decayed curve: {d5}");
+        assert!(e5 < 60.0, "equal weighting should average old & new: {e5}");
+        assert!(decayed.effective_games < 1.2);
+        assert!((equal.effective_games - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn endgame_stats_distinguish_sudden_death_and_stage_bonus_and_round_trip() {
+        assert_eq!(
+            parse_tc_stages(Some("40/5400+30:1800+30")),
+            (Some(40), Some(5400.0), 30.0, Some(1800.0))
+        );
+        assert_eq!(
+            format_clock_readout(173.0),
+            "2:53"
+        );
+        assert_eq!(
+            format_clock_readout(3665.0),
+            "1:01:05"
+        );
+        assert_eq!(
+            format_spent_duration(93.0),
+            "1:33"
+        );
+        assert_eq!(
+            format_spent_duration(47.0),
+            "47s"
+        );
+        assert_eq!(
+            format_spent_duration(4320.0),
+            "1h 12m"
+        );
+
+        let mut pgn = String::from(
+            "[Event \"EG\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[Date \"2026.06.01\"]\n[TimeControl \"40/5400+30:1800+30\"]\n\n",
+        );
+        for mv in 1..=46u32 {
+            let w_rem = if mv <= 40 { 5400 - mv * 60 } else { 4800 - (mv - 40) * 60 };
+            let (ws, bs) = if mv % 2 == 1 { ("Nf3", "Nf6") } else { ("Ng1", "Ng8") };
+            pgn.push_str(&format!(
+                "{mv}. {ws} {{[%clk {}]}} {mv}... {bs} {{[%clk {}]}} ",
+                format_clock_readout(w_rem as f64),
+                format_clock_readout(w_rem as f64),
+            ));
+        }
+        pgn.push_str("*\n");
+        let games = crate::domain::parse_pgn(pgn.as_bytes()).unwrap();
+        let rep = build_quick_report("Alice", "alice-eg", &games, 1, false, |n| n == "Alice");
+        assert!(
+            rep.curve.iter().any(|p| p.move_number == 45 && p.samples == 1),
+            "curve should extend to move 45 when endgame clocks exist"
+        );
+        let eg = rep.endgame_stats.as_ref().expect("endgame_stats populated");
+        assert_eq!(eg.games_reaching_endgame, 1);
+        assert_eq!(eg.stage_bonus_games, 1);
+        assert_eq!(eg.sudden_death_games, 0);
+
+        let json = rep.to_json();
+        let parsed = ClockAnalysisReport::from_json(&json).unwrap();
+        assert_eq!(parsed.endgame_stats, rep.endgame_stats);
+        assert_eq!(parsed.decay_mode, rep.decay_mode);
+        assert_eq!(parsed.key_moments[0].prev_remaining_secs, rep.key_moments[0].prev_remaining_secs);
+        assert!(rep.to_markdown().contains("Endgame Clock Usage (Move 41+)"));
     }
 }

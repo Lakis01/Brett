@@ -1242,7 +1242,9 @@ impl TwoCbhLibrary {
             draws: u32,
             losses: u32,
             classical_elo_max: u32,
+            classical_elo_max_date: u32,
             any_elo_max: u32,
+            any_elo_max_date: u32,
             elo_sum: u64,
             elo_count: u32,
             latest_otb_elo: Option<u16>,
@@ -1301,7 +1303,9 @@ impl TwoCbhLibrary {
                                 draws: 0,
                                 losses: 0,
                                 classical_elo_max: 0,
+                                classical_elo_max_date: 0,
                                 any_elo_max: 0,
+                                any_elo_max_date: 0,
                                 elo_sum: 0,
                                 elo_count: 0,
                                 latest_otb_elo: None,
@@ -1327,9 +1331,29 @@ impl TwoCbhLibrary {
                             if own_elo > 0 {
                                 agg.elo_sum += u64::from(own_elo);
                                 agg.elo_count += 1;
-                                agg.any_elo_max = agg.any_elo_max.max(own_elo);
+                                if own_elo > agg.any_elo_max
+                                    || (own_elo == agg.any_elo_max
+                                        && date_num > 0
+                                        && (agg.any_elo_max_date == 0
+                                            || date_num < agg.any_elo_max_date))
+                                {
+                                    agg.any_elo_max = own_elo;
+                                    if date_num > 0 {
+                                        agg.any_elo_max_date = date_num;
+                                    }
+                                }
                                 if is_classical {
-                                    agg.classical_elo_max = agg.classical_elo_max.max(own_elo);
+                                    if own_elo > agg.classical_elo_max
+                                        || (own_elo == agg.classical_elo_max
+                                            && date_num > 0
+                                            && (agg.classical_elo_max_date == 0
+                                                || date_num < agg.classical_elo_max_date))
+                                    {
+                                        agg.classical_elo_max = own_elo;
+                                        if date_num > 0 {
+                                            agg.classical_elo_max_date = date_num;
+                                        }
+                                    }
                                     if date_num >= agg.latest_otb_date {
                                         agg.latest_otb_elo = Some(own_elo as u16);
                                         agg.latest_otb_date = date_num;
@@ -1377,6 +1401,11 @@ impl TwoCbhLibrary {
                         } else {
                             agg.any_elo_max
                         },
+                        elo_max_date: if agg.classical_elo_max > 0 {
+                            agg.classical_elo_max_date
+                        } else {
+                            agg.any_elo_max_date
+                        },
                         elo_sum: agg.elo_sum,
                         elo_count: agg.elo_count,
                         latest_otb_elo: agg.latest_otb_elo,
@@ -1413,7 +1442,9 @@ impl TwoCbhLibrary {
             let mut elo_sum = 0u64;
             let mut elo_count = 0u32;
             let mut classical_elo_max = 0u32;
+            let mut classical_elo_max_date = 0u32;
             let mut any_elo_max = 0u32;
+            let mut any_elo_max_date = 0u32;
             let mut latest_otb_elo = None;
             let mut latest_otb_date = 0u32;
             let mut first_year = 0u16;
@@ -1474,9 +1505,28 @@ impl TwoCbhLibrary {
                 if own_elo > 0 {
                     elo_sum += u64::from(own_elo);
                     elo_count += 1;
-                    any_elo_max = any_elo_max.max(own_elo);
+                    if own_elo > any_elo_max
+                        || (own_elo == any_elo_max
+                            && date_num > 0
+                            && (any_elo_max_date == 0 || date_num < any_elo_max_date))
+                    {
+                        any_elo_max = own_elo;
+                        if date_num > 0 {
+                            any_elo_max_date = date_num;
+                        }
+                    }
                     if is_classical {
-                        classical_elo_max = classical_elo_max.max(own_elo);
+                        if own_elo > classical_elo_max
+                            || (own_elo == classical_elo_max
+                                && date_num > 0
+                                && (classical_elo_max_date == 0
+                                    || date_num < classical_elo_max_date))
+                        {
+                            classical_elo_max = own_elo;
+                            if date_num > 0 {
+                                classical_elo_max_date = date_num;
+                            }
+                        }
                         if date_num >= latest_otb_date {
                             latest_otb_elo = Some(own_elo as u16);
                             latest_otb_date = date_num;
@@ -1510,6 +1560,11 @@ impl TwoCbhLibrary {
                     classical_elo_max
                 } else {
                     any_elo_max
+                },
+                elo_max_date: if classical_elo_max > 0 {
+                    classical_elo_max_date
+                } else {
+                    any_elo_max_date
                 },
                 elo_sum,
                 elo_count,

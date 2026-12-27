@@ -839,8 +839,9 @@ impl ReviewState {
         }
 
         if pv1_info.depth > 0 && pv1_info.score.is_some() {
-            for (mpv, info) in
-                std::iter::once((1usize, &pv1_info)).chain(pv2_info.as_ref().map(|i| (2usize, i)))
+            for (mpv, info) in std::iter::once((1usize, &pv1_info))
+                .chain(pv2_info.as_ref().map(|i| (2usize, i)))
+                .chain(pv3_info.as_ref().map(|i| (3usize, i)))
             {
                 let (score_cp, score_mate) = match info.score {
                     Some(Score::Cp(cp)) => (Some(cp), None),
@@ -1818,9 +1819,17 @@ pub fn summarize_player_clocks_matching<F: Fn(&str) -> bool>(
             continue;
         }
         clocked_games += 1;
-        let initial = tc_base
-            .or_else(|| player_clocks.first().map(|(_, r, _)| *r))
-            .unwrap_or(0.0);
+        let rem_m1 = player_clocks
+            .iter()
+            .find(|(m, _, _)| *m == 1)
+            .map(|(_, r, _)| *r)
+            .filter(|r| *r > 0.0);
+        let initial = match (rem_m1, tc_base) {
+            (Some(r1), Some(base)) => r1.min(base),
+            (Some(r1), None) => r1,
+            (None, Some(base)) => base,
+            (None, None) => player_clocks.first().map(|(_, r, _)| *r).unwrap_or(0.0),
+        };
         let trouble_thresh = time_trouble_threshold_secs(Some(initial));
         if player_clocks.iter().any(|(_, r, _)| *r <= trouble_thresh) {
             trouble_games += 1;
@@ -1846,6 +1855,9 @@ pub fn summarize_player_clocks_matching<F: Fn(&str) -> bool>(
             let Some(dt) = dt_opt else {
                 continue;
             };
+            if mv_no == 1 {
+                continue;
+            }
             if (4..=25).contains(&mv_no) {
                 let early_avg = if early_cnt > 0 {
                     (early_sum / early_cnt as f64).max(3.0)

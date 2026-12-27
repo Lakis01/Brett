@@ -101,6 +101,8 @@ pub struct PlayerSummary {
     pub death_year: Option<i32>,
     /// Peak Elo from Wikidata `P1087`, when enrichment has supplied it.
     pub peak_elo: Option<u16>,
+    /// Date `peak_elo` was achieved (`YYYYMMDD`, `00` for unknown month/day; `0` if undated).
+    pub peak_elo_date: u32,
     /// Most recent dated Elo from Wikidata `P1087` (`P585` point in time), when enrichment has supplied it.
     pub wiki_latest_elo: Option<u16>,
     pub wiki_latest_elo_date: u32,
@@ -113,6 +115,7 @@ pub struct PlayerSummary {
     pub elo_sum: u64,
     pub elo_count: u32,
     pub elo_max: u32,
+    pub elo_max_date: u32,
     pub latest_otb_elo: Option<u16>,
     pub latest_otb_date: u32,
     pub opponent_elo_sum: u64,
@@ -265,6 +268,7 @@ impl PlayerDirectory {
                     birth_year: None,
                     death_year: None,
                     peak_elo: None,
+                    peak_elo_date: 0,
                     wiki_latest_elo: None,
                     wiki_latest_elo_date: 0,
                     fide_standard: None,
@@ -275,6 +279,7 @@ impl PlayerDirectory {
                     elo_sum: 0,
                     elo_count: 0,
                     elo_max: accelerated.elo_max,
+                    elo_max_date: accelerated.elo_max_date,
                     latest_otb_elo: accelerated.latest_otb_elo,
                     latest_otb_date: accelerated.latest_otb_date,
                     opponent_elo_sum: 0,
@@ -348,6 +353,7 @@ impl PlayerDirectory {
                         birth_year: None,
                         death_year: None,
                         peak_elo: None,
+                        peak_elo_date: 0,
                         wiki_latest_elo: None,
                         wiki_latest_elo_date: 0,
                         fide_standard: None,
@@ -358,6 +364,7 @@ impl PlayerDirectory {
                         elo_sum: 0,
                         elo_count: 0,
                         elo_max: 0,
+                        elo_max_date: 0,
                         latest_otb_elo: None,
                         latest_otb_date: 0,
                         opponent_elo_sum: 0,
@@ -386,6 +393,7 @@ impl PlayerDirectory {
                         birth_year: None,
                         death_year: None,
                         peak_elo: None,
+                        peak_elo_date: 0,
                         wiki_latest_elo: None,
                         wiki_latest_elo_date: 0,
                         fide_standard: None,
@@ -396,6 +404,7 @@ impl PlayerDirectory {
                         elo_sum: 0,
                         elo_count: 0,
                         elo_max: 0,
+                        elo_max_date: 0,
                         latest_otb_elo: None,
                         latest_otb_date: 0,
                         opponent_elo_sum: 0,
@@ -426,6 +435,7 @@ impl PlayerDirectory {
                         birth_year: None,
                         death_year: None,
                         peak_elo: None,
+                        peak_elo_date: 0,
                         wiki_latest_elo: None,
                         wiki_latest_elo_date: 0,
                         fide_standard: None,
@@ -436,6 +446,7 @@ impl PlayerDirectory {
                         elo_sum: 0,
                         elo_count: 0,
                         elo_max: 0,
+                        elo_max_date: 0,
                         latest_otb_elo: None,
                         latest_otb_date: 0,
                         opponent_elo_sum: 0,
@@ -459,6 +470,7 @@ impl PlayerDirectory {
                         birth_year: None,
                         death_year: None,
                         peak_elo: None,
+                        peak_elo_date: 0,
                         wiki_latest_elo: None,
                         wiki_latest_elo_date: 0,
                         fide_standard: None,
@@ -469,6 +481,7 @@ impl PlayerDirectory {
                         elo_sum: 0,
                         elo_count: 0,
                         elo_max: 0,
+                        elo_max_date: 0,
                         latest_otb_elo: None,
                         latest_otb_date: 0,
                         opponent_elo_sum: 0,
@@ -619,7 +632,16 @@ impl PlayerDirectory {
             target.black.losses += other.black.losses;
             target.elo_sum += other.elo_sum;
             target.elo_count += other.elo_count;
-            target.elo_max = target.elo_max.max(other.elo_max);
+            if other.elo_max > target.elo_max
+                || (other.elo_max == target.elo_max
+                    && other.elo_max_date > 0
+                    && (target.elo_max_date == 0 || other.elo_max_date < target.elo_max_date))
+            {
+                target.elo_max = other.elo_max;
+                if other.elo_max_date > 0 {
+                    target.elo_max_date = other.elo_max_date;
+                }
+            }
             if other.latest_otb_elo.is_some()
                 && (other.latest_otb_date > target.latest_otb_date
                     || (other.latest_otb_date == target.latest_otb_date
@@ -651,10 +673,22 @@ impl PlayerDirectory {
             }
             target.birth_year = target.birth_year.or(other.birth_year);
             target.death_year = target.death_year.or(other.death_year);
-            target.peak_elo = match (target.peak_elo, other.peak_elo) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
+            match (target.peak_elo, other.peak_elo) {
+                (Some(a), Some(b)) if b > a => {
+                    target.peak_elo = Some(b);
+                    target.peak_elo_date = other.peak_elo_date;
+                }
+                (Some(a), Some(b)) if b == a && other.peak_elo_date > 0 => {
+                    if target.peak_elo_date == 0 || other.peak_elo_date < target.peak_elo_date {
+                        target.peak_elo_date = other.peak_elo_date;
+                    }
+                }
+                (None, Some(b)) => {
+                    target.peak_elo = Some(b);
+                    target.peak_elo_date = other.peak_elo_date;
+                }
+                _ => {}
+            }
             if other.wiki_latest_elo.is_some()
                 && (other.wiki_latest_elo_date > target.wiki_latest_elo_date
                     || (other.wiki_latest_elo_date == target.wiki_latest_elo_date
@@ -703,6 +737,7 @@ impl PlayerDirectory {
             birth_year: None,
             death_year: None,
             peak_elo: None,
+            peak_elo_date: 0,
             wiki_latest_elo: None,
             wiki_latest_elo_date: 0,
             fide_standard: None,
@@ -713,6 +748,7 @@ impl PlayerDirectory {
             elo_sum: 0,
             elo_count: 0,
             elo_max: 0,
+            elo_max_date: 0,
             latest_otb_elo: None,
             latest_otb_date: 0,
             opponent_elo_sum: 0,
@@ -936,7 +972,7 @@ impl PlayerDirectory {
 ///
 /// Bump this (and the loader's expected version) whenever the layout changes;
 /// older files are ignored so a stale sidecar is rebuilt instead of decoded.
-pub const BRETT_PLAYERS_V: u32 = 5;
+pub const BRETT_PLAYERS_V: u32 = 6;
 
 /// Minimum library size (games) for which the sidecar is used.
 ///
@@ -1012,7 +1048,7 @@ pub fn players_fingerprint(source: &Path, meta: &SourceMeta) -> u64 {
     hash
 }
 
-/// Binary sidecar format (`BRETT_PLAYERS_V = 2`).
+/// Binary sidecar format (`BRETT_PLAYERS_V = 6`).
 ///
 /// All integers are little-endian unless noted.
 ///
@@ -1291,6 +1327,7 @@ fn encode_player(buf: &mut Vec<u8>, player: &PlayerSummary) -> Result<()> {
     encode_opt_i32(buf, player.birth_year);
     encode_opt_i32(buf, player.death_year);
     encode_opt_u16(buf, player.peak_elo);
+    buf.extend_from_slice(&player.peak_elo_date.to_le_bytes());
     encode_opt_u16(buf, player.wiki_latest_elo);
     buf.extend_from_slice(&player.wiki_latest_elo_date.to_le_bytes());
     encode_opt_u16(buf, player.fide_standard);
@@ -1301,6 +1338,7 @@ fn encode_player(buf: &mut Vec<u8>, player: &PlayerSummary) -> Result<()> {
     buf.extend_from_slice(&player.elo_sum.to_le_bytes());
     buf.extend_from_slice(&player.elo_count.to_le_bytes());
     buf.extend_from_slice(&player.elo_max.to_le_bytes());
+    buf.extend_from_slice(&player.elo_max_date.to_le_bytes());
     encode_opt_u16(buf, player.latest_otb_elo);
     buf.extend_from_slice(&player.latest_otb_date.to_le_bytes());
     buf.extend_from_slice(&player.opponent_elo_sum.to_le_bytes());
@@ -1520,6 +1558,7 @@ fn decode_player(bytes: &[u8], pos: &mut usize) -> Result<PlayerSummary> {
     let birth_year = decode_opt_i32(bytes, pos, "birth")?;
     let death_year = decode_opt_i32(bytes, pos, "death")?;
     let peak_elo = decode_opt_u16(bytes, pos, "peak")?;
+    let peak_elo_date = decode_u32_le(bytes, pos)?;
     let wiki_latest_elo = decode_opt_u16(bytes, pos, "wiki_latest_elo")?;
     let wiki_latest_elo_date = decode_u32_le(bytes, pos)?;
     let fide_standard = decode_opt_u16(bytes, pos, "fide_standard")?;
@@ -1530,6 +1569,7 @@ fn decode_player(bytes: &[u8], pos: &mut usize) -> Result<PlayerSummary> {
     let elo_sum = decode_u64_le(bytes, pos)?;
     let elo_count = decode_u32_le(bytes, pos)?;
     let elo_max = decode_u32_le(bytes, pos)?;
+    let elo_max_date = decode_u32_le(bytes, pos)?;
     let latest_otb_elo = decode_opt_u16(bytes, pos, "latest_otb_elo")?;
     let latest_otb_date = decode_u32_le(bytes, pos)?;
     let opponent_elo_sum = decode_u64_le(bytes, pos)?;
@@ -1563,6 +1603,7 @@ fn decode_player(bytes: &[u8], pos: &mut usize) -> Result<PlayerSummary> {
         birth_year,
         death_year,
         peak_elo,
+        peak_elo_date,
         wiki_latest_elo,
         wiki_latest_elo_date,
         fide_standard,
@@ -1573,6 +1614,7 @@ fn decode_player(bytes: &[u8], pos: &mut usize) -> Result<PlayerSummary> {
         elo_sum,
         elo_count,
         elo_max,
+        elo_max_date,
         latest_otb_elo,
         latest_otb_date,
         opponent_elo_sum,
@@ -1667,7 +1709,16 @@ fn apply_accelerated_counts(
     }
     summary.elo_sum += accelerated.elo_sum;
     summary.elo_count += accelerated.elo_count;
-    summary.elo_max = summary.elo_max.max(accelerated.elo_max);
+    if accelerated.elo_max > summary.elo_max
+        || (accelerated.elo_max == summary.elo_max
+            && accelerated.elo_max_date > 0
+            && (summary.elo_max_date == 0 || accelerated.elo_max_date < summary.elo_max_date))
+    {
+        summary.elo_max = accelerated.elo_max;
+        if accelerated.elo_max_date > 0 {
+            summary.elo_max_date = accelerated.elo_max_date;
+        }
+    }
     if accelerated.latest_otb_elo.is_some()
         && accelerated.latest_otb_date >= summary.latest_otb_date
     {
@@ -1765,15 +1816,31 @@ fn add_game(
         if is_classical_otb && elo > 0 {
             if summary.latest_otb_elo.is_none() {
                 summary.elo_max = elo;
-            } else {
-                summary.elo_max = summary.elo_max.max(elo);
+                summary.elo_max_date = date_num;
+            } else if elo > summary.elo_max
+                || (elo == summary.elo_max
+                    && date_num > 0
+                    && (summary.elo_max_date == 0 || date_num < summary.elo_max_date))
+            {
+                summary.elo_max = elo;
+                if date_num > 0 {
+                    summary.elo_max_date = date_num;
+                }
             }
             if date_num >= summary.latest_otb_date {
                 summary.latest_otb_elo = Some(elo as u16);
                 summary.latest_otb_date = date_num;
             }
-        } else if summary.latest_otb_elo.is_none() {
-            summary.elo_max = summary.elo_max.max(elo);
+        } else if summary.latest_otb_elo.is_none()
+            && (elo > summary.elo_max
+                || (elo == summary.elo_max
+                    && date_num > 0
+                    && (summary.elo_max_date == 0 || date_num < summary.elo_max_date)))
+        {
+            summary.elo_max = elo;
+            if date_num > 0 {
+                summary.elo_max_date = date_num;
+            }
         }
     }
     if let Some(elo) = opponent_elo {
@@ -7684,6 +7751,7 @@ mod tests {
             player.birth_year = Some(1990);
             player.death_year = Some(2077);
             player.peak_elo = Some(2882);
+            player.peak_elo_date = 20140500;
             player.wiki_latest_elo = Some(2839);
             player.wiki_latest_elo_date = 20240501;
             player.fide_standard = Some(2831);
@@ -7704,6 +7772,7 @@ mod tests {
             player.elo_sum = 50_000;
             player.elo_count = 18;
             player.elo_max = 2830;
+            player.elo_max_date = 20190801;
             player.latest_otb_elo = Some(2830);
             player.latest_otb_date = 20240101;
             player.opponent_elo_sum = 46_000;
@@ -7773,6 +7842,7 @@ mod tests {
         assert_eq!(expected.birth_year, actual.birth_year);
         assert_eq!(expected.death_year, actual.death_year);
         assert_eq!(expected.peak_elo, actual.peak_elo);
+        assert_eq!(expected.peak_elo_date, actual.peak_elo_date);
         assert_eq!(expected.wiki_latest_elo, actual.wiki_latest_elo);
         assert_eq!(expected.wiki_latest_elo_date, actual.wiki_latest_elo_date);
         assert_eq!(expected.fide_standard, actual.fide_standard);
@@ -7783,6 +7853,7 @@ mod tests {
         assert_eq!(expected.elo_sum, actual.elo_sum);
         assert_eq!(expected.elo_count, actual.elo_count);
         assert_eq!(expected.elo_max, actual.elo_max);
+        assert_eq!(expected.elo_max_date, actual.elo_max_date);
         assert_eq!(expected.latest_otb_elo, actual.latest_otb_elo);
         assert_eq!(expected.latest_otb_date, actual.latest_otb_date);
         assert_eq!(expected.opponent_elo_sum, actual.opponent_elo_sum);
@@ -7975,6 +8046,7 @@ mod tests {
                     draws: 0,
                     losses: 3,
                     elo_max: 0,
+                    elo_max_date: 0,
                     elo_sum: 0,
                     elo_count: 0,
                     first_year: 2024,
@@ -7992,6 +8064,7 @@ mod tests {
                     draws: 2,
                     losses: 0,
                     elo_max: 0,
+                    elo_max_date: 0,
                     elo_sum: 0,
                     elo_count: 0,
                     first_year: 2024,
@@ -8009,6 +8082,7 @@ mod tests {
                     draws: 0,
                     losses: 0,
                     elo_max: 2830,
+                    elo_max_date: 0,
                     elo_sum: 2830,
                     elo_count: 1,
                     first_year: 2024,
@@ -8035,6 +8109,7 @@ mod tests {
             birth_year: None,
             death_year: None,
             peak_elo: None,
+            peak_elo_date: 0,
             wiki_latest_elo: None,
             wiki_latest_elo_date: 0,
             fide_standard: None,
@@ -8050,6 +8125,7 @@ mod tests {
             elo_sum: 0,
             elo_count: 0,
             elo_max: 0,
+            elo_max_date: 0,
             latest_otb_elo: None,
             latest_otb_date: 0,
             opponent_elo_sum: 0,

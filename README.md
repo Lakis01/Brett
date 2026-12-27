@@ -8,7 +8,8 @@
   <a href="https://github.com/Lakis01/Brett/releases"><img src="https://img.shields.io/github/v/release/Lakis01/Brett?style=flat-square&label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Lakis01/Brett/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lakis01/Brett/release.yml?style=flat-square&label=Release%20Build" alt="Release Build Status"></a>
   <a href="https://github.com/Lakis01/Brett/releases"><img src="https://img.shields.io/github/downloads/Lakis01/Brett/total?style=flat-square&label=Downloads" alt="Total Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Lakis01/Brett?style=flat-square" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Lakis01/Brett?style=flat-square&label=Code%20License" alt="Code License (MIT)"></a>
+  <a href="#iccf-database-notice"><img src="https://img.shields.io/badge/Optional%20ICCF%20DB-Non--Commercial-D97706?style=flat-square" alt="Optional ICCF DB: Non-Commercial"></a>
   <a href="#dependencies"><img src="https://img.shields.io/badge/Rust-1.97%2B%20(2024)-orange?style=flat-square&logo=rust" alt="Rust MSRV"></a>
   <a href="#platform-support"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Win%20%2F%20macOS%20(exp)-blue?style=flat-square" alt="Supported Platforms"></a>
 </p>
@@ -85,8 +86,15 @@ Brett's bitboard **Position Search** (`Plans & Structures`, `Endgames`, and the 
 
 ## Licensing
 
-* **Source Code:** Licensed under the [MIT License](LICENSE).
-* **[Optional ICCF Reference Database](https://github.com/Lakis01/brett-correspondence_reference_base):** Not covered by the MIT License. Game data is provided courtesy of the ICCF and is subject to a strict **Non-Commercial / No-Resale License** (see [LICENSE-CRB.txt](https://github.com/Lakis01/brett-correspondence_reference_base/blob/main/LICENSE-CRB.txt) and `LICENSE-ICCF.txt` upon download).
+| Component | License | Location |
+| --- | --- | --- |
+| **Brett source code** | [![MIT License](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)](LICENSE) | This repository ([`LICENSE`](LICENSE)) |
+| **Piece artwork (`cburnett`)** | [![CC BY-SA 3.0](https://img.shields.io/badge/Artwork-CC%20BY--SA%203.0-4C9AFF?style=flat-square)](assets/pieces/README.md) | [`assets/pieces/`](assets/pieces/README.md) |
+| **Fallback font (`DejaVu Sans`)** | [![DejaVu License](https://img.shields.io/badge/Font-Bitstream%20Vera%20%2F%20DejaVu-6C7380?style=flat-square)](assets/fonts/README.md) | [`assets/fonts/`](assets/fonts/README.md) |
+| **Optional ICCF Reference DB** | [![Non-Commercial](https://img.shields.io/badge/ICCF%20DB-Non--Commercial%20%2F%20No--Resale-D97706?style=flat-square)](https://github.com/Lakis01/brett-correspondence_reference_base) | Separate repo ([`brett-correspondence_reference_base`](https://github.com/Lakis01/brett-correspondence_reference_base)) |
+
+> [!NOTE]
+> **Brett itself is fully MIT-licensed.** The optional ICCF Correspondence Reference Database is hosted in a separate repository, is **not bundled** in this repo, and is **not covered by the MIT License** — game data is provided courtesy of the ICCF under a strict **Non-Commercial / No-Resale License** (see [LICENSE-CRB.txt](https://github.com/Lakis01/brett-correspondence_reference_base/blob/main/LICENSE-CRB.txt) and [ICCF_NOTICE.md](ICCF_NOTICE.md)).
 
 ## Quick start (Linux)
 
@@ -620,17 +628,19 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
 
 ### Benchmarks
 
-On the local 49,780-game `Frese Sammlung` SCID database (8.0 MiB triple, 3.8 M
-mainline moves), in the development profile:
+On `Mega Database 2026.2cbh` (**12,057,231 games**, 11.3 GiB core set:
+2.2 GiB `.2cbh`, 3.5 GiB `.2cbg`, 2.8 GiB `.2cba`, 2.0 GiB `.2lid`,
+764 MiB `.2lgd`), release profile on an Intel Core i7-1355U (32 GiB RAM):
 
-- header index: **0.28 s**, zero decode errors;
-- position index: **16.5 s** for 2.94 M positions / 3.01 M move records, a
-  **137.6 MiB** memory-mapped file;
-- start position: 48,619 games with a move available.
+- database open & lazy index initialization (`TwoCbhLibrary::open`): **4.94 s**;
+- 100,000 lazy player-header reads (`game_players`): **100.6 ms** (~1.0 µs/game);
+- 10,000 evenly strided full game decodes across the entire 12.06M-game archive
+  (787,987 mainline plies): **0 decode errors** (**20.1 s** cold random seeks,
+  **1.29 s** warm with dual bitboard `StructurePreset` matching: ~7,800 games/s);
+- Maróczy Bind / Carlsbad hits in that 10k uniform sample: **94** / **241** games.
 
-The native reader was also exercised against every `.si4` database in the local
-reference corpus with zero errors. `cargo run --example scid_report -- file.si4`
-decodes every game and reports failures; use it after format changes.
+For SCID databases, `cargo run --example scid_report -- file.si4` decodes
+every game and reports failures; use it after format changes.
 
 ## Development
 
@@ -757,8 +767,7 @@ in jurisdictions with aggressive copyright enforcement. See
 
 ## Licence
 
-Brett's original application code is **MIT** — see [LICENSE](LICENSE). The
-piece artwork remains CC BY-SA 3.0, and the font remains under its own licence.
+Brett's original application code is **MIT** — see [LICENSE](LICENSE) and the [Licensing summary table](#licensing) above. The piece artwork remains CC BY-SA 3.0, the embedded font remains under its own licence, and the optional ICCF correspondence database (hosted separately) remains under ICCF's Non-Commercial / No-Resale terms.
 
 Brett links only MIT/permissive runtime dependencies, with `cozy-chess` 0.3.4
 for chess rules, a Brett-owned streaming PGN parser, and a Brett-owned Polyglot

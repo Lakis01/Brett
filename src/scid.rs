@@ -658,6 +658,7 @@ impl GameLibrary for ScidLibrary {
                 draws: stats.draws,
                 losses: stats.losses,
                 elo_max: u32::from(stats.max_elo),
+                elo_max_date: 0,
                 elo_sum: 0,
                 elo_count: 0,
                 latest_otb_elo: None,

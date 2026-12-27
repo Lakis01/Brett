@@ -747,13 +747,20 @@ pub fn write_structure_handout_bundle(
 fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -> String {
     let w = 520.0f32;
     let h = 190.0f32;
+    let max_move = report
+        .curve
+        .iter()
+        .map(|p| p.move_number)
+        .max()
+        .unwrap_or(40)
+        .max(40);
     let pad_l = 40.0f32;
-    let pad_r = 16.0f32;
-    let pad_t = 16.0f32;
-    let pad_b = 28.0f32;
+    let pad_r = 18.0f32;
+    let pad_t = 18.0f32;
+    let pad_b = 30.0f32;
     let inner_w = w - pad_l - pad_r;
     let inner_h = h - pad_t - pad_b;
-    let x_for = |mv: u32| pad_l + ((mv as f32).clamp(0.0, 40.0) / 40.0) * inner_w;
+    let x_for = |mv: u32| pad_l + ((mv as f32).clamp(0.0, max_move as f32) / max_move as f32) * inner_w;
     let y_for = |pct: f64| pad_t + (1.0 - (pct as f32).clamp(0.0, 100.0) / 100.0) * inner_h;
 
     let mut svg = String::with_capacity(2048);
@@ -763,6 +770,22 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
     svg.push_str(&format!(
         "<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"#fafbfc\" stroke=\"#d0d7de\" rx=\"4\"/>"
     ));
+    if max_move > 40 {
+        let x40 = x_for(40);
+        let eg_w = (w - pad_r) - x40;
+        svg.push_str(&format!(
+            "<rect x=\"{x40:.1}\" y=\"{pad_t:.1}\" width=\"{eg_w:.1}\" height=\"{inner_h:.1}\" fill=\"#fff8c5\" fill-opacity=\"0.38\"/>"
+        ));
+        svg.push_str(&format!(
+            "<line x1=\"{x40:.1}\" y1=\"{pad_t:.1}\" x2=\"{x40:.1}\" y2=\"{:.1}\" stroke=\"#9a6700\" stroke-width=\"1\" stroke-dasharray=\"3,3\"/>",
+            pad_t + inner_h
+        ));
+        svg.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"8\" fill=\"#7a5400\">Endgame (41+)</text>",
+            x40 + 4.0,
+            pad_t + 10.0
+        ));
+    }
     for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
         let y = y_for(pct);
         svg.push_str(&format!(
@@ -776,14 +799,21 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
             pct
         ));
     }
-    for mv in [5u32, 10, 15, 20, 25, 30, 35, 40] {
+    let mut mv = 0u32;
+    while mv <= max_move {
         let x = x_for(mv);
         svg.push_str(&format!(
-            "<text x=\"{x:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#57606a\" text-anchor=\"middle\">m{mv}</text>",
-            h - 8.0
+            "<text x=\"{x:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#57606a\" text-anchor=\"middle\">{mv}</text>",
+            h - 10.0
         ));
+        mv += 5;
     }
-    // Ideal curve (dashed green)
+    svg.push_str(&format!(
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"8\" fill=\"#6e7781\" text-anchor=\"end\">Move</text>",
+        w - pad_r,
+        h - 1.5
+    ));
+    // Ideal curve (dashed green, moves 0..=40)
     let mut ideal_pts = String::new();
     for mv in 0u32..=40 {
         let pct = crate::clock_analysis::ideal_remaining_fraction(mv, 40) * 100.0;
@@ -795,7 +825,18 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
     svg.push_str(&format!(
         "<polyline points=\"{ideal_pts}\" fill=\"none\" stroke=\"#2da44e\" stroke-width=\"2\" stroke-dasharray=\"5,3\"/>"
     ));
-    // Actual curve (solid blue/amber)
+    // Dotted reserve guide past Move 40
+    if max_move > 40 {
+        let p40 = crate::clock_analysis::ideal_remaining_fraction(40, 40) * 100.0;
+        svg.push_str(&format!(
+            "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#2da44e\" stroke-width=\"1.2\" stroke-dasharray=\"2,3\" stroke-opacity=\"0.65\"/>",
+            x_for(40),
+            y_for(p40),
+            x_for(max_move),
+            y_for(p40)
+        ));
+    }
+    // Actual curve (solid blue)
     let mut act_pts = String::new();
     for p in &report.curve {
         if let Some(pct) = p.actual_pct {
@@ -820,11 +861,11 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
         }
     }
     svg.push_str(&format!(
-        "<text x=\"{:.1}\" y=\"14\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#2da44e\" text-anchor=\"end\">-- Optimal S-Curve</text>",
-        w - pad_r - 92.0
+        "<text x=\"{:.1}\" y=\"13\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#2da44e\" text-anchor=\"end\">-- Optimal S-Curve</text>",
+        w - pad_r - 78.0
     ));
     svg.push_str(&format!(
-        "<text x=\"{:.1}\" y=\"14\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#0969da\" text-anchor=\"end\">— Actual</text>",
+        "<text x=\"{:.1}\" y=\"13\" font-family=\"sans-serif\" font-size=\"9\" fill=\"#0969da\" text-anchor=\"end\">— Actual</text>",
         w - pad_r
     ));
     svg.push_str("</svg>");
@@ -832,7 +873,7 @@ fn render_clock_curve_svg(report: &crate::clock_analysis::ClockAnalysisReport) -
 }
 
 /// Write a printable Typst Clock Usage Analysis report with its SVG curve chart
-/// and key-moment board diagrams next to `path`.
+/// and key-moment board diagrams (with move arrows and clock-drop pills) next to `path`.
 pub fn write_clock_report_bundle(
     path: &Path,
     report: &crate::clock_analysis::ClockAnalysisReport,
@@ -852,7 +893,13 @@ pub fn write_clock_report_bundle(
         {
             let file_name = format!("diagram-{:02}.svg", idx + 1);
             let p = folder.join(&file_name);
-            let svg = super::render_board_svg(&pos);
+            let orient = m.mover_color.unwrap_or(crate::chess::Color::White);
+            let arrow = m
+                .move_uci
+                .as_deref()
+                .and_then(|u| u.parse::<crate::chess::UciMove>().ok())
+                .and_then(|mv| Some((mv.from()?, mv.to()?)));
+            let svg = super::render_board_svg_with_arrow(&pos, orient, arrow);
             if fs::write(&p, svg).is_ok() {
                 diagrams.push(p);
                 moment_svgs.push(Some(format!("{folder_name}/{file_name}")));
@@ -862,18 +909,47 @@ pub fn write_clock_report_bundle(
         moment_svgs.push(None);
     }
 
-    let mut out = String::with_capacity(6 * 1024);
+    let mut out = String::with_capacity(8 * 1024);
     out.push_str("// Generated by Brett Clock Usage Analysis. Do not edit by hand.\n");
-    out.push_str("#set page(paper: \"a4\", margin: (x: 1.5cm, top: 1.8cm, bottom: 1.5cm))\n");
+    out.push_str("#set page(paper: \"a4\", margin: (x: 1.5cm, top: 1.7cm, bottom: 1.5cm))\n");
     out.push_str("#set text(font: (\"DejaVu Serif\", \"Liberation Serif\", \"Georgia\", \"Times New Roman\", \"Cambria\"), size: 9.2pt)\n\n");
+    // Main-board-inspired dark rounded clock pill & clock-drop visualizer.
+    out.push_str(
+        "#let clock_pill(label, frac, bg, brd, fg, bar) = {\n\
+           box(fill: rgb(bg), stroke: 1pt + rgb(brd), radius: 3.5pt, inset: (x: 7pt, y: 4pt), [\n\
+             #text(font: (\"DejaVu Sans Mono\", \"Liberation Mono\", \"Courier New\"), size: 10.5pt, weight: \"bold\", fill: rgb(fg), label)\n\
+             #v(-2.5pt)\n\
+             #box(width: 44pt, height: 2.2pt, fill: rgb(\"#323846\"), radius: 1pt, [\n\
+               #place(left, box(width: 44pt * calc.clamp(frac, 0.02, 1.0), height: 2.2pt, fill: rgb(bar), radius: 1pt))\n\
+             ])\n\
+           ])\n\
+         }\n",
+    );
+    out.push_str(
+        "#let clock_drop(before, after, spent, inc_note, bf, af, b_bg, b_brd, b_fg, b_bar, a_bg, a_brd, a_fg, a_bar) = {\n\
+           grid(columns: (auto, auto, auto), align: horizon, column-gutter: 6pt,\n\
+             clock_pill(before, bf, b_bg, b_brd, b_fg, b_bar),\n\
+             align(center, [\n\
+               #text(size: 7.8pt, weight: \"bold\", fill: rgb(\"#9a6700\"))[−#spent]\n\
+               #if inc_note != \"\" [ #text(size: 6.8pt, fill: luma(110))[#inc_note] ]\n\
+               #v(-4pt)\n\
+               #text(size: 9pt, fill: rgb(\"#57606a\"))[───▶]\n\
+             ]),\n\
+             clock_pill(after, af, a_bg, a_brd, a_fg, a_bar),\n\
+           )\n\
+         }\n\n",
+    );
+
     out.push_str(&format!(
         "= {}\n",
         typst_string(&format!("Clock Usage Analysis — {}", report.subject_name))
     ));
     out.push_str(&format!(
-        "#text(size: 8.5pt, fill: luma(90))[{} · {} clocked games ({} scanned)]\n\n",
+        "#text(size: 8.5pt, fill: luma(90))[{} · {} · {} clocked games (N_eff = {:.1}, {} scanned)]\n\n",
         typst_string(report.level.label()),
+        typst_string(report.decay_mode.short_label()),
         report.games_analyzed,
+        report.effective_games,
         report.games_scanned
     ));
     let ewma = report
@@ -886,7 +962,12 @@ pub fn write_clock_report_bundle(
         .unwrap_or_else(|| "—".to_string());
     let exit_s = report
         .prep_exit_move
-        .map(|(m, dt)| format!("Move {m} ({dt:.0}s)"))
+        .map(|(m, dt)| {
+            format!(
+                "Move {m} ({})",
+                crate::clock_analysis::format_spent_duration(dt)
+            )
+        })
         .unwrap_or_else(|| "—".to_string());
     out.push_str(&format!(
         "#table(columns: (1fr, 1fr, 1fr, 1fr), inset: 6pt, stroke: 0.4pt + luma(195),\n\
@@ -901,10 +982,39 @@ pub fn write_clock_report_bundle(
         typst_string(&exit_s),
         typst_string(report.archetype.description())
     ));
-    out.push_str("== Remaining Clock Curve (Ideal vs Actual)\n");
+    out.push_str("== Remaining Clock Curve (Move 1 discounted; Ideal vs Actual)\n");
     out.push_str(&format!(
         "#image(\"{folder_name}/clock-curve.svg\", width: 100%)\n\n"
     ));
+
+    if let Some(eg) = &report.endgame_stats
+        && eg.games_reaching_endgame > 0
+    {
+        let eg_avg = eg
+            .avg_move_time_secs
+            .map(crate::clock_analysis::format_spent_duration)
+            .unwrap_or_else(|| "—".to_string());
+        let mg_avg = eg
+            .middlegame_avg_move_time_secs
+            .map(crate::clock_analysis::format_spent_duration)
+            .unwrap_or_else(|| "—".to_string());
+        let eg_acc = eg
+            .avg_endgame_accuracy
+            .map(|a| format!("{a:.0}% ({} blunders)", eg.endgame_blunders))
+            .unwrap_or_else(|| "—".to_string());
+        out.push_str("== Endgame Clock Usage (Move 41+)\n");
+        out.push_str(&format!(
+            "#table(columns: (1.2fr, 1fr, 1fr, 1fr), inset: 5pt, stroke: 0.4pt + luma(195),\n\
+             [*Games 41+*\\ {} ({} SD, {} +bonus)], [*Avg think (41+)*\\ #text({}) (MG: #text({}))], [*Endgame TT*\\ {:.0}%], [*Endgame Acc*\\ #text({})])\n\n",
+            eg.games_reaching_endgame,
+            eg.sudden_death_games,
+            eg.stage_bonus_games,
+            typst_string(&eg_avg),
+            typst_string(&mg_avg),
+            eg.endgame_time_trouble_rate_pct,
+            typst_string(&eg_acc),
+        ));
+    }
 
     if !report.state_buckets.is_empty() {
         out.push_str("== Accuracy & Errors by Clock State\n");
@@ -928,31 +1038,66 @@ pub fn write_clock_report_bundle(
     }
 
     if !report.key_moments.is_empty() {
+        let sev_colors = |secs: f64, frac: f64| -> (&str, &str, &str, &str) {
+            if frac <= 0.15 || secs <= 10.0 {
+                ("#361B20", "#E05A5A", "#F27A7A", "#E05A5A")
+            } else if frac <= 0.35 || secs <= 30.0 {
+                ("#2E271C", "#D9A245", "#F0C66F", "#E5B55A")
+            } else {
+                ("#1B212A", "#4A5568", "#ECEFF4", "#569C68")
+            }
+        };
         out.push_str("== Notable Clock Moments\n");
         for (idx, m) in report.key_moments.iter().take(6).enumerate() {
             let extra_cx = m.complexity.map(|v| format!(" · C={v:.0}")).unwrap_or_default();
             let extra_wd = m.win_drop_pct.map(|v| format!(" · -{v:.0}% win")).unwrap_or_default();
             let heading = format!("{} · {}", m.game_label, m.move_label);
+            let spent_s = crate::clock_analysis::format_spent_duration(m.move_time_secs);
+            let after_s = crate::clock_analysis::format_clock_readout(m.remaining_secs);
+            let inc_note = m
+                .increment_secs
+                .filter(|&i| i >= 0.5)
+                .map(|i| format!("(+{}s)", i.round() as u32))
+                .unwrap_or_default();
+            let drop_markup = if let Some(prev) = m.prev_remaining_secs {
+                let before_s = crate::clock_analysis::format_clock_readout(prev);
+                let denom = m.initial_secs.unwrap_or_else(|| prev.max(m.remaining_secs)).max(1.0);
+                let bf = (prev / denom).clamp(0.02, 1.0);
+                let af = (m.remaining_secs / denom).clamp(0.02, 1.0);
+                let (b_bg, b_brd, b_fg, b_bar) = sev_colors(prev, bf);
+                let (a_bg, a_brd, a_fg, a_bar) = sev_colors(m.remaining_secs, af);
+                format!(
+                    "#clock_drop({}, {}, {}, {}, {bf:.3}, {af:.3}, \"{b_bg}\", \"{b_brd}\", \"{b_fg}\", \"{b_bar}\", \"{a_bg}\", \"{a_brd}\", \"{a_fg}\", \"{a_bar}\")",
+                    typst_string(&before_s),
+                    typst_string(&after_s),
+                    typst_string(&spent_s),
+                    typst_string(&inc_note),
+                )
+            } else {
+                format!("spent #text({}) (rem #text({}))", typst_string(&spent_s), typst_string(&after_s))
+            };
             if let Some(Some(svg_rel)) = moment_svgs.get(idx) {
                 out.push_str(&format!(
-                    "#grid(columns: (2.8cm, 1fr), column-gutter: 0.8em,\n\
-                     [#image(\"{svg_rel}\", width: 2.8cm)],\n\
-                     [#text(weight: \"bold\", {}) #text(fill: rgb(\"#8a6d3b\"), {})\\ spent {:.0}s (rem {:.0}s{}{})\\ #text(size: 8.5pt, {})])\n#v(0.5em)\n",
+                    "#block(breakable: false, [\n\
+                     #grid(columns: (5.8cm, 1fr), column-gutter: 1.0em, align: top,\n\
+                     [#image(\"{svg_rel}\", width: 5.8cm)],\n\
+                     [#text(weight: \"bold\", size: 9.5pt, {})\\ \
+                      #text(fill: rgb(\"#8a6d3b\"), weight: \"bold\", size: 8.5pt, {})#text(size: 8.5pt, fill: luma(80), {})\\ \
+                      #v(0.4em)\n{drop_markup}\\ \
+                      #v(0.4em)\n#text(size: 8.5pt, fill: luma(60), {})])\n\
+                     ])\n#v(0.8em)\n",
                     typst_string(&heading),
                     typst_string(&m.tag_label),
-                    m.move_time_secs,
-                    m.remaining_secs,
-                    extra_cx,
-                    extra_wd,
+                    typst_string(&format!("{extra_cx}{extra_wd}")),
                     typst_string(&m.note),
                 ));
             } else {
                 out.push_str(&format!(
-                    "- #text(weight: \"bold\", {}) [#text({})] — spent {:.0}s (rem {:.0}s{}{}): #text({})\n",
+                    "- #text(weight: \"bold\", {}) [#text({})] — spent {} (rem {}{}{}): #text({})\n",
                     typst_string(&heading),
                     typst_string(&m.tag_label),
-                    m.move_time_secs,
-                    m.remaining_secs,
+                    spent_s,
+                    after_s,
                     extra_cx,
                     extra_wd,
                     typst_string(&m.note),

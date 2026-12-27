@@ -51,6 +51,8 @@ pub struct Summary {
     pub death_year: Option<i32>,
     /// Peak Elo from Wikidata `P1087`, when available.
     pub peak_elo: Option<u16>,
+    /// Date of `peak_elo` encoded as `YYYYMMDD` (`00` for unknown month/day).
+    pub peak_elo_date: Option<u32>,
     /// Latest dated Elo from Wikidata `P1087` (with `P585` point-in-time), when available.
     pub latest_elo: Option<u16>,
     /// Date of `latest_elo` encoded as `YYYYMMDD` (`0` if undated).
@@ -520,6 +522,7 @@ impl Summary {
             "birth_year": self.birth_year,
             "death_year": self.death_year,
             "peak_elo": self.peak_elo,
+            "peak_elo_date": self.peak_elo_date,
             "latest_elo": self.latest_elo,
             "latest_elo_date": self.latest_elo_date,
             "fide_standard": self.fide_standard,
@@ -652,6 +655,8 @@ impl Summary {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
+        let (text_peak, text_peak_date) =
+            peak_elo_and_date_from_text(value.get("extract").and_then(Value::as_str).unwrap_or(""));
         let peak_elo = value
             .get("peak_elo")
             .and_then(Value::as_u64)
@@ -664,9 +669,13 @@ impl Summary {
                     .filter(|elo| *elo > 0 && *elo <= 4000)
                     .map(|elo| elo as u16)
             })
-            .or_else(|| {
-                peak_elo_from_text(value.get("extract").and_then(Value::as_str).unwrap_or(""))
-            });
+            .or(text_peak);
+        let peak_elo_date = value
+            .get("peak_elo_date")
+            .and_then(Value::as_u64)
+            .and_then(|d| u32::try_from(d).ok())
+            .filter(|&d| d > 0)
+            .or(text_peak_date);
         let parse_opt_elo = |key: &str| {
             value
                 .get(key)
@@ -720,6 +729,7 @@ impl Summary {
             birth_year,
             death_year,
             peak_elo,
+            peak_elo_date,
             latest_elo,
             latest_elo_date,
             fide_standard,
@@ -1471,6 +1481,16 @@ fn parse_qualifier_date(claim: &Value, qualifier: &str) -> Option<u32> {
     parse_wikidata_time_ymd(time)
 }
 
+fn parse_qualifier_date_exact(claim: &Value, qualifier: &str) -> Option<u32> {
+    let time = claim
+        .pointer(&format!(
+            "/qualifiers/{qualifier}/0/mainsnak/datavalue/value/time"
+        ))
+        .or_else(|| claim.pointer(&format!("/qualifiers/{qualifier}/0/datavalue/value/time")))?
+        .as_str()?;
+    parse_wikidata_time_ymd_exact(time)
+}
+
 fn parse_wikidata_time_year(time: &str) -> Option<i32> {
     let digits: String = time
         .trim()
@@ -1510,6 +1530,35 @@ fn parse_wikidata_time_ymd(time: &str) -> Option<u32> {
     Some(year * 10_000 + month * 100 + day)
 }
 
+fn parse_wikidata_time_ymd_exact(time: &str) -> Option<u32> {
+    let date_part = time
+        .trim()
+        .trim_start_matches('+')
+        .split('T')
+        .next()
+        .unwrap_or("");
+    let mut parts = date_part.split('-');
+    let year: u32 = parts.next()?.parse().ok()?;
+    if year == 0 || year > 2100 {
+        return None;
+    }
+    let month: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .filter(|&m| (1..=12).contains(&m))
+        .unwrap_or(0);
+    let day: u32 = if month > 0 {
+        parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|&d| (1..=31).contains(&d))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Some(year * 10_000 + month * 100 + day)
+}
+
 fn parse_quantity_elo(claim: &Value) -> Option<u16> {
     if let Some(amount) = claim
         .pointer("/mainsnak/datavalue/value/amount")
@@ -1543,6 +1592,7 @@ pub(crate) struct WikidataFields {
     pub birth_year: Option<i32>,
     pub death_year: Option<i32>,
     pub peak_elo: Option<u16>,
+    pub peak_elo_date: Option<u32>,
     pub latest_elo: Option<u16>,
     pub latest_elo_date: Option<u32>,
     pub title_history: Vec<TitleAward>,
@@ -1628,10 +1678,26 @@ pub(crate) fn parse_wikidata_value(value: &Value) -> WikidataFields {
                 continue;
             }
             if let Some(elo) = parse_quantity_elo(claim) {
-                fields.peak_elo = Some(match fields.peak_elo {
-                    Some(current) => current.max(elo),
-                    None => elo,
-                });
+                let exact_date = parse_qualifier_date_exact(claim, "P585")
+                    .or_else(|| parse_qualifier_date_exact(claim, "P580"))
+                    .unwrap_or(0);
+                match fields.peak_elo {
+                    Some(current) if elo > current => {
+                        fields.peak_elo = Some(elo);
+                        fields.peak_elo_date = (exact_date > 0).then_some(exact_date);
+                    }
+                    Some(current) if elo == current && exact_date > 0 => {
+                        let cur_date = fields.peak_elo_date.unwrap_or(0);
+                        if cur_date == 0 || exact_date < cur_date {
+                            fields.peak_elo_date = Some(exact_date);
+                        }
+                    }
+                    None => {
+                        fields.peak_elo = Some(elo);
+                        fields.peak_elo_date = (exact_date > 0).then_some(exact_date);
+                    }
+                    _ => {}
+                }
                 let date = parse_qualifier_date(claim, "P585")
                     .or_else(|| parse_qualifier_date(claim, "P580"))
                     .unwrap_or(0);
@@ -1872,11 +1938,16 @@ pub(crate) fn apply_wikidata_value(summary: &mut Summary, value: &Value) {
     }
     if let Some(peak_elo) = fields.peak_elo {
         summary.peak_elo = Some(peak_elo);
+        if fields.peak_elo_date.is_some() {
+            summary.peak_elo_date = fields.peak_elo_date;
+        }
     } else if summary.peak_elo.is_none() {
         // Fallback: "with a rating of 2830" / "No. 2 ... March 2014 ...
         // rating of 2830" style claims in the lead extract.
-        if let Some(elo) = peak_elo_from_text(&summary.extract) {
+        let (elo_opt, date_opt) = peak_elo_and_date_from_text(&summary.extract);
+        if let Some(elo) = elo_opt {
             summary.peak_elo = Some(elo);
+            summary.peak_elo_date = date_opt;
         }
     }
     if let Some(latest_elo) = fields.latest_elo {
@@ -1891,221 +1962,470 @@ pub(crate) fn apply_wikidata_value(summary: &mut Summary, value: &Value) {
     }
 }
 
+/// Normalize a player name for streamer alias lookup, folding German umlauts
+/// (`ä→ae`, `ö→oe`, `ü→ue`, `ß→ss`) as well as standard `player_key`.
+fn streamer_lookup_keys(name: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(k) = crate::players::player_key(name) {
+        keys.push(k);
+    }
+    let folded = name
+        .replace('ä', "ae")
+        .replace('Ä', "Ae")
+        .replace('ö', "oe")
+        .replace('Ö', "Oe")
+        .replace('ü', "ue")
+        .replace('Ü', "Ue")
+        .replace('ß', "ss");
+    if folded != name
+        && let Some(k) = crate::players::player_key(&folded)
+        && !keys.contains(&k)
+    {
+        keys.push(k);
+    }
+    keys
+}
+
 /// Curated directory of well-known chess streamers' verified Twitch and YouTube
-/// URLs. Matches normalized `player_key` so `"Carlsen, Magnus"` and
-/// `"Magnus Carlsen"` resolve identically.
+/// URLs. Supports multiple name aliases per player and umlaut folding so
+/// `"Blübaum, Matthias"`, `"Bluebaum, Matthias"`, `"Vidit, Santosh Gujrathi"`,
+/// `"Niemann, Hans"`, etc. all resolve reliably.
 #[must_use]
 pub fn known_streamer_links(player_name: &str) -> (Option<&'static str>, Option<&'static str>) {
-    let Some(key) = crate::players::player_key(player_name) else {
+    let input_keys = streamer_lookup_keys(player_name);
+    if input_keys.is_empty() {
         return (None, None);
-    };
-    const STREAMERS: &[(&str, Option<&str>, Option<&str>)] = &[
+    }
+    const STREAMERS: &[(&[&str], Option<&str>, Option<&str>)] = &[
+        // --- World Champions & Top Super-GMs ---
         (
-            "carlsen magnus",
+            &["carlsen magnus"],
             Some("https://www.twitch.tv/maskenissen"),
             Some("https://www.youtube.com/@MagnusCarlsen"),
         ),
         (
-            "nakamura hikaru",
+            &["nakamura hikaru"],
             Some("https://www.twitch.tv/gmhikaru"),
             Some("https://www.youtube.com/@GMHikaru"),
         ),
         (
-            "rozman levy",
-            Some("https://www.twitch.tv/gothamchess"),
-            Some("https://www.youtube.com/@GothamChess"),
+            &["caruana fabiano"],
+            None,
+            Some("https://www.youtube.com/@CSQPod"),
         ),
         (
-            "naroditsky daniel",
-            Some("https://www.twitch.tv/gmnaroditsky"),
-            Some("https://www.youtube.com/@DanielNaroditskyGM"),
+            &["nepomniachtchi ian", "nepomniachtchi yan"],
+            Some("https://www.twitch.tv/nepo"),
+            None,
         ),
         (
-            "rosen eric",
-            Some("https://www.twitch.tv/imrosen"),
-            Some("https://www.youtube.com/@EricRosen"),
-        ),
-        (
-            "hansen eric",
-            Some("https://www.twitch.tv/chessbrah"),
-            Some("https://www.youtube.com/@chessbrah"),
-        ),
-        (
-            "hambleton aman",
-            Some("https://www.twitch.tv/chessbrah"),
-            Some("https://www.youtube.com/@chessbrah"),
-        ),
-        (
-            "botez alexandra",
-            Some("https://www.twitch.tv/botezlive"),
-            Some("https://www.youtube.com/@BotezLive"),
-        ),
-        (
-            "botez andrea",
-            Some("https://www.twitch.tv/botezlive"),
-            Some("https://www.youtube.com/@BotezLive"),
-        ),
-        (
-            "cramling anna",
-            Some("https://www.twitch.tv/annacramling"),
-            Some("https://www.youtube.com/@AnnaCramling"),
-        ),
-        (
-            "finegold benjamin",
-            Some("https://www.twitch.tv/gmbenjaminfinegold"),
-            Some("https://www.youtube.com/@GMBenjaminFinegold"),
-        ),
-        (
-            "hess robert",
-            Some("https://www.twitch.tv/gmhess"),
-            Some("https://www.youtube.com/@GMHess"),
-        ),
-        (
-            "bartholomew john",
-            Some("https://www.twitch.tv/johnbartholomew"),
-            Some("https://www.youtube.com/@JohnBartholomewChess"),
-        ),
-        (
-            "giri anish",
-            Some("https://www.twitch.tv/anishgiri"),
+            &["giri anish"],
+            Some("https://www.twitch.tv/gmanishgiri"),
             Some("https://www.youtube.com/@AnishGiriOfficial"),
         ),
         (
-            "caruana fabiano",
-            None,
-            Some("https://www.youtube.com/@CSQPod"),
-        ),
-        (
-            "chirila ioan cristian",
-            None,
-            Some("https://www.youtube.com/@CSQPod"),
-        ),
-        (
-            "belenkaya dina",
-            Some("https://www.twitch.tv/dinabelenkaya"),
-            Some("https://www.youtube.com/@DinaBelenkaya"),
-        ),
-        (
-            "zhou qiyu",
-            Some("https://www.twitch.tv/akanemsko"),
-            Some("https://www.youtube.com/@Nemo"),
-        ),
-        (
-            "rudolf anna",
-            Some("https://www.twitch.tv/anna_chess"),
-            Some("https://www.youtube.com/@AnnaRudolfChess"),
-        ),
-        (
-            "williams simon",
-            Some("https://www.twitch.tv/gingergm"),
-            Some("https://www.youtube.com/@GingerGM"),
-        ),
-        (
-            "gujrathi vidit",
+            &["gujrathi vidit", "vidit santosh gujrathi", "vidit gujrathi"],
             Some("https://www.twitch.tv/viditchess"),
-            Some("https://www.youtube.com/@ViditGujrathi"),
+            Some("https://www.youtube.com/@viditchess"),
         ),
         (
-            "king daniel",
-            None,
-            Some("https://www.youtube.com/@PowerPlayChess"),
+            &["sarin nihal", "nihal sarin"],
+            Some("https://www.twitch.tv/nihalsarin"),
+            Some("https://www.youtube.com/@NihalSarinChess"),
         ),
         (
-            "kraai jesse",
-            Some("https://www.twitch.tv/chessdojo"),
-            Some("https://www.youtube.com/@ChessDojo"),
-        ),
-        (
-            "kavutskiy kostya",
-            Some("https://www.twitch.tv/chessdojo"),
-            Some("https://www.youtube.com/@ChessDojo"),
-        ),
-        (
-            "pruess david",
-            Some("https://www.twitch.tv/chessdojo"),
-            Some("https://www.youtube.com/@ChessDojo"),
-        ),
-        (
-            "toth andras",
-            None,
-            Some("https://www.youtube.com/@ChessCoachAndras"),
-        ),
-        (
-            "tang andrew",
-            Some("https://www.twitch.tv/penguingm1"),
-            Some("https://www.youtube.com/@penguingm1"),
-        ),
-        (
-            "niemann hans moke",
+            &["niemann hans moke", "niemann hans"],
             Some("https://www.twitch.tv/gmhansn"),
             Some("https://www.youtube.com/@HansNiemann"),
         ),
         (
-            "bok benjamin",
-            Some("https://www.twitch.tv/gmbenjaminbok"),
-            Some("https://www.youtube.com/@GMBenjaminBok"),
+            &["andreikin dmitry", "andreikin dmitrij"],
+            Some("https://www.twitch.tv/gm_andreikin"),
+            Some("https://www.youtube.com/@GM_Andreikin"),
         ),
         (
-            "bortnyk oleksandr",
-            Some("https://www.twitch.tv/bortnyk_chess"),
+            &["polgar judit"],
+            None,
+            Some("https://www.youtube.com/@juditpolgardotcom"),
+        ),
+        (
+            &["kosteniuk alexandra", "kosteniuk aleksandra"],
+            Some("https://www.twitch.tv/chessqueen"),
+            Some("https://www.youtube.com/@ChessQueen"),
+        ),
+        // --- DACH / German-speaking streamers ---
+        (
+            &["bluebaum matthias", "blubaum matthias", "bluehbaum matthias"],
+            Some("https://www.twitch.tv/keinsehrstarkerspieler"),
             None,
         ),
         (
-            "souleidis georgios",
+            &["gustafsson jan"],
+            Some("https://www.twitch.tv/janistantv"),
+            Some("https://www.youtube.com/@janistantv"),
+        ),
+        (
+            &["svane rasmus"],
+            Some("https://www.twitch.tv/gmrasmussvane"),
+            Some("https://www.youtube.com/@GMRasmusSvane42"),
+        ),
+        (
+            &["blohberger felix"],
+            None,
+            Some("https://www.youtube.com/@febloh"),
+        ),
+        (
+            &["paehtz elisabeth", "pahtz elisabeth"],
+            Some("https://www.twitch.tv/ellipaehtz"),
+            None,
+        ),
+        (
+            &["souleidis georgios"],
             Some("https://www.twitch.tv/thebiggreek"),
             Some("https://www.youtube.com/@TheBigGreek"),
         ),
         (
-            "huschenbeth niclas",
+            &["huschenbeth niclas"],
             None,
             Some("https://www.youtube.com/@GMHuschenbeth"),
         ),
         (
-            "hammer jon ludvig",
+            &["steil antoni fiona", "steil-antoni fiona"],
+            Some("https://www.twitch.tv/fionchetta"),
+            Some("https://www.youtube.com/@fionchetta"),
+        ),
+        // --- English / North America / UK / Australia ---
+        (
+            &["rozman levy"],
+            Some("https://www.twitch.tv/gothamchess"),
+            Some("https://www.youtube.com/@GothamChess"),
+        ),
+        (
+            &["naroditsky daniel"],
+            Some("https://www.twitch.tv/gmnaroditsky"),
+            Some("https://www.youtube.com/@DanielNaroditskyGM"),
+        ),
+        (
+            &["rosen eric"],
+            Some("https://www.twitch.tv/imrosen"),
+            Some("https://www.youtube.com/@EricRosen"),
+        ),
+        (
+            &["hansen eric"],
+            Some("https://www.twitch.tv/chessbrah"),
+            Some("https://www.youtube.com/@chessbrah"),
+        ),
+        (
+            &["hambleton aman"],
+            Some("https://www.twitch.tv/chessbrah"),
+            Some("https://www.youtube.com/@chessbrah"),
+        ),
+        (
+            &["botez alexandra"],
+            Some("https://www.twitch.tv/botezlive"),
+            Some("https://www.youtube.com/@BotezLive"),
+        ),
+        (
+            &["botez andrea"],
+            Some("https://www.twitch.tv/botezlive"),
+            Some("https://www.youtube.com/@BotezLive"),
+        ),
+        (
+            &["cramling anna"],
+            Some("https://www.twitch.tv/annacramling"),
+            Some("https://www.youtube.com/@AnnaCramling"),
+        ),
+        (
+            &["finegold benjamin", "finegold ben"],
+            Some("https://www.twitch.tv/gmbenjaminfinegold"),
+            Some("https://www.youtube.com/@GMBenjaminFinegold"),
+        ),
+        (
+            &["hess robert"],
+            Some("https://www.twitch.tv/gmhess"),
+            Some("https://www.youtube.com/@GMHess"),
+        ),
+        (
+            &["bartholomew john"],
+            Some("https://www.twitch.tv/johnbartholomew"),
+            Some("https://www.youtube.com/@JohnBartholomewChess"),
+        ),
+        (
+            &["chirila ioan cristian", "chirila cristian"],
+            None,
+            Some("https://www.youtube.com/@CSQPod"),
+        ),
+        (
+            &["kraai jesse"],
+            Some("https://www.twitch.tv/chessdojo"),
+            Some("https://www.youtube.com/@ChessDojo"),
+        ),
+        (
+            &["kavutskiy kostya"],
+            Some("https://www.twitch.tv/chessdojo"),
+            Some("https://www.youtube.com/@ChessDojo"),
+        ),
+        (
+            &["pruess david"],
+            Some("https://www.twitch.tv/chessdojo"),
+            Some("https://www.youtube.com/@ChessDojo"),
+        ),
+        (
+            &["toth andras"],
+            None,
+            Some("https://www.youtube.com/@ChessCoachAndras"),
+        ),
+        (
+            &["tang andrew"],
+            Some("https://www.twitch.tv/penguingm1"),
+            Some("https://www.youtube.com/@penguingm1"),
+        ),
+        (
+            &["robson ray"],
+            Some("https://www.twitch.tv/gmrayrobson"),
+            None,
+        ),
+        (
+            &["xiong jeffery"],
+            Some("https://www.twitch.tv/gmjx"),
+            None,
+        ),
+        (
+            &["canty james", "canty james iii"],
+            Some("https://www.twitch.tv/gmcanty"),
+            Some("https://www.youtube.com/@JamesCantyIII"),
+        ),
+        (
+            &["shahade greg", "shahade gregory"],
+            Some("https://www.twitch.tv/gregshahade"),
+            Some("https://www.youtube.com/@GregShahade"),
+        ),
+        (
+            &["shahade jennifer"],
+            Some("https://www.twitch.tv/jenshahade"),
+            Some("https://www.youtube.com/@JenShahade"),
+        ),
+        (
+            &["esserman marc"],
+            Some("https://www.twitch.tv/whyyyyyyysoserious"),
+            None,
+        ),
+        (
+            &["williams simon"],
+            Some("https://www.twitch.tv/gingergm"),
+            Some("https://www.youtube.com/@GingerGM"),
+        ),
+        (
+            &["king daniel", "king daniel j"],
+            None,
+            Some("https://www.youtube.com/@PowerPlayChess"),
+        ),
+        (
+            &["howell david", "howell david w l"],
+            Some("https://www.twitch.tv/howellhub"),
+            None,
+        ),
+        (
+            &["jones gawain", "jones gawain c b"],
+            Some("https://www.twitch.tv/verdenotte"),
+            None,
+        ),
+        (
+            &["gormally daniel", "gormally danny"],
+            None,
+            Some("https://www.youtube.com/@danielgormally"),
+        ),
+        // --- Europe / Nordic / Benelux / Poland / France / Italy / Romania / Georgia ---
+        (
+            &["bok benjamin"],
+            Some("https://www.twitch.tv/gmbenjaminbok"),
+            Some("https://www.youtube.com/@GMBenjaminBok"),
+        ),
+        (
+            &["hammer jon ludvig"],
             Some("https://www.twitch.tv/gmjlh"),
             Some("https://www.youtube.com/@gmjlh"),
         ),
         (
-            "banzea alex",
+            &["bortnyk oleksandr", "bortnyk alexander"],
+            Some("https://www.twitch.tv/bortnyk_chess"),
+            None,
+        ),
+        (
+            &["bortnyk mykola", "bortnyk nikolay"],
+            Some("https://www.twitch.tv/bortnykchess"),
+            Some("https://www.youtube.com/@mykolabortnyk"),
+        ),
+        (
+            &["belenkaya dina"],
+            Some("https://www.twitch.tv/dinabelenkaya"),
+            Some("https://www.youtube.com/@DinaBelenkaya"),
+        ),
+        (
+            &["zhou qiyu", "nemo zhou"],
+            Some("https://www.twitch.tv/akanemsko"),
+            Some("https://www.youtube.com/@akaNemsko"),
+        ),
+        (
+            &["rudolf anna"],
+            Some("https://www.twitch.tv/anna_chess"),
+            Some("https://www.youtube.com/@AnnaRudolfChess"),
+        ),
+        (
+            &["banzea alex", "banzea alexandru"],
             Some("https://www.twitch.tv/alexbanzea"),
             Some("https://www.youtube.com/@AlexBanzea"),
         ),
         (
-            "mekhitarian krikor",
-            Some("https://www.twitch.tv/gmkrikor"),
-            Some("https://www.youtube.com/@GMKrikor"),
-        ),
-        (
-            "supi luis paulo",
-            Some("https://www.twitch.tv/gmsupi"),
-            None,
-        ),
-        (
-            "bordi kevin",
+            &["bordi kevin"],
             Some("https://www.twitch.tv/blitzstream"),
             Some("https://www.youtube.com/@BlitzStream"),
         ),
         (
-            "song julien",
+            &["song julien"],
             None,
             Some("https://www.youtube.com/@JulienSong"),
         ),
+        (
+            &["santeramo alessia"],
+            Some("https://www.twitch.tv/alessiasanteramo"),
+            Some("https://www.youtube.com/@Alessia_Santeramo"),
+        ),
+        (
+            &["czerw dawid"],
+            Some("https://www.twitch.tv/dawidczerw"),
+            Some("https://www.youtube.com/@DawidCzerwTV"),
+        ),
+        (
+            &["shipov sergey", "shipov sergei"],
+            Some("https://www.twitch.tv/crestbook"),
+            Some("https://www.youtube.com/@Crestbook"),
+        ),
+        (
+            &["tsatsalashvili keti"],
+            Some("https://www.twitch.tv/ketitsatsalashvili"),
+            Some("https://www.youtube.com/@KetiChess"),
+        ),
+        (
+            &["emelianova maria"],
+            Some("https://www.twitch.tv/photochess"),
+            None,
+        ),
+        (
+            &["tomic stjepan"],
+            None,
+            Some("https://www.youtube.com/@HangingPawns"),
+        ),
+        (
+            &["radic antonio"],
+            None,
+            Some("https://www.youtube.com/@agadmator"),
+        ),
+        // --- Spanish & Portuguese speaking ---
+        (
+            &["cuenca jose", "cuenca jimenez jose fernando", "cuenca pepe"],
+            None,
+            Some("https://www.youtube.com/@pepecuenca"),
+        ),
+        (
+            &["martinez martin david", "martinez david"],
+            Some("https://www.twitch.tv/el_divis"),
+            Some("https://www.youtube.com/@DivisTv"),
+        ),
+        (
+            &[
+                "martinez alcantara jose eduardo",
+                "martinez alcantara jose",
+                "martinez jose eduardo",
+            ],
+            Some("https://www.twitch.tv/gmjospemm"),
+            None,
+        ),
+        (
+            &["oro faustino"],
+            Some("https://www.twitch.tv/gmfaustinooro"),
+            Some("https://www.youtube.com/@faustinooro"),
+        ),
+        (
+            &["mekhitarian krikor", "mekhitarian krikor sevag"],
+            Some("https://www.twitch.tv/gmkrikor"),
+            Some("https://www.youtube.com/@krikorsm"),
+        ),
+        (
+            &["supi luis paulo"],
+            Some("https://www.twitch.tv/gmsupi"),
+            None,
+        ),
+        (
+            &["leitao rafael"],
+            Some("https://www.twitch.tv/gmrafpig"),
+            Some("https://www.youtube.com/channel/UCistQmaDouEpKROBZBkQQ9A"),
+        ),
+        // --- Asia ---
+        (
+            &["shah sagar"],
+            None,
+            Some("https://www.youtube.com/@ChessBaseIndiachannel"),
+        ),
+        (
+            &["ganguly surya shekhar", "ganguly surya"],
+            None,
+            Some("https://www.youtube.com/@Suryachess"),
+        ),
+        (
+            &["sukandar irene kharisma", "sukandar irene"],
+            Some("https://www.twitch.tv/irenesukandar"),
+            Some("https://www.youtube.com/@IreneSukandar"),
+        ),
+        (
+            &["firouzja alireza"],
+            Some("https://www.twitch.tv/alirezafirouzja"),
+            Some("https://www.youtube.com/@alirezafirouzja4080"),
+        ),
+        (
+            &["sielecki christof"],
+            Some("https://www.twitch.tv/chessxplained"),
+            Some("https://www.youtube.com/@Chessexplained"),
+        ),
+        (
+            &["smirnov igor"],
+            None,
+            Some("https://www.youtube.com/@GMIgorSmirnov"),
+        ),
+        (
+            &["sadler matthew", "sadler matthew d"],
+            None,
+            Some("https://www.youtube.com/@SiliconRoadChess"),
+        ),
+        (
+            &["ris robert"],
+            None,
+            Some("https://www.youtube.com/@RobertRisChess"),
+        ),
+        (
+            &["fier alexandr"],
+            None,
+            Some("https://www.youtube.com/@gmalexfier"),
+        ),
     ];
-    for &(name_key, tw, yt) in STREAMERS {
-        if let Some(target_key) = crate::players::player_key(name_key)
-            && target_key == key
-        {
-            return (tw, yt);
+    for &(aliases, tw, yt) in STREAMERS {
+        for &alias in aliases {
+            if let Some(target_key) = crate::players::player_key(alias)
+                && input_keys.iter().any(|k| k == &target_key)
+            {
+                return (tw, yt);
+            }
         }
     }
     (None, None)
 }
 
-/// Extract a peak/highest rating claim from lead text
-/// (e.g. "with a rating of 2830").
-pub(crate) fn peak_elo_from_text(text: &str) -> Option<u16> {
+/// Extract a peak/highest rating claim and optional achieved date (`YYYYMM00` /
+/// `YYYY0000`) from lead text (e.g. "achieved a peak rating of 2882 in May 2014").
+pub(crate) fn peak_elo_and_date_from_text(text: &str) -> (Option<u16>, Option<u32>) {
     let lower = text.to_lowercase();
-    let mut best: Option<u16> = None;
+    let mut best_elo: Option<u16> = None;
+    let mut best_date: Option<u32> = None;
     for marker in ["with a rating of ", "rating of ", "peak rating "] {
         let mut search_from = 0usize;
         while let Some(pos) = lower[search_from..].find(marker) {
@@ -2116,15 +2436,74 @@ pub(crate) fn peak_elo_from_text(text: &str) -> Option<u16> {
                 && let Ok(elo) = digits.parse::<u16>()
                 && (2000..=4000).contains(&elo)
             {
-                best = Some(match best {
-                    Some(current) => current.max(elo),
-                    None => elo,
-                });
+                let window_start = lower.floor_char_boundary(pos.saturating_sub(40));
+                let window_end = lower.ceil_char_boundary((start + 40).min(lower.len()));
+                let date = parse_month_year_in_text(&lower[start..window_end])
+                    .or_else(|| parse_month_year_in_text(&lower[window_start..pos]));
+                match best_elo {
+                    Some(cur) if elo > cur => {
+                        best_elo = Some(elo);
+                        best_date = date;
+                    }
+                    Some(cur) if elo == cur && best_date.is_none() && date.is_some() => {
+                        best_date = date;
+                    }
+                    None => {
+                        best_elo = Some(elo);
+                        best_date = date;
+                    }
+                    _ => {}
+                }
             }
             search_from = start;
         }
     }
-    best
+    (best_elo, best_date)
+}
+
+fn parse_month_year_in_text(fragment: &str) -> Option<u32> {
+    const MONTHS: &[(&str, u32)] = &[
+        ("january", 1),
+        ("february", 2),
+        ("march", 3),
+        ("april", 4),
+        ("may", 5),
+        ("june", 6),
+        ("july", 7),
+        ("august", 8),
+        ("september", 9),
+        ("october", 10),
+        ("november", 11),
+        ("december", 12),
+    ];
+    for &(name, month) in MONTHS {
+        if let Some(mpos) = fragment.find(name) {
+            let after = fragment[mpos + name.len()..].trim_start();
+            let yr: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if yr.len() == 4
+                && let Ok(year) = yr.parse::<u32>()
+                && (1970..=2100).contains(&year)
+            {
+                return Some(year * 10_000 + month * 100);
+            }
+        }
+    }
+    for token in fragment.split(|c: char| !c.is_ascii_digit()) {
+        if token.len() == 4
+            && let Ok(year) = token.parse::<u32>()
+            && (1970..=2100).contains(&year)
+        {
+            return Some(year * 10_000);
+        }
+    }
+    None
+}
+
+/// Extract a peak/highest rating claim from lead text
+/// (e.g. "with a rating of 2830").
+#[allow(dead_code)]
+pub(crate) fn peak_elo_from_text(text: &str) -> Option<u16> {
+    peak_elo_and_date_from_text(text).0
 }
 
 /// Fetch the Wikidata entity for `qid` and merge it into `summary`.
@@ -3434,6 +3813,7 @@ mod tests {
             birth_year: None,
             death_year: None,
             peak_elo: None,
+            peak_elo_date: None,
             latest_elo: None,
             latest_elo_date: None,
             fide_standard: None,
@@ -4708,5 +5088,86 @@ mod tests {
         .unwrap();
         assert!(chigorin.countries.contains(&"RUE".to_string()));
         assert!(!chigorin.countries.contains(&"RUS".to_string()));
+    }
+
+    #[test]
+    fn streamer_links_support_aliases_and_german_umlauts() {
+        assert_eq!(
+            known_streamer_links("Blübaum, Matthias"),
+            (Some("https://www.twitch.tv/keinsehrstarkerspieler"), None)
+        );
+        assert_eq!(
+            known_streamer_links("Bluebaum, Matthias"),
+            (Some("https://www.twitch.tv/keinsehrstarkerspieler"), None)
+        );
+        assert_eq!(
+            known_streamer_links("Vidit, Santosh Gujrathi").0,
+            Some("https://www.twitch.tv/viditchess")
+        );
+        assert_eq!(
+            known_streamer_links("Niemann, Hans").0,
+            Some("https://www.twitch.tv/gmhansn")
+        );
+        assert_eq!(
+            known_streamer_links("Finegold, Ben").1,
+            Some("https://www.youtube.com/@GMBenjaminFinegold")
+        );
+        assert_eq!(
+            known_streamer_links("Giri, Anish").0,
+            Some("https://www.twitch.tv/gmanishgiri")
+        );
+        assert_eq!(
+            known_streamer_links("Gustafsson, Jan"),
+            (
+                Some("https://www.twitch.tv/janistantv"),
+                Some("https://www.youtube.com/@janistantv"),
+            )
+        );
+        assert_eq!(known_streamer_links("Nobody, Nonexistent"), (None, None));
+    }
+
+    #[test]
+    fn wikidata_p1087_and_text_extract_peak_elo_date() {
+        let data = json!({
+            "entities": {
+                "Q1": {
+                    "claims": {
+                        "P1087": [
+                            {
+                                "rank": "normal",
+                                "mainsnak": { "datavalue": { "value": { "amount": "+2882" } } },
+                                "qualifiers": {
+                                    "P585": [{ "datavalue": { "value": { "time": "+2014-05-00T00:00:00Z" } } }]
+                                }
+                            },
+                            {
+                                "rank": "normal",
+                                "mainsnak": { "datavalue": { "value": { "amount": "+2882" } } },
+                                "qualifiers": {
+                                    "P585": [{ "datavalue": { "value": { "time": "+2019-08-00T00:00:00Z" } } }]
+                                }
+                            },
+                            {
+                                "rank": "preferred",
+                                "mainsnak": { "datavalue": { "value": { "amount": "+2832" } } },
+                                "qualifiers": {
+                                    "P585": [{ "datavalue": { "value": { "time": "+2026-10-01T00:00:00Z" } } }]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let fields = parse_wikidata_value(&data);
+        assert_eq!(fields.peak_elo, Some(2882));
+        assert_eq!(fields.peak_elo_date, Some(20140500));
+        assert_eq!(fields.latest_elo, Some(2832));
+
+        let (elo, date) = peak_elo_and_date_from_text(
+            "He reached a peak rating of 2882 in May 2014, the highest in history.",
+        );
+        assert_eq!(elo, Some(2882));
+        assert_eq!(date, Some(20140500));
     }
 }

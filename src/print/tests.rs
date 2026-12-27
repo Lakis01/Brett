@@ -681,3 +681,52 @@ fn print_studio_presets_write_typst_and_svg_bundles() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn clock_report_bundle_renders_arrows_larger_diagrams_numeric_ticks_and_clock_drops() {
+    use crate::chess::{Color, Square};
+
+    let pos = crate::chess::Chess::default();
+    let svg = crate::print::render_board_svg_with_arrow(
+        &pos,
+        Color::Black,
+        Some((Square::E2, Square::E4)),
+    );
+    assert!(svg.contains("class=\"move-arrow-shaft\""));
+    assert!(svg.contains("class=\"move-arrow-head\""));
+    assert!(svg.contains("class=\"highlight\""));
+
+    let pgn = b"[Event \"Drop\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n[Date \"2026.06.01\"]\n[TimeControl \"600+5\"]\n\n\
+1. e4 {[%clk 0:10:00]} 1... e5 {[%clk 0:10:00]} \
+2. Nf3 {[%clk 0:09:50]} 2... Nc6 {[%clk 0:09:50]} \
+3. Bb5 {[%clk 0:09:40]} 3... a6 {[%clk 0:09:40]} \
+4. Ba4 {[%clk 0:09:30]} 4... Nf6 {[%clk 0:09:30]} \
+5. O-O {[%clk 0:07:57]} 5... Be7 {[%clk 0:09:20]} *\n";
+    let games = crate::domain::parse_pgn(pgn).unwrap();
+    let rep = crate::clock_analysis::build_quick_report("Alice", "drop", &games, 1, false, |n| {
+        n == "Alice"
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "brett-clock-print-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let typ_path = dir.join("clock.typ");
+    let bundle = crate::print::typst::write_clock_report_bundle(&typ_path, &rep).unwrap();
+    let typ_src = std::fs::read_to_string(&bundle.source).unwrap();
+    let curve_svg = std::fs::read_to_string(dir.join("clock_diagrams/clock-curve.svg")).unwrap();
+    let diag_svg = std::fs::read_to_string(dir.join("clock_diagrams/diagram-01.svg")).unwrap();
+
+    assert!(typ_src.contains("5.8cm"), "diagrams should be enlarged to 5.8cm");
+    assert!(typ_src.contains("#clock_drop("), "clock drop graphic should be emitted");
+    assert!(!curve_svg.contains(">m25<"), "curve ticks should be numeric, not m25");
+    assert!(curve_svg.contains(">0<"), "curve should start at move 0");
+    assert!(diag_svg.contains("move-arrow-head"), "moment diagram should include move arrow");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -2000,43 +2000,87 @@ struct ClockSummaryCache {
 }
 
 enum ClockAnalysisWorkerMsg {
-    Progress(usize, usize, usize, usize),
+    Progress {
+        done_games: usize,
+        total_games: usize,
+        done_plies: usize,
+        total_plies: usize,
+        cache_hits: usize,
+        eta_secs: Option<f64>,
+    },
     Finished(crate::clock_analysis::ClockAnalysisReport),
     Failed(String),
 }
 
+fn clock_analysis_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("brett-clock-analysis-viewport")
+}
+
 fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoint]) {
-    let width = ui.available_width().max(260.0);
-    let height = 160.0;
+    let max_move = curve
+        .iter()
+        .map(|cp| cp.move_number)
+        .max()
+        .unwrap_or(40)
+        .max(40);
+    let width = ui.available_width().max(280.0);
+    let height = 195.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, Color32::from_rgb(0x16, 0x18, 0x1C));
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
 
-    let pad_l = 36.0;
-    let pad_r = 14.0;
-    let pad_t = 14.0;
-    let pad_b = 24.0;
+    let pad_l = 38.0;
+    let pad_r = 16.0;
+    let pad_t = 16.0;
+    let pad_b = 30.0;
     let plot = Rect::from_min_max(
         pos2(rect.left() + pad_l, rect.top() + pad_t),
         pos2(rect.right() - pad_r, rect.bottom() - pad_b),
     );
-    let x_for = |mv: f32| plot.left() + ((mv - 1.0) / 39.0).clamp(0.0, 1.0) * plot.width();
+    let x_for = |mv: f32| plot.left() + (mv / max_move as f32).clamp(0.0, 1.0) * plot.width();
     let y_for = |pct: f32| plot.bottom() - (pct / 100.0).clamp(0.0, 1.0) * plot.height();
 
-    // Subtle vertical phase bands (Opening 1-10, Middlegame 11-30, Endgame 31-40)
+    // Subtle vertical phase bands (Opening 0-10, Middlegame 11-30, Late MG 31-40, Endgame 41+)
     let opening_rect = Rect::from_min_max(plot.min, pos2(x_for(10.0), plot.bottom()));
     painter.rect_filled(
         opening_rect,
         0.0,
         Color32::from_rgba_unmultiplied(0x5E, 0x81, 0xAC, 14),
     );
-    let endgame_rect = Rect::from_min_max(pos2(x_for(30.0), plot.top()), plot.max);
+    let endgame_rect =
+        Rect::from_min_max(pos2(x_for(30.0), plot.top()), pos2(x_for(40.0), plot.bottom()));
     painter.rect_filled(
         endgame_rect,
         0.0,
         Color32::from_rgba_unmultiplied(0xD0, 0x87, 0x70, 12),
     );
+    if max_move > 40 {
+        let x40 = x_for(40.0);
+        let post40_rect = Rect::from_min_max(pos2(x40, plot.top()), plot.max);
+        painter.rect_filled(
+            post40_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(0xEB, 0xCB, 0x8B, 14),
+        );
+        // Subtle dashed divider at Move 40
+        let mut y = plot.top();
+        while y < plot.bottom() {
+            let y2 = (y + 4.0).min(plot.bottom());
+            painter.line_segment(
+                [pos2(x40, y), pos2(x40, y2)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 130)),
+            );
+            y += 8.0;
+        }
+        painter.text(
+            pos2(x40 + 4.0, plot.top() + 3.0),
+            Align2::LEFT_TOP,
+            "Endgame (41+)",
+            FontId::proportional(9.5),
+            Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 180),
+        );
+    }
 
     // Horizontal grid lines (0/25/50/75/100%)
     for pct in [0, 25, 50, 75, 100] {
@@ -2054,32 +2098,55 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
         );
     }
 
-    // X-axis labels
-    for mv in [5, 10, 15, 20, 25, 30, 35, 40] {
+    // X-axis numeric labels starting at 0 (no "m25" shorthand that looks like mate!)
+    let mut mv = 0u32;
+    while mv <= max_move {
         let x = x_for(mv as f32);
         painter.text(
-            pos2(x, plot.bottom() + 6.0),
+            pos2(x, plot.bottom() + 5.0),
             Align2::CENTER_TOP,
-            format!("m{mv}"),
+            format!("{mv}"),
             FontId::monospace(9.5),
             MUTED,
         );
+        mv += 5;
     }
+    painter.text(
+        pos2(plot.right(), rect.bottom() - 2.0),
+        Align2::RIGHT_BOTTOM,
+        "Move",
+        FontId::proportional(9.0),
+        MUTED,
+    );
 
-    // Optimal S-curve (dashed muted blue)
+    // Optimal S-curve (dashed muted blue, moves 0..=40)
     let ideal_col = Color32::from_rgb(0x6D, 0x9C, 0xD6);
     let mut prev: Option<egui::Pos2> = None;
-    for mv in 1..=40u32 {
+    for mv in 0..=40u32 {
         let p = pos2(
             x_for(mv as f32),
             y_for((crate::clock_analysis::ideal_remaining_fraction(mv, 40) * 100.0) as f32),
         );
         if let Some(p0) = prev
-            && mv % 2 == 0
+            && mv % 2 == 1
         {
             painter.line_segment([p0, p], Stroke::new(1.8, ideal_col));
         }
         prev = Some(p);
+    }
+    if max_move > 40 {
+        let p40_y =
+            y_for((crate::clock_analysis::ideal_remaining_fraction(40, 40) * 100.0) as f32);
+        let mut x = x_for(40.0);
+        let end_x = x_for(max_move as f32);
+        while x < end_x {
+            let x2 = (x + 3.0).min(end_x);
+            painter.line_segment(
+                [pos2(x, p40_y), pos2(x2, p40_y)],
+                Stroke::new(1.2, ideal_col.gamma_multiply(0.55)),
+            );
+            x += 7.0;
+        }
     }
 
     // Actual remaining-clock curve (solid gold)
@@ -2099,7 +2166,7 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
 
     // Tiny legend (top-right inside plot)
     let leg_x = plot.right() - 165.0;
-    let leg_y = plot.top() + 6.0;
+    let leg_y = plot.top() + 7.0;
     painter.line_segment(
         [pos2(leg_x, leg_y), pos2(leg_x + 14.0, leg_y)],
         Stroke::new(2.0, ideal_col),
@@ -2136,6 +2203,14 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xE6, 0xB4, 0x50, 120)),
         );
         let tip = match cp.actual_pct {
+            Some(_act) if cp.move_number == 0 => format!(
+                "Start (Move 0)\nNormalized to 100% after discounting Move 1\nSamples: {}",
+                cp.samples
+            ),
+            Some(act) if cp.move_number > 40 => format!(
+                "Move {} (Endgame)\nActual: {:.0}% of start (may include move-40 bonus)\nSamples: {}",
+                cp.move_number, act, cp.samples
+            ),
             Some(act) => format!(
                 "Move {}\nOptimal: {:.0}%\nActual: {:.0}% ({:+.0}%)\nSamples: {}",
                 cp.move_number,
@@ -2151,6 +2226,124 @@ fn draw_clock_curve_canvas(ui: &mut Ui, curve: &[crate::clock_analysis::CurvePoi
         };
         response.on_hover_text(tip);
     }
+}
+
+/// Visual clock drop badge matching the main-board clock strip aesthetic:
+/// `[2:53] ── −1:33 ──▶ [1:20]`.
+fn paint_clock_drop_widget(
+    ui: &mut Ui,
+    prev_rem: Option<f64>,
+    rem: f64,
+    spent: f64,
+    initial: Option<f64>,
+    increment: Option<f64>,
+) {
+    let paint_pill = |ui: &mut Ui, secs: f64, denom: f64| {
+        let frac = (secs / denom.max(1.0)).clamp(0.0, 1.0) as f32;
+        let (fg, bg, brd, bar) = if frac <= 0.15 || secs <= 10.0 {
+            (
+                Color32::from_rgb(0xF2, 0x7A, 0x7A),
+                Color32::from_rgb(0x36, 0x1B, 0x20),
+                Color32::from_rgb(0xE0, 0x5A, 0x5A),
+                Color32::from_rgb(0xE0, 0x5A, 0x5A),
+            )
+        } else if frac <= 0.35 || secs <= 30.0 {
+            (
+                Color32::from_rgb(0xF0, 0xC6, 0x6F),
+                Color32::from_rgb(0x2E, 0x27, 0x1C),
+                Color32::from_rgb(0xD9, 0xA2, 0x45),
+                Color32::from_rgb(0xE5, 0xB5, 0x5A),
+            )
+        } else {
+            (
+                Color32::from_rgb(0xEC, 0xEF, 0xF4),
+                SURFACE_ALT,
+                BORDER,
+                Color32::from_rgb(0x56, 0x9C, 0x68),
+            )
+        };
+        let label = crate::clock_analysis::format_clock_readout(secs);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label, FontId::monospace(14.5), fg);
+        let pill_w = (galley.size().x + 16.0).max(58.0);
+        let pill_h = 28.0;
+        let (pill_rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+        let p = ui.painter_at(pill_rect);
+        p.rect_filled(pill_rect, 4.0, bg);
+        p.rect_stroke(pill_rect, 4.0, Stroke::new(1.1, brd), StrokeKind::Inside);
+        let tx = pill_rect.center().x - galley.size().x * 0.5;
+        let ty = pill_rect.center().y - galley.size().y * 0.5 - 1.5;
+        p.galley(pos2(tx, ty), galley, fg);
+        let track = Rect::from_min_max(
+            pos2(pill_rect.left() + 4.0, pill_rect.bottom() - 4.5),
+            pos2(pill_rect.right() - 4.0, pill_rect.bottom() - 2.0),
+        );
+        p.rect_filled(
+            track,
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        );
+        let fill_w = (track.width() * frac).max(if frac > 0.0 { 2.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            p.rect_filled(
+                Rect::from_min_size(track.min, vec2(fill_w, track.height())),
+                1.0,
+                bar,
+            );
+        }
+    };
+
+    let denom = initial
+        .unwrap_or_else(|| prev_rem.unwrap_or(rem).max(rem))
+        .max(1.0);
+    let spent_s = crate::clock_analysis::format_spent_duration(spent);
+    let inc_note = increment
+        .filter(|&i| i >= 0.5)
+        .map(|i| format!(" (+{}s)", i.round() as u32))
+        .unwrap_or_default();
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some(prev) = prev_rem {
+            paint_pill(ui, prev, denom);
+            let arrow_w = 72.0;
+            let (arect, _) = ui.allocate_exact_size(vec2(arrow_w, 28.0), Sense::hover());
+            let ap = ui.painter_at(arect);
+            let spent_g = ap.layout_no_wrap(format!("−{spent_s}"), FontId::monospace(10.5), GOLD);
+            ap.galley(
+                pos2(arect.center().x - spent_g.size().x * 0.5, arect.top() + 1.0),
+                spent_g,
+                GOLD,
+            );
+            let ay = arect.center().y + 5.0;
+            let ax0 = arect.left() + 4.0;
+            let ax1 = arect.right() - 8.0;
+            ap.line_segment([pos2(ax0, ay), pos2(ax1, ay)], Stroke::new(1.8, GOLD));
+            ap.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(arect.right() - 3.0, ay),
+                    pos2(ax1 - 2.0, ay - 3.8),
+                    pos2(ax1 - 2.0, ay + 3.8),
+                ],
+                GOLD,
+                Stroke::NONE,
+            ));
+            paint_pill(ui, rem, denom);
+            if !inc_note.is_empty() {
+                ui.label(RichText::new(inc_note).small().weak());
+            }
+        } else {
+            ui.label(
+                RichText::new(format!("Spent {spent_s}{inc_note}"))
+                    .small()
+                    .strong()
+                    .color(GOLD),
+            );
+            ui.label(RichText::new("→").small().weak());
+            paint_pill(ui, rem, denom);
+        }
+    });
 }
 
 struct PendingMerge {
@@ -3009,6 +3202,10 @@ pub struct App {
     clock_analysis_open: bool,
     clock_analysis_report: Option<crate::clock_analysis::ClockAnalysisReport>,
     clock_analysis_level: crate::clock_analysis::ClockAnalysisLevel,
+    clock_analysis_decay: crate::clock_analysis::ClockDecayMode,
+    clock_analysis_save_to_cache: bool,
+    clock_analysis_eta_secs: Option<f64>,
+    clock_analysis_cache_hits: usize,
     clock_analysis_subject_games: Vec<(String, Game, Color)>,
     clock_analysis_player_key: Option<String>,
     clock_analysis_player_name: String,
@@ -3076,6 +3273,8 @@ pub struct App {
     classify_overwrite: bool,
     classify_status: String,
     show_about: bool,
+    show_faq: bool,
+    faq_topic: usize,
     show_cache_info: bool,
     confirm_clear_analysis_cache: bool,
     show_settings: bool,
@@ -4023,12 +4222,16 @@ impl App {
             clock_analysis_open: false,
             clock_analysis_report: None,
             clock_analysis_level: crate::clock_analysis::ClockAnalysisLevel::Quick,
+            clock_analysis_decay: crate::clock_analysis::ClockDecayMode::HalfLife2Years,
+            clock_analysis_save_to_cache: engine_prefs.cache_engine_analysis,
+            clock_analysis_eta_secs: None,
+            clock_analysis_cache_hits: 0,
             clock_analysis_subject_games: Vec::new(),
             clock_analysis_player_key: None,
             clock_analysis_player_name: String::new(),
             clock_analysis_player_aliases: Vec::new(),
             clock_analysis_game_indices: Vec::new(),
-            clock_analysis_scan_limit: 400,
+            clock_analysis_scan_limit: 2_000,
             clock_analysis_single_game_side: None,
             clock_analysis_running: false,
             clock_analysis_progress: (0, 0, 0, 0),
@@ -4092,6 +4295,8 @@ impl App {
             classify_overwrite: false,
             classify_status: String::new(),
             show_about: false,
+            show_faq: false,
+            faq_topic: 0,
             show_cache_info: false,
             confirm_clear_analysis_cache: false,
             show_settings: false,
@@ -14023,7 +14228,7 @@ impl App {
                             ui.hyperlink_to(RichText::new("Lichess ↗").small(), &link_url);
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 if let Some(ref tex) = tour_logo_tex {
-                                    paint_tournament_logo(ui, tex, vec2(26.0, 16.0));
+                                    paint_tournament_logo(ui, tex, vec2(56.0, 34.0));
                                 }
                                 ui.add(
                                     egui::Label::new(
@@ -14728,11 +14933,29 @@ impl App {
         }
         let best_peak = summary
             .peak_elo
+            .map(|e| (e, summary.peak_elo_date.unwrap_or(0)))
             .into_iter()
-            .chain(summary.fide_standard)
-            .max();
-        if let Some(peak) = best_peak {
-            player.peak_elo = Some(player.peak_elo.map_or(peak, |cur| cur.max(peak)));
+            .chain(summary.fide_standard.map(|e| (e, 0)))
+            .max_by_key(|&(e, _)| e);
+        if let Some((peak, peak_date)) = best_peak {
+            match player.peak_elo {
+                Some(cur) if peak > cur => {
+                    player.peak_elo = Some(peak);
+                    player.peak_elo_date = peak_date;
+                }
+                Some(cur)
+                    if peak == cur
+                        && peak_date > 0
+                        && (player.peak_elo_date == 0 || peak_date < player.peak_elo_date) =>
+                {
+                    player.peak_elo_date = peak_date;
+                }
+                None => {
+                    player.peak_elo = Some(peak);
+                    player.peak_elo_date = peak_date;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -20089,8 +20312,8 @@ impl App {
         } else if let Some(lib) = &self.library {
             let mut clocked_found = 0usize;
             for (pos, &idx) in sorted_indices.iter().enumerate() {
-                if pos >= max_scan || clocked_found >= 120 {
-                    if pos < sorted_indices.len() && clocked_found < 120 {
+                if pos >= max_scan || clocked_found >= 250 {
+                    if pos < sorted_indices.len() && clocked_found < 250 {
                         has_more = true;
                     }
                     break;
@@ -20160,8 +20383,8 @@ impl App {
             }
         } else if let Some(lib) = &self.library {
             for (pos, &idx) in sorted_indices.iter().enumerate() {
-                if pos >= max_scan || clocked_subject.len() >= 120 {
-                    if pos < sorted_indices.len() && clocked_subject.len() < 120 {
+                if pos >= max_scan || clocked_subject.len() >= 250 {
+                    if pos < sorted_indices.len() && clocked_subject.len() < 250 {
                         has_more = true;
                     }
                     break;
@@ -20197,6 +20420,7 @@ impl App {
 
     fn rebuild_clock_analysis_quick_report(&mut self) {
         let level = self.clock_analysis_level;
+        let decay = self.clock_analysis_decay;
         if let Some(pkey) = self.clock_analysis_player_key.clone() {
             let pname = self.clock_analysis_player_name.clone();
             let aliases = self.clock_analysis_player_aliases.clone();
@@ -20206,24 +20430,34 @@ impl App {
                 .collect_clock_analysis_games_for_player(
                     &pkey, &pname, &aliases, &indices, scan_limit,
                 );
-            let cache_key = format!("player:{pkey}:{}:{}", subject_games.len(), level.config_value());
-            let quick_key = format!("player:{pkey}:{}:quick", subject_games.len());
-            let cached = crate::clock_analysis::load_cached_report(&cache_key)
-                .or_else(|| {
-                    (level == crate::clock_analysis::ClockAnalysisLevel::Quick)
-                        .then(|| crate::clock_analysis::load_cached_report(&quick_key))
-                        .flatten()
-                });
+            let cache_key = format!(
+                "player:{pkey}:{}:{}:{}",
+                subject_games.len(),
+                level.config_value(),
+                decay.config_value()
+            );
+            let quick_key = format!(
+                "player:{pkey}:{}:quick:{}",
+                subject_games.len(),
+                decay.config_value()
+            );
+            let cached = crate::clock_analysis::load_cached_report(&cache_key).or_else(|| {
+                (level == crate::clock_analysis::ClockAnalysisLevel::Quick)
+                    .then(|| crate::clock_analysis::load_cached_report(&quick_key))
+                    .flatten()
+            });
             let report = if let Some(rep) = cached {
-                self.clock_analysis_status = format!("Loaded cached {} report.", rep.level.short_label());
+                self.clock_analysis_status =
+                    format!("Loaded cached {} report.", rep.level.short_label());
                 rep
             } else {
-                let rep = crate::clock_analysis::build_quick_report(
+                let rep = crate::clock_analysis::build_quick_report_with_decay(
                     &pname,
                     &quick_key,
                     &games,
                     scanned,
                     has_more,
+                    decay,
                     |raw| {
                         players::player_key(raw).as_deref() == Some(pkey.as_str())
                             || raw.eq_ignore_ascii_case(&pname)
@@ -20231,8 +20465,8 @@ impl App {
                     },
                 );
                 self.clock_analysis_status = format!(
-                    "Quick clock pacing ready ({} clocked games in {} scanned).",
-                    rep.games_analyzed, rep.games_scanned
+                    "Quick clock pacing ready ({} clocked games, {:.1} effective in {} scanned).",
+                    rep.games_analyzed, rep.effective_games, rep.games_scanned
                 );
                 rep
             };
@@ -20249,19 +20483,21 @@ impl App {
             };
             let g_lbl = format!("{} – {} ({})", game.white(), game.black(), game.date());
             let cache_key = format!(
-                "game:{}:{}:{}:{}:{}",
+                "game:{}:{}:{}:{}:{}:{}",
                 game.white(),
                 game.black(),
                 game.date(),
                 if side == Color::White { "w" } else { "b" },
-                level.config_value()
+                level.config_value(),
+                decay.config_value()
             );
-            let mut rep = crate::clock_analysis::build_quick_report(
+            let mut rep = crate::clock_analysis::build_quick_report_with_decay(
                 &subject,
                 &cache_key,
                 std::slice::from_ref(&game),
                 1,
                 false,
+                decay,
                 |raw| raw.eq_ignore_ascii_case(&subject),
             );
             if self.is_viewing_reviewed_game()
@@ -20290,7 +20526,7 @@ impl App {
             .as_ref()
             .filter(|c| c.player_key == player.key)
             .map(|c| c.max_scan)
-            .unwrap_or(400);
+            .unwrap_or(2_000);
         let aliases = self.custom_photo_aliases_for(&player.name);
         self.clock_analysis_player_key = Some(player.key.clone());
         self.clock_analysis_player_name = player.name.clone();
@@ -20298,6 +20534,7 @@ impl App {
         self.clock_analysis_game_indices = game_indices.to_vec();
         self.clock_analysis_scan_limit = scan_limit;
         self.clock_analysis_single_game_side = None;
+        self.clock_analysis_save_to_cache = self.cache_engine_analysis;
         self.rebuild_clock_analysis_quick_report();
         self.clock_analysis_open = true;
     }
@@ -20317,6 +20554,7 @@ impl App {
         self.clock_analysis_player_aliases.clear();
         self.clock_analysis_game_indices.clear();
         self.clock_analysis_single_game_side = Some(side);
+        self.clock_analysis_save_to_cache = self.cache_engine_analysis;
         self.rebuild_clock_analysis_quick_report();
         self.clock_analysis_open = true;
     }
@@ -20327,10 +20565,12 @@ impl App {
         }
         self.clock_analysis_rx = None;
         self.clock_analysis_running = false;
+        self.clock_analysis_eta_secs = None;
     }
 
-    fn start_clock_analysis_engine_run(&mut self) {
+    fn start_clock_analysis_engine_run(&mut self, ctx: &egui::Context) {
         let level = self.clock_analysis_level;
+        let decay = self.clock_analysis_decay;
         let Some(depth) = level.engine_depth() else {
             self.rebuild_clock_analysis_quick_report();
             return;
@@ -20361,21 +20601,31 @@ impl App {
             }
         };
         let engine_opts = self.review_engine_options();
+        let fallback_engine_name = if !self.review_engine_name.trim().is_empty() {
+            self.review_engine_name.trim().to_string()
+        } else if !self.engine_name.trim().is_empty() {
+            self.engine_name.trim().to_string()
+        } else {
+            "Stockfish".to_string()
+        };
+        let save_to_cache = self.clock_analysis_save_to_cache;
         let cache = self.analysis_cache.clone();
         let cache_key = if let Some(pkey) = &self.clock_analysis_player_key {
             format!(
-                "player:{pkey}:{}:{}",
+                "player:{pkey}:{}:{}:{}",
                 self.clock_analysis_subject_games.len(),
-                level.config_value()
+                level.config_value(),
+                decay.config_value()
             )
         } else if let Some((_, g, side)) = jobs.first() {
             format!(
-                "game:{}:{}:{}:{}:{}",
+                "game:{}:{}:{}:{}:{}:{}",
                 g.white(),
                 g.black(),
                 g.date(),
                 if *side == Color::White { "w" } else { "b" },
-                level.config_value()
+                level.config_value(),
+                decay.config_value()
             )
         } else {
             base_report.cache_key.clone()
@@ -20385,12 +20635,15 @@ impl App {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
         self.clock_analysis_cancel = Some(cancel);
         self.clock_analysis_rx = Some(rx);
         self.clock_analysis_running = true;
         self.clock_analysis_progress = (0, total_games, 0, total_plies.max(1));
+        self.clock_analysis_cache_hits = 0;
+        self.clock_analysis_eta_secs = None;
         self.clock_analysis_status = format!(
-            "Starting {} pass (depth {depth}, MultiPV 3) on {total_games} game{}…",
+            "Starting {} pass (depth {depth}, MultiPV 3) on {total_games} game{} (~{total_plies} positions)…",
             level.short_label(),
             if total_games == 1 { "" } else { "s" }
         );
@@ -20404,10 +20657,12 @@ impl App {
                         let _ = tx.send(ClockAnalysisWorkerMsg::Failed(format!(
                             "Could not start engine: {err:#}"
                         )));
+                        ctx_bg.request_repaint_of(clock_analysis_viewport_id());
+                        ctx_bg.request_repaint();
                         return;
                     }
                 };
-                // Wait briefly for engine Ready
+                let mut detected_engine_name = fallback_engine_name;
                 let ready_deadline = Instant::now() + Duration::from_secs(15);
                 let mut ready = false;
                 while Instant::now() < ready_deadline {
@@ -20416,12 +20671,19 @@ impl App {
                     }
                     if let Some(ev) = engine.recv_timeout(Duration::from_millis(120)) {
                         match ev {
+                            EngineEvent::Name(n) => {
+                                if !n.trim().is_empty() {
+                                    detected_engine_name = n.trim().to_string();
+                                }
+                            }
                             EngineEvent::Ready => {
                                 ready = true;
                                 break;
                             }
                             EngineEvent::Error(e) => {
                                 let _ = tx.send(ClockAnalysisWorkerMsg::Failed(e));
+                                ctx_bg.request_repaint_of(clock_analysis_viewport_id());
+                                ctx_bg.request_repaint();
                                 return;
                             }
                             _ => {}
@@ -20432,10 +20694,14 @@ impl App {
                     let _ = tx.send(ClockAnalysisWorkerMsg::Failed(
                         "Engine did not become ready in time.".to_string(),
                     ));
+                    ctx_bg.request_repaint_of(clock_analysis_viewport_id());
+                    ctx_bg.request_repaint();
                     return;
                 }
 
                 let mut done_plies = 0usize;
+                let mut total_cache_hits = 0usize;
+                let mut ema_secs_per_ply: Option<f64> = None;
                 let mut reviewed_owned: Vec<(String, Game, Color, Vec<review::MoveReview>)> =
                     Vec::with_capacity(total_games);
                 for (g_idx, (lbl, game, target_color)) in jobs.into_iter().enumerate() {
@@ -20452,18 +20718,25 @@ impl App {
                     if let Some(ref c) = cache {
                         let hits = rev.seed_from_analysis_cache(c, depth);
                         done_plies += hits;
+                        total_cache_hits += hits;
                     }
-                    let _ = tx.send(ClockAnalysisWorkerMsg::Progress(
-                        g_idx,
+                    let remaining_plies = total_plies.saturating_sub(done_plies);
+                    let _ = tx.send(ClockAnalysisWorkerMsg::Progress {
+                        done_games: g_idx,
                         total_games,
-                        done_plies.min(total_plies),
-                        total_plies.max(1),
-                    ));
+                        done_plies: done_plies.min(total_plies),
+                        total_plies: total_plies.max(1),
+                        cache_hits: total_cache_hits,
+                        eta_secs: ema_secs_per_ply.map(|s| s * remaining_plies as f64),
+                    });
+                    ctx_bg.request_repaint_of(clock_analysis_viewport_id());
+                    let mut ply_started = Instant::now();
                     while rev.request_next(&mut engine) {
                         if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                             engine.stop();
                             return;
                         }
+                        ply_started = Instant::now();
                         loop {
                             if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                                 engine.stop();
@@ -20471,30 +20744,57 @@ impl App {
                             }
                             if let Some(ev) = engine.recv_timeout(Duration::from_millis(80)) {
                                 match ev {
+                                    EngineEvent::Name(n) => {
+                                        if !n.trim().is_empty() {
+                                            detected_engine_name = n.trim().to_string();
+                                        }
+                                    }
                                     EngineEvent::Info { request, info } => {
                                         rev.note_info(request, info);
                                     }
                                     EngineEvent::BestMove { request, best, .. } => {
                                         if rev.finish_search(request, &best) {
-                                            if let Some(ref c) = cache {
-                                                let writes =
-                                                    rev.take_pending_cache_writes("Stockfish");
+                                            let dt = ply_started
+                                                .elapsed()
+                                                .as_secs_f64()
+                                                .clamp(0.02, 120.0);
+                                            ema_secs_per_ply = Some(match ema_secs_per_ply {
+                                                Some(prev) => 0.78 * prev + 0.22 * dt,
+                                                None => dt,
+                                            });
+                                            if save_to_cache
+                                                && let Some(ref c) = cache
+                                            {
+                                                let writes = rev.take_pending_cache_writes(
+                                                    &detected_engine_name,
+                                                );
                                                 if !writes.is_empty() {
                                                     c.store_batch(writes);
                                                 }
+                                            } else {
+                                                let _ = rev.take_pending_cache_writes(
+                                                    &detected_engine_name,
+                                                );
                                             }
                                             done_plies += 1;
-                                            let _ = tx.send(ClockAnalysisWorkerMsg::Progress(
-                                                g_idx,
+                                            let rem = total_plies.saturating_sub(done_plies);
+                                            let _ = tx.send(ClockAnalysisWorkerMsg::Progress {
+                                                done_games: g_idx,
                                                 total_games,
-                                                done_plies.min(total_plies),
-                                                total_plies.max(1),
-                                            ));
+                                                done_plies: done_plies.min(total_plies),
+                                                total_plies: total_plies.max(1),
+                                                cache_hits: total_cache_hits,
+                                                eta_secs: ema_secs_per_ply
+                                                    .map(|s| s * rem as f64),
+                                            });
+                                            ctx_bg.request_repaint_of(clock_analysis_viewport_id());
                                             break;
                                         }
                                     }
                                     EngineEvent::Error(e) => {
                                         let _ = tx.send(ClockAnalysisWorkerMsg::Failed(e));
+                                        ctx_bg.request_repaint_of(clock_analysis_viewport_id());
+                                        ctx_bg.request_repaint();
                                         return;
                                     }
                                     _ => {}
@@ -20502,14 +20802,19 @@ impl App {
                             }
                         }
                     }
+                    let _ = ply_started;
                     let moves = rev.moves(&game);
                     reviewed_owned.push((lbl, game, target_color, moves));
-                    let _ = tx.send(ClockAnalysisWorkerMsg::Progress(
-                        g_idx + 1,
+                    let rem = total_plies.saturating_sub(done_plies);
+                    let _ = tx.send(ClockAnalysisWorkerMsg::Progress {
+                        done_games: g_idx + 1,
                         total_games,
-                        done_plies.min(total_plies),
-                        total_plies.max(1),
-                    ));
+                        done_plies: done_plies.min(total_plies),
+                        total_plies: total_plies.max(1),
+                        cache_hits: total_cache_hits,
+                        eta_secs: ema_secs_per_ply.map(|s| s * rem as f64),
+                    });
+                    ctx_bg.request_repaint_of(clock_analysis_viewport_id());
                 }
 
                 let mut report = base_report;
@@ -20521,6 +20826,8 @@ impl App {
                 crate::clock_analysis::enrich_report_from_reviews(&mut report, level, &refs);
                 let _ = crate::clock_analysis::save_cached_report(&report);
                 let _ = tx.send(ClockAnalysisWorkerMsg::Finished(report));
+                ctx_bg.request_repaint_of(clock_analysis_viewport_id());
+                ctx_bg.request_repaint();
             })
             .ok();
     }
@@ -20533,10 +20840,35 @@ impl App {
         let mut notify: Option<String> = None;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                ClockAnalysisWorkerMsg::Progress(dg, tg, dp, tp) => {
-                    self.clock_analysis_progress = (dg, tg, dp, tp);
-                    self.clock_analysis_status =
-                        format!("Analyzing game {}/{tg} · position {dp}/{tp}…", (dg + 1).min(tg));
+                ClockAnalysisWorkerMsg::Progress {
+                    done_games,
+                    total_games,
+                    done_plies,
+                    total_plies,
+                    cache_hits,
+                    eta_secs,
+                } => {
+                    self.clock_analysis_progress = (done_games, total_games, done_plies, total_plies);
+                    self.clock_analysis_cache_hits = cache_hits;
+                    self.clock_analysis_eta_secs = eta_secs;
+                    let cache_part = if cache_hits > 0 {
+                        format!(" ({cache_hits} cached)")
+                    } else {
+                        String::new()
+                    };
+                    let eta_part = match eta_secs {
+                        Some(s) if s >= 1.0 => {
+                            format!(
+                                " · ETA ~{}",
+                                crate::clock_analysis::format_spent_duration(s)
+                            )
+                        }
+                        _ => " · estimating ETA…".to_string(),
+                    };
+                    self.clock_analysis_status = format!(
+                        "Analyzing game {}/{total_games} · pos {done_plies}/{total_plies}{cache_part}{eta_part}",
+                        (done_games + 1).min(total_games)
+                    );
                 }
                 ClockAnalysisWorkerMsg::Finished(report) => {
                     let msg_txt = format!(
@@ -20544,11 +20876,17 @@ impl App {
                         report.subject_name,
                         report.level.short_label()
                     );
-                    self.clock_analysis_status =
-                        "Analysis complete (auto-saved to cache).".to_string();
+                    self.clock_analysis_status = if self.clock_analysis_save_to_cache {
+                        "Analysis complete (report & evals saved to analysis.db for Game Review)."
+                            .to_string()
+                    } else {
+                        "Analysis complete (report saved; engine evals not written to analysis.db)."
+                            .to_string()
+                    };
                     self.clock_analysis_report = Some(report);
                     self.clock_analysis_running = false;
                     self.clock_analysis_cancel = None;
+                    self.clock_analysis_eta_secs = None;
                     keep = false;
                     notify = Some(msg_txt);
                 }
@@ -20556,6 +20894,7 @@ impl App {
                     self.clock_analysis_status = format!("Clock analysis failed: {err}");
                     self.clock_analysis_running = false;
                     self.clock_analysis_cancel = None;
+                    self.clock_analysis_eta_secs = None;
                     keep = false;
                 }
             }
@@ -20566,6 +20905,571 @@ impl App {
         if let Some(body) = notify {
             send_os_notification("Brett — Clock Analysis Ready", &body);
         }
+    }
+
+    fn draw_mini_board_oriented_arrow(
+        &self,
+        ui: &mut Ui,
+        pos: &Chess,
+        orientation: Color,
+        arrow: Option<(Square, Square)>,
+        size: f32,
+    ) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+        let p = ui.painter_at(rect);
+        let sq_sz = size / 8.0;
+        let style = self.board_style();
+        let board = pos.board();
+        let sq_rect_for = |sq: Square| -> Rect {
+            let f = sq.file().to_u32() as usize;
+            let r = sq.rank().to_u32() as usize;
+            let (col, row) = match orientation {
+                Color::White => (f, 7 - r),
+                Color::Black => (7 - f, r),
+            };
+            Rect::from_min_size(
+                pos2(rect.left() + col as f32 * sq_sz, rect.top() + row as f32 * sq_sz),
+                vec2(sq_sz, sq_sz),
+            )
+        };
+        for row in 0..8usize {
+            for col in 0..8usize {
+                let (file, rank) = match orientation {
+                    Color::White => (col, 7 - row),
+                    Color::Black => (7 - col, row),
+                };
+                let sq = Square::from_coords(
+                    crate::chess::File::new(file as u32),
+                    crate::chess::Rank::new(rank as u32),
+                );
+                let sr = Rect::from_min_size(
+                    pos2(rect.left() + col as f32 * sq_sz, rect.top() + row as f32 * sq_sz),
+                    vec2(sq_sz, sq_sz),
+                );
+                let is_light = (rank + file) % 2 == 1;
+                p.rect_filled(sr, 0.0, if is_light { style.light } else { style.dark });
+                if arrow.is_some_and(|(from, to)| from == sq || to == sq) {
+                    p.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(0xF6, 0xD8, 0x60, 108));
+                }
+                if let Some(piece) = board.piece_at(sq)
+                    && let Some(tex) = self.textures.get(piece)
+                {
+                    p.image(
+                        tex.id(),
+                        sr.shrink(1.0),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+        // Crisp amber/gold move arrow showing where the moved piece stood before.
+        if let Some((from, to)) = arrow
+            && from != to
+        {
+            let a = sq_rect_for(from).center();
+            let b = sq_rect_for(to).center();
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let px = -uy;
+                let py = ux;
+                let tip = pos2(b.x - ux * (sq_sz * 0.24), b.y - uy * (sq_sz * 0.24));
+                let head_len = sq_sz * 0.42;
+                let head_hw = sq_sz * 0.22;
+                let base = pos2(tip.x - ux * head_len, tip.y - uy * head_len);
+                let arrow_col = Color32::from_rgba_unmultiplied(0xE6, 0xA2, 0x29, 222);
+                p.line_segment([a, base], Stroke::new((sq_sz * 0.16).clamp(2.5, 4.5), arrow_col));
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        tip,
+                        pos2(base.x + px * head_hw, base.y + py * head_hw),
+                        pos2(base.x - px * head_hw, base.y - py * head_hw),
+                    ],
+                    arrow_col,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        p.rect_stroke(rect, 2.0, Stroke::new(1.0, BORDER), StrokeKind::Outside);
+        resp
+    }
+
+    fn clock_analysis_dialog_body(
+        &mut self,
+        ui: &mut Ui,
+        run_engine: &mut bool,
+        cancel_engine: &mut bool,
+        rebuild_quick: &mut bool,
+        scan_older: &mut Option<usize>,
+        save_report: &mut bool,
+        print_report: &mut bool,
+        open_moment: &mut Option<(String, usize, String)>,
+    ) {
+        // Header: level selector + decay + cache toggle + run/cancel + save/print
+        ui.horizontal_wrapped(|ui| {
+            let prev_level = self.clock_analysis_level;
+            for lvl in crate::clock_analysis::ClockAnalysisLevel::ALL {
+                ui.selectable_value(&mut self.clock_analysis_level, lvl, lvl.short_label())
+                    .on_hover_text(lvl.description());
+            }
+            if self.clock_analysis_level != prev_level && !self.clock_analysis_running {
+                *rebuild_quick = true;
+            }
+            ui.separator();
+            ui.label(RichText::new("Decay:").small().weak());
+            let prev_decay = self.clock_analysis_decay;
+            for mode in crate::clock_analysis::ClockDecayMode::ALL {
+                ui.selectable_value(&mut self.clock_analysis_decay, mode, mode.short_label())
+                    .on_hover_text(
+                        "Weights recent games higher so old games (e.g. a player's youth) don't skew current pacing",
+                    );
+            }
+            if self.clock_analysis_decay != prev_decay && !self.clock_analysis_running {
+                *rebuild_quick = true;
+            }
+            if self.clock_analysis_single_game_side.is_some() {
+                ui.separator();
+                let cur_side = self.clock_analysis_single_game_side.unwrap_or(Color::White);
+                if ui
+                    .selectable_label(cur_side == Color::White, "White")
+                    .clicked()
+                    && cur_side != Color::White
+                {
+                    self.clock_analysis_single_game_side = Some(Color::White);
+                    *rebuild_quick = true;
+                }
+                if ui
+                    .selectable_label(cur_side == Color::Black, "Black")
+                    .clicked()
+                    && cur_side != Color::Black
+                {
+                    self.clock_analysis_single_game_side = Some(Color::Black);
+                    *rebuild_quick = true;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let has_rep = self.clock_analysis_report.is_some();
+                if ui
+                    .add_enabled(has_rep, egui::Button::new("Print PDF…").small())
+                    .clicked()
+                {
+                    *print_report = true;
+                }
+                if ui
+                    .add_enabled(has_rep, egui::Button::new("Save Report…").small())
+                    .clicked()
+                {
+                    *save_report = true;
+                }
+            });
+        });
+
+        // Second header bar: Engine action + caching toggle + older scan
+        ui.horizontal_wrapped(|ui| {
+            if self.clock_analysis_running {
+                if ui.button("Cancel").clicked() {
+                    *cancel_engine = true;
+                }
+            } else if self.clock_analysis_level.engine_depth().is_some() {
+                let max_g = self.clock_analysis_level.max_games();
+                let avail_g = self.clock_analysis_subject_games.len();
+                let n_g = avail_g.min(max_g);
+                let est_pos: usize = self.clock_analysis_subject_games
+                    [avail_g.saturating_sub(n_g)..]
+                    .iter()
+                    .map(|(_, g, _)| g.mainline_len().saturating_add(1))
+                    .sum();
+                if ui
+                    .button(RichText::new("Run Engine Analysis").strong())
+                    .on_hover_text(self.clock_analysis_level.description())
+                    .clicked()
+                {
+                    *run_engine = true;
+                }
+                ui.checkbox(
+                    &mut self.clock_analysis_save_to_cache,
+                    "Save evals to analysis.db",
+                )
+                .on_hover_text(
+                    "Store computed evaluations in the shared SQLite analysis.db cache so Game Review can reuse them instantly (Standard d12 → Fast review; Thorough d18 → Fast/Balanced/Deep review). Existing cached evals are always read.",
+                );
+                ui.label(
+                    RichText::new(format!("({n_g} games · ~{est_pos} positions)"))
+                        .small()
+                        .weak(),
+                );
+            }
+            if let Some(rep) = &self.clock_analysis_report
+                && rep.has_more_unscanned
+                && !self.clock_analysis_running
+                && self.clock_analysis_player_key.is_some()
+            {
+                ui.separator();
+                if ui.small_button("Scan +1,000 older").clicked() {
+                    *scan_older = Some(self.clock_analysis_scan_limit.saturating_add(1_000));
+                }
+                if ui.small_button("Scan all").clicked() {
+                    *scan_older = Some(self.clock_analysis_game_indices.len());
+                }
+            }
+        });
+
+        if self.clock_analysis_running {
+            let (dg, tg, dp, tp) = self.clock_analysis_progress;
+            let frac = (dp as f32 / tp.max(1) as f32).clamp(0.0, 1.0);
+            let eta_s = match self.clock_analysis_eta_secs {
+                Some(s) if s >= 1.0 => {
+                    format!(
+                        " · ETA ~{}",
+                        crate::clock_analysis::format_spent_duration(s)
+                    )
+                }
+                _ => " · estimating ETA…".to_string(),
+            };
+            let cache_s = if self.clock_analysis_cache_hits > 0 {
+                format!(" ({} cached)", self.clock_analysis_cache_hits)
+            } else {
+                String::new()
+            };
+            ui.add(egui::ProgressBar::new(frac).text(format!(
+                "Game {}/{tg} · Pos {dp}/{tp}{cache_s}{eta_s}",
+                (dg + 1).min(tg)
+            )));
+        } else if !self.clock_analysis_status.is_empty() {
+            ui.label(RichText::new(&self.clock_analysis_status).small().weak());
+        }
+        ui.separator();
+
+        let Some(rep) = self.clock_analysis_report.clone() else {
+            ui.label(RichText::new("No clock report available.").weak());
+            return;
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("clock-analysis-body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Summary metric strip
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&rep.subject_name).size(15.5).strong());
+                    ui.separator();
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(3.0)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(rep.archetype.label())
+                                    .small()
+                                    .strong()
+                                    .color(GOLD),
+                            )
+                            .on_hover_text(rep.archetype.description());
+                        });
+                    if let Some(ewma) = rep.ewma_score {
+                        ui.label(
+                            RichText::new(format!("Score: {ewma:.0}/100"))
+                                .small()
+                                .monospace(),
+                        )
+                        .on_hover_text(
+                            "Time-weighted EWMA pacing score across games (0–100)",
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("TT: {:.0}%", rep.time_trouble_rate_pct))
+                            .small()
+                            .monospace(),
+                    )
+                    .on_hover_text("Weighted share of clocked games entering time trouble");
+                    ui.label(
+                        RichText::new(format!(
+                            "Games: {} (N_eff {:.1})/{}",
+                            rep.games_analyzed, rep.effective_games, rep.games_scanned
+                        ))
+                        .small()
+                        .monospace()
+                        .weak(),
+                    )
+                    .on_hover_text(
+                        "Clocked games analyzed, Kish effective sample size after temporal decay, and total games scanned",
+                    );
+                    if let Some((mv, dt)) = rep.prep_exit_move {
+                        ui.label(
+                            RichText::new(format!(
+                                "Prep exit: Move {mv} ({})",
+                                crate::clock_analysis::format_spent_duration(dt)
+                            ))
+                            .small()
+                            .monospace(),
+                        );
+                    }
+                    if let Some(r) = rep.time_complexity_r {
+                        ui.label(
+                            RichText::new(format!("Time–Complexity r={r:+.2}"))
+                                .small()
+                                .monospace()
+                                .color(if r >= 0.25 {
+                                    Color32::from_rgb(0x63, 0xD4, 0x85)
+                                } else if r <= -0.1 {
+                                    Color32::from_rgb(0xF8, 0x71, 0x71)
+                                } else {
+                                    MUTED
+                                }),
+                        )
+                        .on_hover_text(
+                            "Pearson correlation between normalized move think time and 4-signal Position Complexity",
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Remaining Clock Curve — Move 1 Discounted · Optimal S-Curve vs Actual")
+                        .small()
+                        .strong(),
+                );
+                draw_clock_curve_canvas(ui, &rep.curve);
+
+                if let Some(eg) = &rep.endgame_stats
+                    && eg.games_reaching_endgame > 0
+                {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Endgame (Move 41+):")
+                                .small()
+                                .strong()
+                                .color(GOLD),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} games ({} sudden-death · {} with move-40 bonus)",
+                                eg.games_reaching_endgame,
+                                eg.sudden_death_games,
+                                eg.stage_bonus_games
+                            ))
+                            .small()
+                            .monospace(),
+                        );
+                        if let Some(avg_eg) = eg.avg_move_time_secs {
+                            let cmp = eg
+                                .middlegame_avg_move_time_secs
+                                .map(|mg| {
+                                    format!(
+                                        " (vs {} in 15–40)",
+                                        crate::clock_analysis::format_spent_duration(mg)
+                                    )
+                                })
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "· Avg think {}{cmp}",
+                                    crate::clock_analysis::format_spent_duration(avg_eg)
+                                ))
+                                .small()
+                                .monospace(),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "· Endgame TT: {:.0}%",
+                                eg.endgame_time_trouble_rate_pct
+                            ))
+                            .small()
+                            .monospace(),
+                        );
+                        if let Some(acc) = eg.avg_endgame_accuracy {
+                            ui.label(
+                                RichText::new(format!(
+                                    "· Acc: {acc:.0}% ({} ??)",
+                                    eg.endgame_blunders
+                                ))
+                                .small()
+                                .monospace(),
+                            );
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Accuracy & Errors by Clock State")
+                        .small()
+                        .strong(),
+                );
+                if rep.state_buckets.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Select Standard (Depth 12) or Thorough (Depth 18) and click Run Engine Analysis to compute 4-signal Position Complexity and error correlation by clock state.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                } else {
+                    egui::Grid::new("clock-state-buckets-grid")
+                        .num_columns(7)
+                        .spacing([14.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for h in [
+                                "Clock State",
+                                "Moves",
+                                "?!",
+                                "?",
+                                "??",
+                                "Accuracy",
+                                "Avg C",
+                            ] {
+                                ui.label(RichText::new(h).small().strong().color(MUTED));
+                            }
+                            ui.end_row();
+                            for b in &rep.state_buckets {
+                                ui.label(RichText::new(&b.label).small());
+                                ui.label(RichText::new(format!("{}", b.moves)).small().monospace());
+                                ui.label(
+                                    RichText::new(format!("{}", b.inaccuracies))
+                                        .small()
+                                        .monospace(),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{}", b.mistakes))
+                                        .small()
+                                        .monospace()
+                                        .color(if b.mistakes > 0 { GOLD } else { MUTED }),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{}", b.blunders))
+                                        .small()
+                                        .monospace()
+                                        .color(if b.blunders > 0 {
+                                            Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                        } else {
+                                            MUTED
+                                        }),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        b.avg_accuracy
+                                            .map(|v| format!("{v:.0}%"))
+                                            .unwrap_or_else(|| "—".to_string()),
+                                    )
+                                    .small()
+                                    .monospace(),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        b.avg_complexity
+                                            .map(|v| format!("{v:.0}"))
+                                            .unwrap_or_else(|| "—".to_string()),
+                                    )
+                                    .small()
+                                    .monospace(),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Notable Clock Moments & Long Thinks")
+                        .small()
+                        .strong(),
+                );
+                if rep.key_moments.is_empty() {
+                    ui.label(
+                        RichText::new("No notable clock moments recorded.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    for (idx, m) in rep.key_moments.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                        }
+                        let orient = m.mover_color.unwrap_or(Color::White);
+                        let arrow = m
+                            .move_uci
+                            .as_deref()
+                            .and_then(|u| u.parse::<crate::chess::UciMove>().ok())
+                            .and_then(|mv| Some((mv.from()?, mv.to()?)));
+                        let pos_opt = m
+                            .fen
+                            .parse::<crate::chess::Fen>()
+                            .ok()
+                            .and_then(|f| f.into_position(crate::chess::CastlingMode::Standard).ok());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            if let Some(pos) = pos_opt {
+                                let b_resp = self
+                                    .draw_mini_board_oriented_arrow(ui, &pos, orient, arrow, 168.0)
+                                    .on_hover_text("Click to inspect this position on the main board");
+                                if b_resp.clicked() {
+                                    *open_moment =
+                                        Some((m.game_label.clone(), m.node, m.fen.clone()));
+                                }
+                            }
+                            ui.vertical(|ui| {
+                                let header_resp = ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!("{} · {}", m.game_label, m.move_label))
+                                            .size(13.5)
+                                            .strong(),
+                                    )
+                                    .on_hover_text("Click to open this position on the main board");
+                                if header_resp.clicked() {
+                                    *open_moment =
+                                        Some((m.game_label.clone(), m.node, m.fen.clone()));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&m.tag_label)
+                                            .small()
+                                            .strong()
+                                            .color(GOLD),
+                                    );
+                                    if let Some(cx) = m.complexity {
+                                        ui.label(
+                                            RichText::new(format!("· Complexity {cx:.0}"))
+                                                .small()
+                                                .monospace()
+                                                .weak(),
+                                        );
+                                    }
+                                    if let Some(wd) = m.win_drop_pct {
+                                        ui.label(
+                                            RichText::new(format!("· −{wd:.0}% win"))
+                                                .small()
+                                                .monospace()
+                                                .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                                        );
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                paint_clock_drop_widget(
+                                    ui,
+                                    m.prev_remaining_secs,
+                                    m.remaining_secs,
+                                    m.move_time_secs,
+                                    m.initial_secs,
+                                    m.increment_secs,
+                                );
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&m.note).small().weak());
+                            });
+                        });
+                    }
+                }
+            });
     }
 
     fn clock_analysis_dialog(&mut self, ctx: &egui::Context) {
@@ -20581,300 +21485,42 @@ impl App {
         let mut print_report = false;
         let mut open_moment: Option<(String, usize, String)> = None;
 
-        egui::Window::new("Clock Usage Analysis")
-            .id(egui::Id::unique("clock-usage-analysis-window"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([760.0, 620.0])
-            .min_size([560.0, 440.0])
-            .show(ctx, |ui| {
-                // Header: level selector + run/cancel + save/print
-                ui.horizontal_wrapped(|ui| {
-                    let prev_level = self.clock_analysis_level;
-                    for lvl in crate::clock_analysis::ClockAnalysisLevel::ALL {
-                        ui.selectable_value(
-                            &mut self.clock_analysis_level,
-                            lvl,
-                            lvl.short_label(),
-                        )
-                        .on_hover_text(lvl.description());
-                    }
-                    if self.clock_analysis_level != prev_level && !self.clock_analysis_running {
-                        rebuild_quick = true;
-                    }
-                    if self.clock_analysis_single_game_side.is_some() {
-                        ui.separator();
-                        let cur_side = self.clock_analysis_single_game_side.unwrap_or(Color::White);
-                        if ui.selectable_label(cur_side == Color::White, "White").clicked()
-                            && cur_side != Color::White
-                        {
-                            self.clock_analysis_single_game_side = Some(Color::White);
-                            rebuild_quick = true;
-                        }
-                        if ui.selectable_label(cur_side == Color::Black, "Black").clicked()
-                            && cur_side != Color::Black
-                        {
-                            self.clock_analysis_single_game_side = Some(Color::Black);
-                            rebuild_quick = true;
-                        }
-                    }
-                    ui.separator();
-                    if self.clock_analysis_running {
-                        if ui.button("Cancel").clicked() {
-                            cancel_engine = true;
-                        }
-                    } else if self.clock_analysis_level.engine_depth().is_some()
-                        && ui
-                            .button("Run Engine Analysis")
-                            .on_hover_text(self.clock_analysis_level.description())
-                            .clicked()
-                    {
-                        run_engine = true;
-                    }
-                    if let Some(rep) = &self.clock_analysis_report
-                        && rep.has_more_unscanned
-                        && !self.clock_analysis_running
-                        && self.clock_analysis_player_key.is_some()
-                    {
-                        if ui.small_button("Scan +1,000 older").clicked() {
-                            scan_older = Some(self.clock_analysis_scan_limit.saturating_add(1_000));
-                        }
-                        if ui.small_button("Scan all").clicked() {
-                            scan_older = Some(self.clock_analysis_game_indices.len());
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let has_rep = self.clock_analysis_report.is_some();
-                        if ui
-                            .add_enabled(has_rep, egui::Button::new("Print PDF…").small())
-                            .clicked()
-                        {
-                            print_report = true;
-                        }
-                        if ui
-                            .add_enabled(has_rep, egui::Button::new("Save Report…").small())
-                            .clicked()
-                        {
-                            save_report = true;
-                        }
-                    });
-                });
-
-                if self.clock_analysis_running {
-                    let (dg, tg, dp, tp) = self.clock_analysis_progress;
-                    let frac = (dp as f32 / tp.max(1) as f32).clamp(0.0, 1.0);
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!("Game {}/{tg} · Pos {dp}/{tp}", (dg + 1).min(tg))),
+        let vp_id = clock_analysis_viewport_id();
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Brett — Clock Usage Analysis")
+            .with_inner_size([960.0, 760.0])
+            .with_min_inner_size([660.0, 500.0])
+            .with_resizable(true);
+        ctx.show_viewport_immediate(vp_id, builder, |ui, class| {
+            if ui.ctx().input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            if class == egui::ViewportClass::EmbeddedWindow {
+                self.clock_analysis_dialog_body(
+                    ui,
+                    &mut run_engine,
+                    &mut cancel_engine,
+                    &mut rebuild_quick,
+                    &mut scan_older,
+                    &mut save_report,
+                    &mut print_report,
+                    &mut open_moment,
+                );
+            } else {
+                egui::CentralPanel::default_margins().show(ui, |panel_ui| {
+                    self.clock_analysis_dialog_body(
+                        panel_ui,
+                        &mut run_engine,
+                        &mut cancel_engine,
+                        &mut rebuild_quick,
+                        &mut scan_older,
+                        &mut save_report,
+                        &mut print_report,
+                        &mut open_moment,
                     );
-                } else if !self.clock_analysis_status.is_empty() {
-                    ui.label(RichText::new(&self.clock_analysis_status).small().weak());
-                }
-                ui.separator();
-
-                let Some(rep) = self.clock_analysis_report.clone() else {
-                    ui.label(RichText::new("No clock report available.").weak());
-                    return;
-                };
-
-                egui::ScrollArea::vertical()
-                    .id_salt("clock-analysis-body")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Summary metric strip
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&rep.subject_name).size(15.0).strong());
-                            ui.separator();
-                            egui::Frame::new()
-                                .fill(SURFACE)
-                                .stroke(Stroke::new(1.0, BORDER))
-                                .corner_radius(3.0)
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(rep.archetype.label())
-                                            .small()
-                                            .strong()
-                                            .color(GOLD),
-                                    )
-                                    .on_hover_text(rep.archetype.description());
-                                });
-                            if let Some(ewma) = rep.ewma_score {
-                                ui.label(
-                                    RichText::new(format!("EWMA: {ewma:.0}/100"))
-                                        .small()
-                                        .monospace(),
-                                )
-                                .on_hover_text(
-                                    "Exponentially Weighted Moving Average pacing score across games (0–100)",
-                                );
-                            }
-                            ui.label(
-                                RichText::new(format!("TT: {:.0}%", rep.time_trouble_rate_pct))
-                                    .small()
-                                    .monospace(),
-                            )
-                            .on_hover_text("Share of clocked games entering time trouble");
-                            ui.label(
-                                RichText::new(format!(
-                                    "Games: {}/{}",
-                                    rep.games_analyzed, rep.games_scanned
-                                ))
-                                .small()
-                                .monospace()
-                                .weak(),
-                            );
-                            if let Some((mv, dt)) = rep.prep_exit_move {
-                                ui.label(
-                                    RichText::new(format!("Prep exit: m{mv} ({dt:.0}s)"))
-                                        .small()
-                                        .monospace(),
-                                );
-                            }
-                            if let Some(r) = rep.time_complexity_r {
-                                ui.label(
-                                    RichText::new(format!("Time–Complexity r={r:+.2}"))
-                                        .small()
-                                        .monospace()
-                                        .color(if r >= 0.25 {
-                                            Color32::from_rgb(0x63, 0xD4, 0x85)
-                                        } else if r <= -0.1 {
-                                            Color32::from_rgb(0xF8, 0x71, 0x71)
-                                        } else {
-                                            MUTED
-                                        }),
-                                )
-                                .on_hover_text(
-                                    "Pearson correlation between normalized move think time and 4-signal Position Complexity",
-                                );
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Remaining Clock Curve — Optimal S-Curve vs Actual")
-                                .small()
-                                .strong(),
-                        );
-                        draw_clock_curve_canvas(ui, &rep.curve);
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Accuracy & Errors by Clock State")
-                                .small()
-                                .strong(),
-                        );
-                        if rep.state_buckets.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "Select Standard (Depth 12) or Thorough (Depth 18) and click Run Engine Analysis to compute 4-signal Position Complexity and error correlation by clock state.",
-                                )
-                                .small()
-                                .weak(),
-                            );
-                        } else {
-                            egui::Grid::new("clock-state-buckets-grid")
-                                .num_columns(7)
-                                .spacing([14.0, 4.0])
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    for h in [
-                                        "Clock State",
-                                        "Moves",
-                                        "?!",
-                                        "?",
-                                        "??",
-                                        "Accuracy",
-                                        "Avg C",
-                                    ] {
-                                        ui.label(RichText::new(h).small().strong().color(MUTED));
-                                    }
-                                    ui.end_row();
-                                    for b in &rep.state_buckets {
-                                        ui.label(RichText::new(&b.label).small());
-                                        ui.label(
-                                            RichText::new(format!("{}", b.moves))
-                                                .small()
-                                                .monospace(),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{}", b.inaccuracies))
-                                                .small()
-                                                .monospace(),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{}", b.mistakes))
-                                                .small()
-                                                .monospace()
-                                                .color(if b.mistakes > 0 { GOLD } else { MUTED }),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{}", b.blunders))
-                                                .small()
-                                                .monospace()
-                                                .color(if b.blunders > 0 {
-                                                    Color32::from_rgb(0xE0, 0x6C, 0x75)
-                                                } else {
-                                                    MUTED
-                                                }),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                b.avg_accuracy
-                                                    .map(|v| format!("{v:.0}%"))
-                                                    .unwrap_or_else(|| "—".to_string()),
-                                            )
-                                            .small()
-                                            .monospace(),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                b.avg_complexity
-                                                    .map(|v| format!("{v:.0}"))
-                                                    .unwrap_or_else(|| "—".to_string()),
-                                            )
-                                            .small()
-                                            .monospace(),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Notable Clock Moments").small().strong());
-                        if rep.key_moments.is_empty() {
-                            ui.label(RichText::new("No notable clock moments recorded.").small().weak());
-                        } else {
-                            for m in &rep.key_moments {
-                                let cx = m
-                                    .complexity
-                                    .map(|v| format!(" · C={v:.0}"))
-                                    .unwrap_or_default();
-                                let wd = m
-                                    .win_drop_pct
-                                    .map(|v| format!(" · −{v:.0}% win"))
-                                    .unwrap_or_default();
-                                let line = format!(
-                                    "{} · {}  [{}]  {:.0}s (rem {:.0}s{cx}{wd})",
-                                    m.game_label,
-                                    m.move_label,
-                                    m.tag_label,
-                                    m.move_time_secs,
-                                    m.remaining_secs
-                                );
-                                if ui
-                                    .selectable_label(false, RichText::new(line).small().monospace())
-                                    .on_hover_text(format!("{}\nClick to inspect position", m.note))
-                                    .clicked()
-                                {
-                                    open_moment =
-                                        Some((m.game_label.clone(), m.node, m.fen.clone()));
-                                }
-                            }
-                        }
-                    });
-            });
+                });
+            }
+        });
 
         self.clock_analysis_open = open;
         if cancel_engine {
@@ -20888,7 +21534,7 @@ impl App {
             self.rebuild_clock_analysis_quick_report();
         }
         if run_engine {
-            self.start_clock_analysis_engine_run();
+            self.start_clock_analysis_engine_run(ctx);
         }
         if save_report
             && let Some(rep) = &self.clock_analysis_report
@@ -20944,6 +21590,8 @@ impl App {
                 scratch.nodes[0].pos = pos;
                 self.open_game_preview_at(scratch, g_lbl, 0);
             }
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
@@ -23956,16 +24604,116 @@ impl App {
                     }
                 });
 
-                if ui
-                    .button("Settings")
-                    .on_hover_text("Workspace, databases, My Games sync, engines, and review settings")
-                    .clicked()
-                {
-                    self.open_settings_window();
-                }
+                ui.menu_button("Settings", |ui| {
+                    for tab in SettingsTab::ALL {
+                        if ui.button(format!("{}…", tab.label())).clicked() {
+                            self.open_settings_window();
+                            self.settings_tab = tab;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let mut prefs_changed = false;
+                    let mut reload_pieces = false;
+                    ui.menu_button("Board theme", |ui| {
+                        for theme in settings::BoardTheme::ALL {
+                            if ui
+                                .radio_value(&mut self.board_theme, theme, theme.label())
+                                .changed()
+                            {
+                                self.settings_board_theme = theme;
+                                if theme != settings::BoardTheme::Custom {
+                                    let (light, dark) = theme.default_colors();
+                                    self.board_light_rgb = light;
+                                    self.board_dark_rgb = dark;
+                                    self.settings_board_light_rgb = light;
+                                    self.settings_board_dark_rgb = dark;
+                                }
+                                prefs_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Piece set", |ui| {
+                        for ps in settings::PieceSetChoice::ALL {
+                            if ui
+                                .radio_value(&mut self.piece_set, ps, ps.label())
+                                .changed()
+                            {
+                                self.settings_piece_set = ps;
+                                reload_pieces = true;
+                                prefs_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Review preset", |ui| {
+                        for p in settings::ReviewPreset::ALL {
+                            if ui
+                                .radio_value(&mut self.review_preset, p, p.label())
+                                .on_hover_text(p.tooltip())
+                                .changed()
+                            {
+                                prefs_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Touch / 2-in-1 UI", |ui| {
+                        for mode in TouchMode::ALL {
+                            if ui
+                                .radio_value(&mut self.touch_mode, mode, mode.label())
+                                .changed()
+                            {
+                                self.settings_touch_mode = mode;
+                                prefs_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    if reload_pieces {
+                        let ctx = ui.ctx().clone();
+                        self.reload_piece_textures(&ctx);
+                    }
+                    if prefs_changed {
+                        self.save_display_prefs();
+                    }
+                    ui.separator();
+                    if ui.button("Export all settings…").clicked() {
+                        let default_path = documents_path().join("brett_settings.json");
+                        self.spawn_file_dialog(FileDialogTarget::ExportSettings, move || {
+                            save_file_dialog(
+                                "Export All Settings",
+                                Some(&default_path),
+                                &[("JSON settings bundle", &["json"])],
+                            )
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Import all settings…").clicked() {
+                        self.spawn_file_dialog(FileDialogTarget::ImportSettings, || {
+                            open_file_dlg_single_filter(
+                                "Import Settings Bundle",
+                                None,
+                                "JSON settings bundle",
+                                &["json"],
+                            )
+                        });
+                        ui.close();
+                    }
+                });
 
                 ui.menu_button("Help", |ui| {
-                    if ui.button("About").clicked() {
+                    if ui.button("FAQ & Guide…").clicked() {
+                        self.show_faq = true;
+                        ui.close();
+                    }
+                    if ui.button("Local Analysis Cache Info…").clicked() {
+                        self.show_cache_info = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("About Brett").clicked() {
                         self.show_about = true;
                         ui.close();
                     }
@@ -24227,7 +24975,15 @@ impl App {
         ui.add_space(2.0);
 
         let shelf_len = self.shelf_entries.len();
+        let hide_my_games_in_shelf =
+            self.my_games_config.sidebar_mode != my_games::MyGamesSidebarMode::Hidden;
+        let my_games_idx = self.my_games_shelf_index();
+        let mut visible_shelf_rows = 0usize;
         for idx in 0..shelf_len {
+            if hide_my_games_in_shelf && Some(idx) == my_games_idx {
+                continue;
+            }
+            visible_shelf_rows += 1;
             let active = idx == self.active_db_index;
             let dirty = self.shelf_entry_dirty(idx);
             let read_only = self.shelf_entry_read_only(idx);
@@ -24481,6 +25237,14 @@ impl App {
             });
         }
 
+        if visible_shelf_rows == 0 {
+            ui.label(
+                RichText::new("No other open databases")
+                    .small()
+                    .color(MUTED),
+            );
+        }
+
         if save_db_as {
             self.save_database_as_now(false);
         }
@@ -24731,22 +25495,106 @@ impl App {
         let active_is_my_games = open_idx == Some(self.active_db_index);
         let counts = open_idx.map(|idx| self.my_games_shelf_counts(idx));
         let all_row_selected = active_is_my_games && self.my_games_filter.is_empty();
+        let my_games_dirty = open_idx.is_some_and(|idx| self.shelf_entry_dirty(idx));
 
         let total_label = counts
             .as_ref()
             .map(|c| format!("All My Games ({})", compact_count(c.total as u64)))
             .unwrap_or_else(|| "Open My Games".to_string());
+        let mut mg_save_now = false;
+        let mut mg_save_as = false;
+        let mut mg_open_pending = false;
+        let mut mg_discard = false;
+        let mut mg_set_ref: Option<String> = None;
+        let mut mg_close_idx: Option<usize> = None;
         let all_resp = ui
-            .selectable_label(
-                all_row_selected,
-                RichText::new(total_label).small().strong(),
-            )
-            .on_hover_text(
-                "Show every game in My Games (click to open or clear subsection filters)",
-            );
+            .horizontal(|ui| {
+                if my_games_dirty {
+                    let dot_resp = ui
+                        .add(
+                            egui::Label::new(RichText::new("●").small().color(GOLD))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text("Unsaved changes in My Games — click to inspect");
+                    if dot_resp.clicked() {
+                        mg_open_pending = true;
+                    }
+                }
+                ui.selectable_label(
+                    all_row_selected,
+                    RichText::new(total_label).small().strong(),
+                )
+                .on_hover_text(
+                    "Show every game in My Games (click to open or clear subsection filters)",
+                )
+            })
+            .inner;
+        if let Some(mg_idx) = open_idx {
+            let can_save_mg = mg_idx == self.active_db_index && self.can_save_database();
+            let mg_path_opt = self.shelf_entry_path(mg_idx);
+            all_resp.context_menu(|ui| {
+                if my_games_dirty {
+                    if can_save_mg && ui.button("Save database (commit now)").clicked() {
+                        mg_save_now = true;
+                        ui.close();
+                    }
+                    if ui.button("Show pending changes…").clicked() {
+                        mg_open_pending = true;
+                        ui.close();
+                    }
+                    if mg_idx == self.active_db_index
+                        && ui
+                            .button(
+                                RichText::new("Discard all unsaved changes…")
+                                    .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                            )
+                            .clicked()
+                    {
+                        mg_discard = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if can_save_mg && ui.button("Save database as…").clicked() {
+                    mg_save_as = true;
+                    ui.close();
+                }
+                if let Some(path) = &mg_path_opt
+                    && ui.button("★ Set as Reference Database").clicked()
+                {
+                    mg_set_ref = Some(path.display().to_string());
+                    ui.close();
+                }
+                if ui.button("Close My Games").clicked() {
+                    mg_close_idx = Some(mg_idx);
+                    ui.close();
+                }
+            });
+        }
         if all_resp.clicked() {
             self.my_games_filter.clear();
             self.open_or_switch_my_games();
+        }
+        if mg_open_pending && let Some(mg_idx) = open_idx {
+            if mg_idx != self.active_db_index {
+                self.switch_shelf_database(mg_idx);
+            }
+            self.pending_changes_dialog_open = true;
+        }
+        if mg_save_now {
+            self.save_database_now(false);
+        }
+        if mg_save_as {
+            self.save_database_as_now(false);
+        }
+        if mg_discard {
+            self.discard_all_database_edits();
+        }
+        if let Some(path) = mg_set_ref {
+            self.set_reference_path_or_book(path);
+        }
+        if let Some(mg_idx) = mg_close_idx {
+            self.request_close_shelf_database(mg_idx);
         }
         if let Some(payload) = all_resp.dnd_release_payload::<GameRowDrag>() {
             let games = self.resolve_dragged_games(&payload);
@@ -26145,7 +26993,7 @@ impl App {
         });
         let mut scan_older_clocks: Option<usize> = None;
         if need_clock_scan {
-            let max_scan = 400usize;
+            let max_scan = 2_000usize;
             let (summary, has_more) =
                 self.compute_player_clock_summary(&player, &game_indices, max_scan);
             self.player_clock_summary = Some(ClockSummaryCache {
@@ -26159,6 +27007,35 @@ impl App {
             });
         }
         let mut open_clock_analysis = false;
+        let book_ready = self
+            .player_book
+            .as_ref()
+            .is_some_and(|b| b.player_key() == player.key);
+        let book_indexing = self.player_book_rx.is_some()
+            && self.player_book_job.as_deref() == Some(player.key.as_str());
+        let book_failed = !book_ready
+            && !book_indexing
+            && self.player_book_status.to_ascii_lowercase().contains("fail");
+        let prep_sq_state = if book_ready {
+            PrepSquareState::Ready
+        } else if book_indexing {
+            PrepSquareState::Indexing
+        } else if book_failed {
+            PrepSquareState::Failed
+        } else {
+            PrepSquareState::Idle
+        };
+        let prep_status_suffix = if self.player_book_status.trim().is_empty() {
+            String::new()
+        } else if book_ready {
+            format!("\n✓ {}", self.player_book_status)
+        } else if book_indexing {
+            format!("\n⏳ {}", self.player_book_status)
+        } else if book_failed {
+            format!("\n⚠ {}", self.player_book_status)
+        } else {
+            format!("\n{}", self.player_book_status)
+        };
 
         egui::Frame::new()
             .fill(SURFACE)
@@ -26266,7 +27143,7 @@ impl App {
                             .on_hover_text(if is_tracked {
                                 "Tracking live games for this player — click to untrack"
                             } else {
-                                "Track this player for live game notifications (Lichess > Chess.com)"
+                                "Track this player for live game notifications"
                             })
                             .clicked()
                         {
@@ -26292,10 +27169,11 @@ impl App {
                 });
                 ui.add_space(4.0);
 
-                // Main body: Left 64x64 portrait/silhouette, Right player details
+                // Main body: Left 64x64 portrait/silhouette + compact action row, Right player details
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_min_width(70.0);
+                        ui.set_min_width(64.0);
+                        ui.set_max_width(68.0);
                         let photo_size = 64.0;
                         let (photo_rect, photo_resp) =
                             ui.allocate_exact_size(vec2(photo_size, photo_size), Sense::click());
@@ -26334,16 +27212,16 @@ impl App {
                                 open_photo = true;
                             }
                         }
-                        ui.add_space(3.0);
-                        ui.label(RichText::new("Prepare").small().strong().color(MUTED));
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             let natural = natural_player_name(&player.name);
                             if paint_prepare_color_square(
                                 ui,
-                                Color32::from_rgb(0xE8, 0xEC, 0xF2),
+                                true,
+                                prep_sq_state,
                                 &format!(
-                                    "You play White — prepare against {natural}'s Black games"
+                                    "You play White — prepare against {natural}'s Black games{prep_status_suffix}"
                                 ),
                             )
                             .clicked()
@@ -26352,219 +27230,23 @@ impl App {
                             }
                             if paint_prepare_color_square(
                                 ui,
-                                Color32::from_rgb(0x0B, 0x0D, 0x11),
+                                false,
+                                prep_sq_state,
                                 &format!(
-                                    "You play Black — prepare against {natural}'s White games"
+                                    "You play Black — prepare against {natural}'s White games{prep_status_suffix}"
                                 ),
                             )
                             .clicked()
                             {
                                 color_action = Some(Color::White);
                             }
-                        });
-                    });
-
-                    ui.vertical(|ui| {
-                        // Line 1: Title pill + Name + Crown, right-aligned birth year badge
-                        let header_title = self
-                            .display_title(&player)
-                            .map(|title| (title, self.title_tooltip(&player.key, title)));
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if let Some((lifespan, tooltip)) =
-                                    format_player_lifespan(player.birth_year, player.death_year)
-                                {
-                                    egui::Frame::new()
-                                        .fill(SURFACE)
-                                        .corner_radius(4.0)
-                                        .stroke(Stroke::new(1.0, BORDER))
-                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(lifespan)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(MUTED),
-                                            )
-                                            .on_hover_text(tooltip);
-                                        });
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    if let Some((title, tip)) = header_title {
-                                        ui.label(
-                                            RichText::new(title.short())
-                                                .small()
-                                                .strong()
-                                                .color(Color32::from_rgb(0x14, 0x17, 0x1C))
-                                                .background_color(GOLD),
-                                        )
-                                        .on_hover_text(tip);
-                                    }
-                                    let detected_online_src = self.detect_player_online_source(&player);
-                                    if let Some(src) = detected_online_src {
-                                        self.request_online_identity(src, &player.name);
-                                    }
-                                    let header_display_name =
-                                        self.display_name_with_online_identity(&player.name, detected_online_src);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(header_display_name).size(15.5).strong(),
-                                        )
-                                        .truncate(),
-                                    );
-                                    if let Some(champion) = champion {
-                                        ui.label(RichText::new("👑").size(16.0).color(GOLD))
-                                            .on_hover_text(champion.tooltip());
-                                    }
-                                });
-                            });
-                        });
-
-                        // Line 2: prominent rating + rapid/blitz/peak with vector icons
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let primary_elo = player.display_elo();
-                            let elo_display = primary_elo
-                                .map(|elo| elo.to_string())
-                                .unwrap_or_else(|| "—".to_string());
-                            ui.label(RichText::new(elo_display).monospace().strong())
-                                .on_hover_text("Current Elo");
-                            if let Some(rapid) = player.fide_rapid {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    paint_rapid_clock_icon(ui);
-                                    ui.label(
-                                        RichText::new(format!("{rapid}")).monospace().small().weak(),
-                                    );
-                                })
-                                .response
-                                .on_hover_text("FIDE Rapid rating");
-                            }
-                            if let Some(blitz) = player.fide_blitz {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    paint_blitz_bolt_icon(ui);
-                                    ui.label(
-                                        RichText::new(format!("{blitz}")).monospace().small().weak(),
-                                    );
-                                })
-                                .response
-                                .on_hover_text("FIDE Blitz rating");
-                            }
-                            let db_peak = (player.elo_max > 0).then_some(player.elo_max);
-                            let peak = player
-                                .peak_elo
-                                .map(u32::from)
-                                .or(db_peak)
-                                .map(|p| p.max(primary_elo.map(u32::from).unwrap_or(0)));
-                            if let Some(peak) = peak {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    paint_peak_crown_icon(ui);
-                                    ui.label(
-                                        RichText::new(format!("{peak}")).monospace().small().weak(),
-                                    );
-                                })
-                                .response
-                                .on_hover_text("Peak rating");
-                            }
-                        });
-
-                        // Line 2b: federation line — every known country, current first.
-                        // Wikidata supplies `wiki_countries` (§12); until then the
-                        // single database federation is shown.
-                        if !country_flags.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for (index, code) in country_flags.iter().enumerate() {
-                                    if index > 0 {
-                                        ui.add_space(3.0);
-                                    }
-                                    let (rect, response) =
-                                        ui.allocate_exact_size(flags::PROFILE_SIZE, Sense::hover());
-                                    let painter = ui.painter_at(rect);
-                                    if code == "GER"
-                                        && country_periods.iter().any(|period| {
-                                            period.code == *code
-                                                && period.context.as_deref() == Some("Nazi Germany")
-                                        })
-                                    {
-                                        flags::paint_german_war_ensign(&painter, rect);
-                                    } else if let Some(country) = country::normalize(code) {
-                                        flags::paint_flag(&painter, country, rect);
-                                    }
-                                    response.on_hover_text(country_period_tooltip(
-                                        code,
-                                        &country_periods,
-                                    ));
-                                }
-                            });
-                        }
-
-                        // Line 3: Games / Score icons (with hover descriptions) and color-coded W / D / L counts
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                paint_games_icon(ui);
-                                ui.label(
-                                    RichText::new(compact_count(player.games() as u64))
-                                        .monospace()
-                                        .small()
-                                        .weak(),
-                                );
-                            })
-                            .response
-                            .on_hover_text(format!(
-                                "{} overall in database",
-                                games_label(player.games() as usize)
-                            ));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                paint_score_icon(ui);
-                                ui.label(
-                                    RichText::new(format!("{:.0}%", player.score() * 100.0))
-                                        .monospace()
-                                        .small()
-                                        .weak(),
-                                );
-                            })
-                            .response
-                            .on_hover_text(format!(
-                                "Overall score: {:.1}% (wins + ½ draws)",
-                                player.score() * 100.0
-                            ));
-                            ui.label(RichText::new("·").small().weak());
-                            player_wdl_labels(
-                                ui,
-                                player.wins(),
-                                player.draws(),
-                                player.losses(),
-                                true,
-                            );
-                        });
-
-                        // Line 4: Full-width horizontal stacked W/D/L bar + compact status icons
-                        record_bar(ui, player.wins(), player.draws(), player.losses());
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let book_ready = self
-                                .player_book
-                                .as_ref()
-                                .is_some_and(|b| b.player_key() == player.key);
-                            let book_indexing = self.player_book_rx.is_some()
-                                && self.player_book_job.as_deref() == Some(player.key.as_str());
-                            let book_failed = !book_ready
-                                && !book_indexing
-                                && self.player_book_status.to_ascii_lowercase().contains("fail");
-                            paint_prediction_ready_badge(
-                                ui,
-                                book_ready,
-                                book_indexing,
-                                book_failed,
-                                &self.player_book_status,
-                            );
                             if let Some(clk_cache) = &self.player_clock_summary {
+                                let (div_rect, _) =
+                                    ui.allocate_exact_size(vec2(1.0, 12.0), Sense::hover());
+                                ui.painter_at(div_rect).line_segment(
+                                    [div_rect.center_top(), div_rect.center_bottom()],
+                                    Stroke::new(1.0, BORDER),
+                                );
                                 let available = clk_cache.summary.is_some();
                                 let low_sample = clk_cache
                                     .summary
@@ -26579,7 +27261,7 @@ impl App {
                                         (40, clk.pct_at_move_40),
                                     ] {
                                         if let Some(p) = pct {
-                                            parts.push(format!("m{mv} {p:.0}%"));
+                                            parts.push(format!("Move {mv}: {p:.0}%"));
                                         }
                                     }
                                     let mut t = format!(
@@ -26595,7 +27277,8 @@ impl App {
                                     ));
                                     if let Some((exit_mv, avg_dt)) = clk.prep_exit_move {
                                         t.push_str(&format!(
-                                            "\nTheory exit: ~m{exit_mv} ({avg_dt:.0}s think)"
+                                            "\nTheory exit: ~Move {exit_mv} ({})",
+                                            crate::clock_analysis::format_spent_duration(avg_dt)
                                         ));
                                     }
                                     if low_sample {
@@ -26651,6 +27334,249 @@ impl App {
                                 }
                             }
                         });
+                    });
+
+                    ui.vertical(|ui| {
+                        // Line 1: Title pill + Name + Crown + Federation flag(s), right-aligned birth year badge
+                        let header_title = self
+                            .display_title(&player)
+                            .map(|title| (title, self.title_tooltip(&player.key, title)));
+                        let detected_online_src = self.detect_player_online_source(&player);
+                        if let Some(src) = detected_online_src {
+                            self.request_online_identity(src, &player.name);
+                        }
+                        let header_display_name =
+                            self.display_name_with_online_identity(&player.name, detected_online_src);
+                        let lifespan_opt =
+                            format_player_lifespan(player.birth_year, player.death_year);
+                        let est_name_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                header_display_name.clone(),
+                                FontId::proportional(15.5),
+                                ui.visuals().strong_text_color(),
+                            )
+                            .size()
+                            .x
+                            + 4.0;
+                        let (visible_flags, show_lifespan) = profile_line1_flag_budget(
+                            ui.available_width(),
+                            est_name_w,
+                            header_title.is_some(),
+                            champion.is_some(),
+                            lifespan_opt.is_some(),
+                            country_flags.len(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if show_lifespan && let Some((lifespan, tooltip)) = lifespan_opt {
+                                    egui::Frame::new()
+                                        .fill(SURFACE)
+                                        .corner_radius(4.0)
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(lifespan)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(MUTED),
+                                            )
+                                            .on_hover_text(tooltip);
+                                        });
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let reserved_tail = (if champion.is_some() { 22.0 } else { 0.0 })
+                                        + visible_flags as f32
+                                            * (flags::PROFILE_SIZE.x + 4.0)
+                                        + if country_flags.len() > visible_flags {
+                                            26.0
+                                        } else {
+                                            0.0
+                                        };
+                                    if let Some((title, tip)) = header_title {
+                                        ui.label(
+                                            RichText::new(title.short())
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(0x14, 0x17, 0x1C))
+                                                .background_color(GOLD),
+                                        )
+                                        .on_hover_text(tip);
+                                    }
+                                    let name_max_w = (ui.available_width() - reserved_tail).max(40.0);
+                                    let name_w = name_max_w.min(est_name_w);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(name_w, 20.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(name_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&header_display_name)
+                                                        .size(15.5)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&header_display_name);
+                                        },
+                                    );
+                                    if let Some(champion) = champion {
+                                        ui.label(RichText::new("👑").size(16.0).color(GOLD))
+                                            .on_hover_text(champion.tooltip());
+                                    }
+                                    for (index, code) in
+                                        country_flags.iter().take(visible_flags).enumerate()
+                                    {
+                                        if index > 0 {
+                                            ui.add_space(2.0);
+                                        }
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            flags::PROFILE_SIZE,
+                                            Sense::hover(),
+                                        );
+                                        let painter = ui.painter_at(rect);
+                                        if code == "GER"
+                                            && country_periods.iter().any(|period| {
+                                                period.code == *code
+                                                    && period.context.as_deref()
+                                                        == Some("Nazi Germany")
+                                            })
+                                        {
+                                            flags::paint_german_war_ensign(&painter, rect);
+                                        } else if let Some(country) = country::normalize(code) {
+                                            flags::paint_flag(&painter, country, rect);
+                                        }
+                                        response.on_hover_text(country_period_tooltip(
+                                            code,
+                                            &country_periods,
+                                        ));
+                                    }
+                                    if country_flags.len() > visible_flags {
+                                        let hidden_count = country_flags.len() - visible_flags;
+                                        let all_tip = country_flags
+                                            .iter()
+                                            .map(|c| country_period_tooltip(c, &country_periods))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ui.label(
+                                            RichText::new(format!("+{hidden_count}"))
+                                                .small()
+                                                .monospace()
+                                                .color(MUTED),
+                                        )
+                                        .on_hover_text(all_tip);
+                                    }
+                                });
+                            });
+                        });
+
+                        // Line 2: prominent rating + rapid/blitz/peak with vector icons
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let primary_elo = player.display_elo();
+                            let elo_display = primary_elo
+                                .map(|elo| elo.to_string())
+                                .unwrap_or_else(|| "—".to_string());
+                            ui.label(RichText::new(elo_display).monospace().strong())
+                                .on_hover_text("Current Elo");
+                            if let Some(rapid) = player.fide_rapid {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    paint_rapid_clock_icon(ui);
+                                    ui.label(
+                                        RichText::new(format!("{rapid}")).monospace().small().weak(),
+                                    );
+                                })
+                                .response
+                                .on_hover_text("FIDE Rapid rating");
+                            }
+                            if let Some(blitz) = player.fide_blitz {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    paint_blitz_bolt_icon(ui);
+                                    ui.label(
+                                        RichText::new(format!("{blitz}")).monospace().small().weak(),
+                                    );
+                                })
+                                .response
+                                .on_hover_text("FIDE Blitz rating");
+                            }
+                            let db_peak = (player.elo_max > 0)
+                                .then_some((player.elo_max, player.elo_max_date, true));
+                            let wiki_peak = player
+                                .peak_elo
+                                .map(|p| (u32::from(p), player.peak_elo_date, false));
+                            let prim_peak =
+                                primary_elo.map(|p| (u32::from(p), 0u32, false));
+                            let peak_info = wiki_peak.or(db_peak).map(|(p, d, from_db)| {
+                                if let Some((ep, _, _)) = prim_peak
+                                    && ep > p
+                                {
+                                    (ep, 0, false)
+                                } else {
+                                    (p, d, from_db)
+                                }
+                            });
+                            if let Some((peak, peak_date, from_db)) = peak_info {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    paint_peak_crown_icon(ui);
+                                    ui.label(
+                                        RichText::new(format!("{peak}")).monospace().small().weak(),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(format_peak_rating_tooltip(peak, peak_date, from_db));
+                            }
+                        });
+
+                        // Line 3: Games / Score icons (with hover descriptions) and color-coded W / D / L counts
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                paint_games_icon(ui);
+                                ui.label(
+                                    RichText::new(compact_count(player.games() as u64))
+                                        .monospace()
+                                        .small()
+                                        .weak(),
+                                );
+                            })
+                            .response
+                            .on_hover_text(format!(
+                                "{} overall in database",
+                                games_label(player.games() as usize)
+                            ));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                paint_score_icon(ui);
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", player.score() * 100.0))
+                                        .monospace()
+                                        .small()
+                                        .weak(),
+                                );
+                            })
+                            .response
+                            .on_hover_text(format!(
+                                "Overall score: {:.1}% (wins + ½ draws)",
+                                player.score() * 100.0
+                            ));
+                            ui.label(RichText::new("·").small().weak());
+                            player_wdl_labels(
+                                ui,
+                                player.wins(),
+                                player.draws(),
+                                player.losses(),
+                                true,
+                            );
+                        });
+
+                        // Line 4: Full-width horizontal stacked W/D/L bar
+                        record_bar(ui, player.wins(), player.draws(), player.losses());
                     });
                 });
             });
@@ -27438,12 +28364,21 @@ impl App {
                                             );
                                         });
                                     }
-                                    let db_peak = (player.elo_max > 0).then_some(player.elo_max);
-                                    let peak =
-                                        player.peak_elo.map(u32::from).or(db_peak).map(|p| {
-                                            p.max(primary_elo.map(u32::from).unwrap_or(0))
-                                        });
-                                    if let Some(peak) = peak {
+                                    let db_peak = (player.elo_max > 0)
+                                        .then_some((player.elo_max, player.elo_max_date, true));
+                                    let wiki_peak = player
+                                        .peak_elo
+                                        .map(|p| (u32::from(p), player.peak_elo_date, false));
+                                    let peak_info = wiki_peak.or(db_peak).map(|(p, d, from_db)| {
+                                        if let Some(ep) = primary_elo.map(u32::from)
+                                            && ep > p
+                                        {
+                                            (ep, 0, false)
+                                        } else {
+                                            (p, d, from_db)
+                                        }
+                                    });
+                                    if let Some((peak, peak_date, from_db)) = peak_info {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
                                             paint_peak_crown_icon(ui);
@@ -27453,7 +28388,11 @@ impl App {
                                                     .small()
                                                     .weak(),
                                             );
-                                        });
+                                        })
+                                        .response
+                                        .on_hover_text(format_peak_rating_tooltip(
+                                            peak, peak_date, from_db,
+                                        ));
                                     }
                                     for country in &countries {
                                         flags::flag(ui, *country, flags::LIST_SIZE);
@@ -37263,7 +38202,7 @@ impl App {
             .on_hover_text("Automatically attach to rematches between the same players on Lichess or Chess.com");
             if ui
                 .checkbox(&mut self.live_watchlist.desktop_notifications, "🔔 Alerts")
-                .on_hover_text("Desktop alerts for watched rounds (≤10m before start) and tracked live players (Lichess > Chess.com)")
+                .on_hover_text("Desktop alerts for watched rounds (≤10m before start) and tracked live players")
                 .changed()
             {
                 let _ = crate::live::save_live_watchlist(&self.live_watchlist);
@@ -37880,7 +38819,7 @@ impl App {
             let left_w = if hide_sidebar {
                 0.0
             } else {
-                (split_w * 0.38).clamp(230.0, 380.0)
+                (split_w * 0.42).clamp(280.0, 440.0)
             };
             let right_w = if hide_sidebar {
                 split_w
@@ -38000,37 +38939,170 @@ impl App {
                                                     )
                                                 })
                                                 .flatten();
-                                        let base_label = if b.round_name.is_empty() {
-                                            format!("{badge}{}", b.tour_name)
+                                        let base_round = b.round_name.trim();
+                                        let state_word = if b.ongoing {
+                                            "Ongoing"
+                                        } else if b.finished || b.is_past {
+                                            "Finished"
                                         } else {
-                                            format!("{badge}{} · {}", b.tour_name, b.round_name)
+                                            "Upcoming"
                                         };
-                                        let label = match &expected_compact {
-                                            Some(compact) => format!("{base_label} · {compact}"),
-                                            None => base_label,
+                                        let sub_line = {
+                                            let mut parts: Vec<String> = Vec::new();
+                                            if !base_round.is_empty() {
+                                                parts.push(base_round.to_string());
+                                            }
+                                            if let Some(ref compact) = expected_compact {
+                                                parts.push(compact.clone());
+                                            } else {
+                                                parts.push(state_word.to_string());
+                                            }
+                                            parts.join(" · ")
                                         };
-                                        let resp = ui
-                                            .horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                let txt_w = if let Some(tex) = logo_tex {
-                                                    paint_tournament_logo(ui, tex, vec2(26.0, 16.0));
-                                                    (row_w - 31.0).max(120.0)
-                                                } else {
-                                                    row_w
-                                                };
-                                                left_aligned_selectable_row(
-                                                    ui,
-                                                    active,
-                                                    txt_w,
-                                                    24.0,
-                                                    RichText::new(label).small(),
-                                                )
-                                            })
-                                            .inner
-                                            .on_hover_ui(|ui| {
-                                            ui.set_max_width(340.0);
+                                        let meta_line = {
+                                            let mut parts: Vec<String> = Vec::new();
+                                            if let Some(loc) =
+                                                b.location.as_deref().filter(|s| !s.is_empty())
+                                            {
+                                                parts.push(loc.to_string());
+                                            }
+                                            if let Some(tc) = b
+                                                .time_control
+                                                .as_deref()
+                                                .or(b.fide_tc.as_deref())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                let tc_disp =
+                                                    crate::live::format_time_control_display(
+                                                        tc, true,
+                                                    );
+                                                if !tc_disp.is_empty() {
+                                                    parts.push(tc_disp);
+                                                }
+                                            }
+                                            parts.join(" · ")
+                                        };
+                                        let title_color = if active {
+                                            TEXT
+                                        } else if b.ongoing {
+                                            Color32::from_rgb(0xEC, 0xEF, 0xF4)
+                                        } else {
+                                            Color32::from_rgb(0xD4, 0xDA, 0xE3)
+                                        };
+                                        let sub_color = if b.ongoing {
+                                            Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                                        } else if b.finished || b.is_past {
+                                            MUTED
+                                        } else {
+                                            GOLD
+                                        };
+                                        let row_h = 62.0;
+                                        let (row_rect, resp) = ui.allocate_exact_size(
+                                            vec2(row_w, row_h),
+                                            Sense::click(),
+                                        );
+                                        let p = ui.painter_at(row_rect);
+                                        let fill = if active {
+                                            Color32::from_rgba_unmultiplied(0x4C, 0x9A, 0xFF, 44)
+                                        } else if resp.hovered() {
+                                            SURFACE_ALT
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if fill != Color32::TRANSPARENT {
+                                            p.rect_filled(row_rect, 4.0, fill);
+                                        }
+                                        if active {
+                                            p.rect_filled(
+                                                Rect::from_min_max(
+                                                    row_rect.left_top(),
+                                                    pos2(row_rect.left() + 3.0, row_rect.bottom()),
+                                                ),
+                                                2.0,
+                                                Color32::from_rgb(0x4C, 0x9A, 0xFF),
+                                            );
+                                        }
+                                        p.line_segment(
+                                            [
+                                                pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                                                pos2(row_rect.right() - 4.0, row_rect.bottom()),
+                                            ],
+                                            Stroke::new(1.0, BORDER),
+                                        );
+                                        let text_left = if let Some(tex) = logo_tex {
+                                            let logo_max = vec2(84.0, 50.0);
+                                            let raw = tex.size_vec2();
+                                            let (dw, dh) = if raw.x > 0.0 && raw.y > 0.0 {
+                                                let s = (logo_max.x / raw.x).min(logo_max.y / raw.y);
+                                                ((raw.x * s).max(1.0), (raw.y * s).max(1.0))
+                                            } else {
+                                                (logo_max.x, logo_max.y)
+                                            };
+                                            let slot = Rect::from_min_size(
+                                                pos2(row_rect.left() + 6.0, row_rect.center().y - logo_max.y * 0.5),
+                                                logo_max,
+                                            );
+                                            let draw_r = Rect::from_center_size(slot.center(), vec2(dw, dh));
+                                            p.rect_filled(draw_r, 3.0, Color32::from_rgb(0x1C, 0x20, 0x28));
+                                            p.image(
+                                                tex.id(),
+                                                draw_r,
+                                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                            p.rect_stroke(draw_r, 3.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                                            slot.right() + 9.0
+                                        } else {
+                                            row_rect.left() + 8.0
+                                        };
+                                        let txt_max_w = (row_rect.right() - text_left - 6.0).max(80.0);
+                                        let mut ty = row_rect.top() + if meta_line.is_empty() { 13.0 } else { 7.0 };
+                                        let mut t_job = LayoutJob::single_section(
+                                            format!("{badge}{}", b.tour_name),
+                                            TextFormat {
+                                                font_id: FontId::proportional(13.0),
+                                                color: title_color,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        t_job.wrap.max_width = txt_max_w;
+                                        t_job.wrap.max_rows = 1;
+                                        let tg = p.layout_job(t_job);
+                                        p.galley(pos2(text_left, ty), tg, title_color);
+                                        ty += 17.5;
+
+                                        let mut s_job = LayoutJob::single_section(
+                                            sub_line,
+                                            TextFormat {
+                                                font_id: FontId::proportional(11.5),
+                                                color: sub_color,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        s_job.wrap.max_width = txt_max_w;
+                                        s_job.wrap.max_rows = 1;
+                                        let sg = p.layout_job(s_job);
+                                        p.galley(pos2(text_left, ty), sg, sub_color);
+                                        ty += 15.5;
+
+                                        if !meta_line.is_empty() {
+                                            let mut m_job = LayoutJob::single_section(
+                                                meta_line,
+                                                TextFormat {
+                                                    font_id: FontId::proportional(10.5),
+                                                    color: MUTED,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            m_job.wrap.max_width = txt_max_w;
+                                            m_job.wrap.max_rows = 1;
+                                            let mg = p.layout_job(m_job);
+                                            p.galley(pos2(text_left, ty), mg, MUTED);
+                                        }
+                                        let resp = resp.on_hover_ui(|ui| {
+                                            ui.set_max_width(360.0);
                                             if let Some(tex) = logo_tex {
-                                                paint_tournament_logo(ui, tex, vec2(160.0, 72.0));
+                                                paint_tournament_logo(ui, tex, vec2(220.0, 110.0));
                                                 ui.add_space(4.0);
                                             }
                                             ui.label(RichText::new(&b.tour_name).strong());
@@ -38155,10 +39227,10 @@ impl App {
                                 .and_then(|u| self.live_avatar_cache.get(u));
                             if let Some(tex) = tour_logo_tex {
                                 ui.horizontal(|ui| {
-                                    paint_tournament_logo(ui, tex, vec2(44.0, 26.0));
-                                    ui.label(RichText::new(&tour_name).strong());
+                                    paint_tournament_logo(ui, tex, vec2(88.0, 52.0));
+                                    ui.label(RichText::new(&tour_name).size(15.0).strong());
                                 });
-                                rounds_used_h += 30.0;
+                                rounds_used_h += 56.0;
                             }
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -42869,6 +43941,14 @@ impl App {
             .default_width(700.0)
             .max_height(max_h)
             .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Fast MultiPV-1 scan across multiple games to compute ACPL, count inaccuracies/mistakes/blunders, and extract blunder drills into My Drills (lighter than full Game Review).",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Target: {}", self.account_finder_player_name))
@@ -44694,6 +45774,9 @@ impl App {
                                                                 != fam
                                                         {
                                                             self.pos_search_structure_family = fam;
+                                                            self.pos_search_query.set_structure(
+                                                                fam.presets().first().copied(),
+                                                            );
                                                             self.pos_search_selected_plan = 0;
                                                             self.pos_search_hover_plan = None;
                                                             self.pos_search_plan_paused = false;
@@ -44913,20 +45996,13 @@ impl App {
                                                         if self.pos_search_query.max_ply < 140 {
                                                             self.pos_search_query.max_ply = 140;
                                                         }
-                                                        let plans =
-                                                            crate::structure_plans::plans_for_family(
-                                                                self.pos_search_structure_family,
-                                                            );
-                                                        if let Some(p_idx) = plans.iter().position(
-                                                            |p| p.search_preset == Some(preset),
-                                                        ) {
-                                                            self.pos_search_selected_plan = p_idx;
-                                                            self.pos_search_plan_paused = false;
-                                                            self.pos_search_plan_manual_step = None;
-                                                            self.pos_search_plan_anim_start =
-                                                                Some(Instant::now());
-                                                        }
                                                     }
+                                                    self.pos_search_selected_plan = 0;
+                                                    self.pos_search_hover_plan = None;
+                                                    self.pos_search_plan_paused = false;
+                                                    self.pos_search_plan_manual_step = None;
+                                                    self.pos_search_plan_anim_start =
+                                                        Some(Instant::now());
                                                 }
                                             }
                                             if let Some(active) = self.pos_search_query.structure {
@@ -45016,9 +46092,16 @@ impl App {
                                         });
                                         ui.separator();
 
-                                        // Fixed-stability Strategic Plans split
-                                        let plans = crate::structure_plans::plans_for_family(
+                                        // Fixed-stability Strategic Plans split (substructure drives plans)
+                                        let active_struct_filter = self
+                                            .pos_search_query
+                                            .structure
+                                            .filter(|p| {
+                                                p.family() == self.pos_search_structure_family
+                                            });
+                                        let plans = crate::structure_plans::plans_for_selection(
                                             self.pos_search_structure_family,
+                                            active_struct_filter,
                                         );
                                         if !plans.is_empty() {
                                             if self.pos_search_selected_plan >= plans.len() {
@@ -45069,7 +46152,9 @@ impl App {
                                                                 .strong()
                                                                 .color(GOLD),
                                                             );
-                                                            for (p_idx, plan) in side_plans {
+                                                            for (local_i, (p_idx, plan)) in
+                                                                side_plans.into_iter().enumerate()
+                                                            {
                                                                 let is_active =
                                                                     self.pos_search_selected_plan
                                                                         == p_idx;
@@ -45082,7 +46167,7 @@ impl App {
                                                                         21.0,
                                                                         RichText::new(format!(
                                                                             "Plan {}: {}",
-                                                                            plan.plan_number,
+                                                                            local_i + 1,
                                                                             plan.title
                                                                         ))
                                                                         .small(),
@@ -45108,22 +46193,6 @@ impl App {
                                                                         None;
                                                                     self.pos_search_plan_anim_start =
                                                                         Some(Instant::now());
-                                                                    if let Some(preset) =
-                                                                        plan.search_preset
-                                                                    {
-                                                                        self.pos_search_query
-                                                                            .set_structure(Some(
-                                                                                preset,
-                                                                            ));
-                                                                        if self
-                                                                            .pos_search_query
-                                                                            .min_ply
-                                                                            == 0
-                                                                        {
-                                                                            self.pos_search_query
-                                                                                .min_ply = 8;
-                                                                        }
-                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -45136,6 +46205,11 @@ impl App {
                                                     .min(plans.len() - 1);
                                                 let active_plan = plans[display_idx];
                                                 let rcol_w = cols[1].available_width().max(208.0);
+                                                let local_num = plans
+                                                    .iter()
+                                                    .take(display_idx + 1)
+                                                    .filter(|p| p.side == active_plan.side)
+                                                    .count();
                                                 let full_title = format!(
                                                     "{} Plan {}: {}",
                                                     if active_plan.side == Color::White {
@@ -45143,7 +46217,7 @@ impl App {
                                                     } else {
                                                         "Black"
                                                     },
-                                                    active_plan.plan_number,
+                                                    local_num,
                                                     active_plan.title
                                                 );
 
@@ -45272,11 +46346,32 @@ impl App {
                                                     },
                                                 );
 
-                                                // 4. Fixed 92px scrollable summary slot
+                                                // 3b. Fixed 16px game citation (no "Model: " prefix)
+                                                cols[1].allocate_ui_with_layout(
+                                                    vec2(rcol_w, 16.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        if !active_plan.game_label.is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(
+                                                                        active_plan.game_label,
+                                                                    )
+                                                                    .small()
+                                                                    .weak(),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(active_plan.game_label);
+                                                        }
+                                                    },
+                                                );
+
+                                                // 4. Fixed 74px scrollable summary slot
                                                 egui::ScrollArea::vertical()
                                                     .id_salt("plan-summary-scroll")
-                                                    .min_scrolled_height(92.0)
-                                                    .max_height(92.0)
+                                                    .min_scrolled_height(74.0)
+                                                    .max_height(74.0)
                                                     .auto_shrink([false, false])
                                                     .show(&mut cols[1], |ui| {
                                                         ui.label(
@@ -49577,22 +50672,61 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("Brett v{}", env!("CARGO_PKG_VERSION"))).strong());
+                ui.set_max_width(480.0);
+                ui.label(
+                    RichText::new(format!("Brett v{}", env!("CARGO_PKG_VERSION")))
+                        .size(16.0)
+                        .strong(),
+                );
                 ui.label("A native chess preparation workspace and database suite.");
                 ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Copyright © 2026 Markus Hinterreiter and the Brett contributors.")
+                        .small(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Created by Markus Hinterreiter, with contributions from the open-source community.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to("GitHub Repository", "https://github.com/Lakis01/Brett");
+                    ui.label("·");
+                    ui.hyperlink_to(
+                        "Contributors",
+                        "https://github.com/Lakis01/Brett/graphs/contributors",
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Code license: MIT · Optional ICCF Correspondence DB: Non-Commercial / No-Resale.",
+                    )
+                    .small(),
+                );
+                ui.separator();
                 ui.label("Piece set: cburnett by Colin M. L. Burnett, CC BY-SA 3.0.");
                 ui.label("Rules and SAN: cozy-chess. PGN: Brett's own streaming parser.");
                 ui.label(
                     "SCID, classic CBH, and 2CBH readers: independent native implementations.",
                 );
                 ui.label(
-                    "Player photos: optional Scid Player_photos pack derived from \
+                    "Player photos: optional local pack derived from \
                      scid/PlayerData/Player_photos.zip; not part of Brett's MIT source \
-                     and not redistributed with Brett.",
+                     and not distributed until copyright/redistribution terms are resolved.",
                 );
                 ui.label("Chess symbols: DejaVu Sans, Bitstream Vera / public-domain licence.");
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    if ui
+                        .button("FAQ & Guide…")
+                        .on_hover_text("Open setup instructions, technical notes, and FAQ")
+                        .clicked()
+                    {
+                        self.show_faq = true;
+                    }
                     if ui
                         .button("Copy system info")
                         .on_hover_text("Copy Brett version & OS info for bug reports")
@@ -49620,6 +50754,165 @@ impl App {
                     }
                 });
             });
+    }
+
+    fn faq_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_faq {
+            return;
+        }
+        const TOPICS: [&str; 8] = [
+            "Lichess API Token",
+            "Correspondence DB (ICCF)",
+            "Player Photos & Screenshots",
+            "Preparation Predictor",
+            "Cloud Engine & Merging",
+            "Local Engine Cache",
+            "Design & Judgement Calls",
+            "Shortcuts & Tips",
+        ];
+        let mut open = self.show_faq;
+        egui::Window::new("Brett — FAQ & Guide")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([780.0, 560.0])
+            .min_size([560.0, 380.0])
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(195.0);
+                        for (idx, title) in TOPICS.iter().enumerate() {
+                            if ui
+                                .selectable_label(self.faq_topic == idx, *title)
+                                .clicked()
+                            {
+                                self.faq_topic = idx;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("faq-body", self.faq_topic))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
+                            match self.faq_topic {
+                                0 => {
+                                    ui.heading("How to create a Lichess API token");
+                                    ui.label("Takes about one minute and unlocks the full Lichess & Both opening explorers in Tree, faster account imports, and higher-limit Lichess Cloud Eval lookups.");
+                                    ui.add_space(6.0);
+                                    ui.label("1. Sign in to your account on lichess.org.");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("2. Open");
+                                        ui.hyperlink_to(
+                                            "lichess.org/account/oauth/token/create",
+                                            "https://lichess.org/account/oauth/token/create",
+                                        );
+                                    });
+                                    ui.label("3. Enter a short description such as \"Brett\".");
+                                    ui.label("4. Leave ALL permission scopes unchecked / off (Brett only needs a read-only personal token with no scopes).");
+                                    ui.label("5. Click Submit / Create and copy the generated lip_... token immediately — Lichess shows it only once.");
+                                    ui.label("6. Connect it to Brett using either option:");
+                                    ui.label("   • Settings → Review & API → Lichess API: paste the token and click Save (stored locally in ~/.config/brett/references.json).");
+                                    ui.label("   • Or export BRETT_LICHESS_TOKEN=\"lip_...\" before launching Brett (overrides the saved config file).");
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("Note: Masters explorer, chessdb.cn, and public Lichess Cloud Eval work without a token, though the full Lichess explorer requires one.").small().weak());
+                                }
+                                1 => {
+                                    ui.heading("Integrating the ICCF Correspondence Database");
+                                    ui.label("The optional ICCF Correspondence Reference Base (~88,000 games from 2021+, both players rated 2350+) provides a high-trust engine-backed practical reference in the Engine tab alongside Lichess Cloud Eval and chessdb.cn.");
+                                    ui.add_space(6.0);
+                                    ui.label("How to install:");
+                                    ui.label("• Easiest: Brett offers a one-click download (~25 MB, including precompiled .brettpos index) on first launch, unpacking to ~/.local/share/brett/databases/iccf/.");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("• Manual download (Git CLI or ZIP):");
+                                        ui.hyperlink_to(
+                                            "github.com/Lakis01/brett-correspondence_reference_base",
+                                            "https://github.com/Lakis01/brett-correspondence_reference_base",
+                                        );
+                                    });
+                                    ui.label("• Auto-detected default paths:");
+                                    ui.label("   - ~/.local/share/brett/databases/iccf/Correspondence_2350.si4");
+                                    ui.label("   - databases/iccf/Correspondence_2350.si4 (next to source/binary)");
+                                    ui.label("   - ~/Downloads/Brett Resources/Correspondence Database/Correspondence_2350.si4");
+                                    ui.label("   - Any path set in BRETT_CORRESPONDENCE (overrides defaults)");
+                                    ui.label("• You can toggle or pick a custom path under Settings → Review & API → Correspondence database.");
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("License notice: The optional ICCF database is NOT covered by Brett's MIT code license. It is provided courtesy of the ICCF for personal use only and may not be sold or re-sold (see ICCF_NOTICE.md).").small().color(GOLD));
+                                }
+                                2 => {
+                                    ui.heading("Why do screenshots show player photos?");
+                                    ui.label("The developer's screenshots display player portraits loaded from an optional local BPF1/WebP pack derived from Scid's Player_photos.zip (Players.spf).");
+                                    ui.add_space(6.0);
+                                    ui.label("Because that upstream archive has no explicit redistribution license, Brett does NOT commit, bundle, or distribute any player photo database in the repository, installers, AppImages, or GitHub Releases until the copyright and privacy situation is clearly resolved.");
+                                    ui.add_space(6.0);
+                                    ui.label("• Everything in Brett works cleanly without a photo pack (clean silhouette fallback in player profiles).");
+                                    ui.label("• You can assign your own custom local WebP portraits directly inside any player profile (stored under ~/.config/brett/portraits/).");
+                                    ui.label("• See docs/PHOTOS.md in the repository for technical details on the local BPF1 format and redistribution status.");
+                                }
+                                3 => {
+                                    ui.heading("How opponent preparation prediction works");
+                                    ui.label("Brett uses a transparent, inspectable hierarchical empirical-Bayes Dirichlet model rather than a raw frequency counter or black-box neural net.");
+                                    ui.add_space(6.0);
+                                    ui.label("• Transpositions: Positions are keyed by Zobrist hash so different move orders share evidence.");
+                                    ui.label("• Multi-source deduplication: Local OTB games, ChessABC, Lichess, and Chess.com histories are merged and deduplicated before modeling.");
+                                    ui.label("• Reference prior: Uses your configured reference database (filtered to ±200 Elo around the opponent's rating) with capped strength B = 3 + min(√n, 12), so huge corpora never drown out an opponent's real repertoire.");
+                                    ui.label("• Temporal decay: Older games decay with an 18-month half-life (w = 0.5^(age / 547.5 days)), blended with a 24-month recent window.");
+                                    ui.label("• Why 2/2 games ≠ 100%: Legal moves never seen yet keep a small residual Dirichlet mass (0.75 pseudo-games) plus ~90% credible intervals, keeping small samples honestly uncertain.");
+                                    ui.label("• \"Off your public record\": Flags positions that none of your own configured public games have reached yet.");
+                                }
+                                4 => {
+                                    ui.heading("How chessdb.cn & Lichess Cloud Eval are combined");
+                                    ui.label("In the Cloud Engine table, Brett merges up to four sources into ONE unified row per candidate move (instead of separate cluttered tables):");
+                                    ui.add_space(6.0);
+                                    ui.label("• chessdb.cn (broad tree of candidate evaluations, normalized from side-to-move to White POV).");
+                                    ui.label("• Lichess Cloud Eval (deep Stockfish cloud lines, multiPv=5, White POV).");
+                                    ui.label("• Local cached Stockfish / Generic evaluations from analysis.db.");
+                                    ui.label("• Local cached Leela Chess Zero (lc0) evaluations (kept in their own column, rescaled to Stockfish-equivalent centipawns for sorting).");
+                                    ui.add_space(6.0);
+                                    ui.label("Merge & display rules:");
+                                    ui.label("• Deeper variations always stack on top.");
+                                    ui.label("• Rows are sorted by composite score for the side to move.");
+                                    ui.label("• When engine-backed lines (Lichess/local) exist, trailing chessdb-only candidates fold away cleanly behind a toggle.");
+                                    ui.label("• When a position only has chessdb.cn data, Brett keeps the top move plus up to 4 playable alternatives within 6% win chance (≤150 cp) and folds inferior lines.");
+                                    ui.label("• Evaluation bar priority picks the highest search depth (ties go Local → Lichess Cloud → chessdb.cn → PGN [%eval]).");
+                                }
+                                5 => {
+                                    ui.heading("How local engine caching (analysis.db) decides what to keep");
+                                    ui.label("Local engine evaluations persist in a SQLite database (WAL mode). Each analyzed position + PV uses roughly ~180 bytes (100,000 positions ≈ 18 MB). Caching is ON by default for board analysis, Game Review, and Clock Usage Analysis.");
+                                    ui.add_space(6.0);
+                                    ui.label("What gets saved & replaced:");
+                                    ui.label("• Debounced writes: Early depths commit periodically (~10 s); deep analyses (depth ≥ 20) commit immediately.");
+                                    ui.label("• MultiPV caching: Game Review & Clock Usage Analysis save PV1, PV2, and PV3 lines into analysis.db so future runs seed instantly.");
+                                    ui.label("• Same engine name: Higher or equal search depth replaces the older row.");
+                                    ui.label("• Different Stockfish versions: Brett parses release versions and dev dates (YYYYMMDD) to estimate a continuous baseline Elo, adds depth/seldepth/node strength, and supersedes an existing entry only when the incoming quality score beats it by more than +15 Elo.");
+                                    ui.label("• Coexistence: Stockfish, Leela (lc0), and Generic engines are partitioned separately so they never overwrite one another.");
+                                    ui.label("• Portable backups: Export (VACUUM INTO) or import cache snapshots anytime in Settings → Engines.");
+                                }
+                                6 => {
+                                    ui.heading("Key design & judgement calls");
+                                    ui.label("• Batch Engine Sweep vs Game Review: Batch Engine Sweep is a fast MultiPV-1 scan across many games to compute ACPL, count ?! / ? / ??, and extract blunder drills into My Drills. Full Game Review runs MultiPV-3 with book skipping, Brilliant/Great heuristics, position complexity, move explanations, and phase/clock breakdowns.");
+                                    ui.label("• Clock Usage Analysis: Opens in its own OS window. Quick mode scans up to 2,000 games instantly with zero engine cost. Move 1 think/arrival latency is discounted across the whole game so graphs genuinely start at 0 / 100%. Temporal decay (default 2y half-life) prevents youth/decade-old games from skewing current pacing, showing Kish effective sample size (N_eff). Past Move 40, sudden-death and move-40-bonus classical games are tracked separately so endgame clock habits are never lost.");
+                                    ui.label("• Color-coded game categories: Player names use configurable font colors (Settings → Appearance) instead of noisy text pills.");
+                                    ui.label("• Zero-commit hover preview: Hovering games previews moves with ←/→/Home/End without modifying your active game until you click.");
+                                    ui.label("• Data safety: Source databases are never mutated unexpectedly; 2CBH saves annotations/reviews losslessly to .brettann sidecars until native .2cba write support is complete.");
+                                    ui.label("• Pure-Rust MIT stack: Built on cozy-chess and native PGN/SCID/CBH/2CBH parsers with zero GPL runtime dependencies.");
+                                }
+                                _ => {
+                                    ui.heading("Shortcuts, Tips & Troubleshooting");
+                                    ui.label("• Ctrl+K: Open Command Palette for quick actions.");
+                                    ui.label("• ← / → / Home / End: Step moves (works during hover preview too).");
+                                    ui.label("• F: Flip the board (locked to your color while preparing).");
+                                    ui.label("• A: Toggle the compact Annotations panel.");
+                                    ui.label("• Wayland drag-and-drop: winit 0.30 does not yet support OS file drops onto native Wayland windows. Use File → Open database… (or Board → Set up position… → From image…), or run with WAYLAND_DISPLAY=\"\" to use XWayland.");
+                                    ui.label("• Print PDF: Brett writes Typst source + crisp SVG diagrams (including move arrows and clock drops) and compiles to PDF automatically when Typst is installed.");
+                                    ui.label("• Migrate setups: Use Settings → Export all settings… / Import all settings… to move your config across machines.");
+                                }
+                            }
+                        });
+                });
+            });
+        self.show_faq = open;
     }
 
     fn cache_info_dialog(&mut self, ctx: &egui::Context) {
@@ -51808,7 +53101,7 @@ impl App {
                                         ui.set_width((left_w - 18.0).max(180.0));
                                         ui.horizontal(|ui| {
                                             if let Some(tex) = logo_tex {
-                                                paint_tournament_logo(ui, tex, vec2(42.0, 26.0));
+                                                paint_tournament_logo(ui, tex, vec2(80.0, 48.0));
                                             }
                                             ui.vertical(|ui| {
                                                 ui.label(
@@ -52193,6 +53486,14 @@ impl App {
             .resizable(true)
             .default_size(vec2(680.0, 440.0))
             .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Fast MultiPV-1 scan across multiple games to compute ACPL, count inaccuracies/mistakes/blunders, and extract blunder drills into My Drills (lighter than full Game Review).",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Scope:");
                     ui.radio_value(
@@ -53204,6 +54505,7 @@ impl eframe::App for App {
         });
 
         self.about(&ctx);
+        self.faq_dialog(&ctx);
         self.cache_info_dialog(&ctx);
         self.clear_cache_confirm_dialog(&ctx);
         self.crosstable_window(&ctx);
@@ -53637,14 +54939,14 @@ fn player_strip(
         let (pill_text, fg, bg, border) = if st.at_tip {
             if st.sync_paused {
                 (
-                    format!("⏸ PAUSED · m{}", st.cur_move),
+                    format!("⏸ PAUSED · Move {}", st.cur_move),
                     Color32::from_rgb(0xE5, 0xC0, 0x7B),
                     Color32::from_rgb(0x28, 0x22, 0x18),
                     Color32::from_rgb(0xD9, 0xA2, 0x45),
                 )
             } else {
                 (
-                    format!("● LIVE · m{}", st.cur_move),
+                    format!("● LIVE · Move {}", st.cur_move),
                     Color32::from_rgb(0x7E, 0xD3, 0x8A),
                     Color32::from_rgb(0x1B, 0x27, 0x1E),
                     Color32::from_rgb(0x4E, 0xB8, 0x6B),
@@ -53652,7 +54954,7 @@ fn player_strip(
             }
         } else {
             (
-                format!("m{}/{} · ↩ Live", st.cur_move, st.tip_move),
+                format!("Move {}/{} · ↩ Live", st.cur_move, st.tip_move),
                 Color32::from_rgb(0xF0, 0xC6, 0x6F),
                 Color32::from_rgb(0x2C, 0x23, 0x16),
                 Color32::from_rgb(0xE5, 0xC0, 0x7B),
@@ -58023,42 +59325,84 @@ fn youtube_icon_button(ui: &mut Ui, url: &str) -> bool {
     }
 }
 
-fn paint_prediction_ready_badge(
-    ui: &mut Ui,
-    ready: bool,
-    indexing: bool,
-    failed: bool,
-    tooltip: &str,
-) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter_at(rect);
-        let c = rect.center();
-        if ready {
-            p.circle_filled(c, 7.2, Color32::from_rgb(0x1E, 0x33, 0x25));
-            p.circle_stroke(c, 7.2, Stroke::new(1.1, Color32::from_rgb(0x52, 0xB7, 0x6A)));
-            let st = Stroke::new(1.6, Color32::from_rgb(0x7E, 0xD3, 0x8A));
-            p.line_segment([pos2(c.x - 3.0, c.y + 0.3), pos2(c.x - 0.8, c.y + 2.6)], st);
-            p.line_segment([pos2(c.x - 0.8, c.y + 2.6), pos2(c.x + 3.3, c.y - 2.4)], st);
-        } else if indexing {
-            p.circle_filled(c, 7.2, Color32::from_rgb(0x2E, 0x28, 0x1A));
-            p.circle_stroke(c, 7.2, Stroke::new(1.1, GOLD));
-            p.circle_filled(c, 2.3, GOLD);
-        } else if failed {
-            p.circle_filled(c, 7.2, Color32::from_rgb(0x36, 0x1D, 0x20));
-            p.circle_stroke(c, 7.2, Stroke::new(1.1, Color32::from_rgb(0xE0, 0x6C, 0x75)));
-            p.line_segment(
-                [pos2(c.x, c.y - 3.0), pos2(c.x, c.y + 0.8)],
-                Stroke::new(1.5, Color32::from_rgb(0xE0, 0x6C, 0x75)),
-            );
-            p.circle_filled(pos2(c.x, c.y + 3.0), 0.9, Color32::from_rgb(0xE0, 0x6C, 0x75));
-        } else {
-            p.circle_filled(c, 7.2, Color32::from_rgb(0x1E, 0x22, 0x2A));
-            p.circle_stroke(c, 7.2, Stroke::new(1.0, BORDER));
-            p.circle_filled(c, 1.8, MUTED);
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepSquareState {
+    Ready,
+    Indexing,
+    Idle,
+    Failed,
+}
+
+fn profile_line1_flag_budget(
+    avail_width: f32,
+    name_width_est: f32,
+    has_title: bool,
+    has_crown: bool,
+    has_lifespan: bool,
+    total_flags: usize,
+) -> (usize, bool) {
+    let title_w = if has_title { 28.0 } else { 0.0 };
+    let crown_w = if has_crown { 22.0 } else { 0.0 };
+    let life_w = if has_lifespan { 52.0 } else { 0.0 };
+    let flag_slot = flags::PROFILE_SIZE.x + 4.0;
+    let plus_pill_w = 24.0;
+    let min_name_w = 110.0_f32.min(name_width_est.max(48.0));
+
+    let base_no_life = title_w + crown_w + min_name_w + if total_flags > 0 { flag_slot } else { 0.0 };
+    let show_lifespan = has_lifespan && (base_no_life + life_w <= avail_width);
+    if total_flags == 0 {
+        return (0, show_lifespan);
     }
-    resp.on_hover_text(tooltip);
+
+    let eff_name = name_width_est.max(min_name_w);
+    let fixed = title_w + crown_w + if show_lifespan { life_w } else { 0.0 };
+    let space_for_flags = (avail_width - fixed - eff_name).max(flag_slot);
+    if total_flags as f32 * flag_slot <= space_for_flags {
+        (total_flags, show_lifespan)
+    } else {
+        let fit = ((space_for_flags - plus_pill_w) / flag_slot).floor() as isize;
+        let visible = fit.clamp(1, (total_flags - 1) as isize) as usize;
+        (visible, show_lifespan)
+    }
+}
+
+fn format_peak_rating_tooltip(peak: u32, date_ymd: u32, from_db: bool) -> String {
+    if date_ymd == 0 {
+        return if from_db {
+            format!("Peak rating: {peak} (in database)")
+        } else {
+            format!("Peak rating: {peak}")
+        };
+    }
+    let year = date_ymd / 10_000;
+    let month = (date_ymd / 100) % 100;
+    let month_name = match month {
+        1 => Some("Jan"),
+        2 => Some("Feb"),
+        3 => Some("Mar"),
+        4 => Some("Apr"),
+        5 => Some("May"),
+        6 => Some("Jun"),
+        7 => Some("Jul"),
+        8 => Some("Aug"),
+        9 => Some("Sep"),
+        10 => Some("Oct"),
+        11 => Some("Nov"),
+        12 => Some("Dec"),
+        _ => None,
+    };
+    let when = match (year, month_name) {
+        (y, Some(m)) if y > 0 => format!("{m} {y}"),
+        (y, None) if y > 0 => format!("{y}"),
+        _ => String::new(),
+    };
+    if when.is_empty() {
+        format!("Peak rating: {peak}")
+    } else if from_db {
+        format!("Peak rating: {peak} (achieved {when} in database)")
+    } else {
+        format!("Peak rating: {peak} (achieved {when})")
+    }
 }
 
 fn clock_analysis_icon_button(
@@ -58224,17 +59568,67 @@ fn paint_player_silhouette(painter: &egui::Painter, rect: Rect) {
     );
 }
 
-fn paint_prepare_color_square(ui: &mut Ui, fill: Color32, tooltip: &str) -> egui::Response {
+fn paint_prepare_color_square(
+    ui: &mut Ui,
+    is_white: bool,
+    state: PrepSquareState,
+    tooltip: &str,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
     let painter = ui.painter_at(rect);
     let radius = CornerRadius::same(3);
+    let (fill, stroke_color) = match (is_white, state) {
+        (true, PrepSquareState::Ready) => (
+            Color32::from_rgb(0xE8, 0xEC, 0xF2),
+            if response.hovered() {
+                SELECT_ACCENT
+            } else {
+                Color32::from_rgb(0x8A, 0x93, 0xA3)
+            },
+        ),
+        (false, PrepSquareState::Ready) => (
+            Color32::from_rgb(0x0B, 0x0D, 0x11),
+            if response.hovered() {
+                SELECT_ACCENT
+            } else {
+                Color32::from_rgb(0x8A, 0x93, 0xA3)
+            },
+        ),
+        (true, PrepSquareState::Indexing) => (
+            Color32::from_rgb(0x7E, 0x84, 0x8E),
+            Color32::from_rgb(0xC9, 0x9D, 0x42),
+        ),
+        (false, PrepSquareState::Indexing) => (
+            Color32::from_rgb(0x23, 0x27, 0x30),
+            Color32::from_rgb(0xC9, 0x9D, 0x42),
+        ),
+        (true, PrepSquareState::Failed) => (
+            Color32::from_rgb(0x7A, 0x72, 0x78),
+            Color32::from_rgb(0xB8, 0x44, 0x4A),
+        ),
+        (false, PrepSquareState::Failed) => (
+            Color32::from_rgb(0x2A, 0x1E, 0x22),
+            Color32::from_rgb(0xB8, 0x44, 0x4A),
+        ),
+        (true, PrepSquareState::Idle) => (
+            Color32::from_rgb(0x7A, 0x82, 0x90),
+            Color32::from_rgb(0x4A, 0x52, 0x60),
+        ),
+        (false, PrepSquareState::Idle) => (
+            Color32::from_rgb(0x25, 0x2A, 0x33),
+            Color32::from_rgb(0x4A, 0x52, 0x60),
+        ),
+    };
     painter.rect_filled(rect, radius, fill);
-    // A light outline keeps the near-black "you play Black" square legible on
-    // the dark panel, while still framing the white square cleanly.
+    let stroke_w = if response.hovered() && state == PrepSquareState::Ready {
+        1.5
+    } else {
+        1.0
+    };
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0, Color32::from_rgb(0x8A, 0x93, 0xA3)),
+        Stroke::new(stroke_w, stroke_color),
         StrokeKind::Inside,
     );
     if response.hovered() {
@@ -63235,12 +64629,16 @@ mod tests {
             clock_analysis_open: false,
             clock_analysis_report: None,
             clock_analysis_level: crate::clock_analysis::ClockAnalysisLevel::Quick,
+            clock_analysis_decay: crate::clock_analysis::ClockDecayMode::HalfLife2Years,
+            clock_analysis_save_to_cache: true,
+            clock_analysis_eta_secs: None,
+            clock_analysis_cache_hits: 0,
             clock_analysis_subject_games: Vec::new(),
             clock_analysis_player_key: None,
             clock_analysis_player_name: String::new(),
             clock_analysis_player_aliases: Vec::new(),
             clock_analysis_game_indices: Vec::new(),
-            clock_analysis_scan_limit: 400,
+            clock_analysis_scan_limit: 2_000,
             clock_analysis_single_game_side: None,
             clock_analysis_running: false,
             clock_analysis_progress: (0, 0, 0, 0),
@@ -63300,6 +64698,8 @@ mod tests {
             classify_overwrite: false,
             classify_status: String::new(),
             show_about: false,
+            show_faq: false,
+            faq_topic: 0,
             show_cache_info: false,
             confirm_clear_analysis_cache: false,
             show_settings: false,
@@ -63426,6 +64826,7 @@ mod tests {
             birth_year: None,
             death_year: None,
             peak_elo: None,
+            peak_elo_date: 0,
             wiki_latest_elo: None,
             wiki_latest_elo_date: 0,
             fide_standard: None,
@@ -63436,6 +64837,7 @@ mod tests {
             elo_sum: 0,
             elo_count: 0,
             elo_max: 0,
+            elo_max_date: 0,
             latest_otb_elo: None,
             latest_otb_date: 0,
             opponent_elo_sum: 0,
@@ -63623,6 +65025,7 @@ mod tests {
             birth_year: None,
             death_year: None,
             peak_elo: None,
+            peak_elo_date: None,
             latest_elo: None,
             latest_elo_date: None,
             fide_standard: None,
@@ -67685,6 +69088,7 @@ mod tests {
             birth_year: None,
             death_year: None,
             peak_elo: None,
+            peak_elo_date: 0,
             wiki_latest_elo: None,
             wiki_latest_elo_date: 0,
             fide_standard: None,
@@ -67695,6 +69099,7 @@ mod tests {
             elo_sum: 0,
             elo_count: 0,
             elo_max: 2889,
+            elo_max_date: 0,
             latest_otb_elo: Some(2882),
             latest_otb_date: 20261108,
             opponent_elo_sum: 0,
@@ -69004,6 +70409,49 @@ mod tests {
                 .as_ref()
                 .is_some_and(|p| p.status == crate::puzzles::PuzzleStatus::Solving),
             "active puzzle should remain paused for resuming later"
+        );
+    }
+
+    #[test]
+    fn profile_line1_flag_budget_scales_gracefully_across_widths() {
+        // Wide sidebar shows all 4 flags + lifespan
+        assert_eq!(
+            profile_line1_flag_budget(380.0, 120.0, true, false, true, 4),
+            (4, true)
+        );
+        // Standard sidebar collapses excess historical flags into +N while keeping primary flag
+        let (vis_std, life_std) = profile_line1_flag_budget(250.0, 130.0, true, true, true, 4);
+        assert!((1..4).contains(&vis_std));
+        assert!(life_std);
+        // Very narrow sidebar drops lifespan to preserve player name + primary flag
+        assert_eq!(
+            profile_line1_flag_budget(175.0, 130.0, true, true, true, 3),
+            (1, false)
+        );
+        // Single flag always stays visible when flags exist
+        assert_eq!(
+            profile_line1_flag_budget(160.0, 140.0, true, false, true, 1),
+            (1, false)
+        );
+    }
+
+    #[test]
+    fn peak_rating_tooltip_includes_date_when_known() {
+        assert_eq!(
+            format_peak_rating_tooltip(2882, 20140500, false),
+            "Peak rating: 2882 (achieved May 2014)"
+        );
+        assert_eq!(
+            format_peak_rating_tooltip(2785, 20190000, true),
+            "Peak rating: 2785 (achieved 2019 in database)"
+        );
+        assert_eq!(
+            format_peak_rating_tooltip(2600, 0, true),
+            "Peak rating: 2600 (in database)"
+        );
+        assert_eq!(
+            format_peak_rating_tooltip(2600, 0, false),
+            "Peak rating: 2600"
         );
     }
 }

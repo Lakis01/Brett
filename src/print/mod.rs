@@ -24,6 +24,16 @@ pub fn render_board_svg(pos: &Chess) -> String {
     board::board_svg(pos)
 }
 
+/// Render a standalone SVG diagram with explicit orientation and optional move arrow (`from` → `to`).
+#[must_use]
+pub fn render_board_svg_with_arrow(
+    pos: &Chess,
+    orientation: Color,
+    arrow: Option<(crate::chess::Square, crate::chess::Square)>,
+) -> String {
+    board::board_svg_oriented_with_arrow(pos, orientation, arrow)
+}
+
 /// One diagram entry for a Prep Dossier, Tactical Worksheet, or Structure Handout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StudioDiagram {
@@ -81,13 +91,19 @@ pub fn build_structure_handout(
         } else {
             "Black"
         };
+        let subtitle = match (plan.animated_moves.is_empty(), plan.game_label.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("Moves: {}", plan.animated_moves.join(" ")),
+            (true, false) => plan.game_label.to_string(),
+            (false, false) => format!(
+                "{}  ·  Moves: {}",
+                plan.game_label,
+                plan.animated_moves.join(" ")
+            ),
+        };
         plans.push(StudioDiagram {
             title: format!("{side} Plan {}: {}", plan.plan_number, plan.title),
-            subtitle: if plan.animated_moves.is_empty() {
-                String::new()
-            } else {
-                format!("Moves: {}", plan.animated_moves.join(" "))
-            },
+            subtitle,
             solution: plan.summary.to_string(),
             svg: board::board_svg(&pos),
         });

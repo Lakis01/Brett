@@ -547,6 +547,7 @@ pub struct AcceleratedPlayer {
     pub draws: u32,
     pub losses: u32,
     pub elo_max: u32,
+    pub elo_max_date: u32,
     pub elo_sum: u64,
     pub elo_count: u32,
     pub latest_otb_elo: Option<u16>,
