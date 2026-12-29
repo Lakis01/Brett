@@ -3409,6 +3409,7 @@ pub struct App {
     prep_show_all_games: bool,
     /// Show the swapped-colour games instead of the facing-colour ones.
     prep_swapped_view: bool,
+    prep_smart_sort_by_games: bool,
     /// Start Preparation setup modal.
     prep_setup_open: bool,
     prep_setup_use_current: bool,
@@ -3656,6 +3657,16 @@ pub struct App {
             Result<Vec<crate::league_import::LichessBroadcastRound>, String>,
         )>,
     >,
+    live_tour_standings_cache:
+        HashMap<String, Result<crate::live::BroadcastStandingsData, String>>,
+    live_tour_standings_rx: Option<
+        mpsc::Receiver<(String, Result<crate::live::BroadcastStandingsData, String>)>,
+    >,
+    live_tour_standings_loading: Option<String>,
+    live_tour_standings_last_refresh: Option<Instant>,
+    live_watched_rounds_rx: Option<mpsc::Receiver<Vec<crate::live::BroadcastRoundActivity>>>,
+    live_watched_rounds_last_poll: Option<Instant>,
+    live_watched_rounds_cursor: usize,
     live_entries: Vec<crate::live::LiveGameEntry>,
     live_rx: Option<mpsc::Receiver<LiveMsg>>,
     live_stream_rx: Option<mpsc::Receiver<crate::live::LiveStreamUpdate>>,
@@ -4484,6 +4495,7 @@ impl App {
             prep_filter_facing_color: display_prefs.prep_filter_facing_color,
             prep_show_all_games: false,
             prep_swapped_view: false,
+            prep_smart_sort_by_games: false,
             prep_setup_open: false,
             prep_setup_use_current: true,
             prep_setup_use_reference: true,
@@ -4684,6 +4696,13 @@ impl App {
             live_auto_open_round_id: None,
             live_tour_rounds_cache: HashMap::new(),
             live_tour_rounds_rx: None,
+            live_tour_standings_cache: HashMap::new(),
+            live_tour_standings_rx: None,
+            live_tour_standings_loading: None,
+            live_tour_standings_last_refresh: None,
+            live_watched_rounds_rx: None,
+            live_watched_rounds_last_poll: None,
+            live_watched_rounds_cursor: 0,
             live_entries: Vec::new(),
             live_rx: None,
             live_stream_rx: None,
@@ -36458,6 +36477,10 @@ impl App {
                         );
                     }
                     let player_moves: Vec<_> = rows.iter().filter(|r| r.player_games > 0).collect();
+        let mut total_observed_games: u32 = player_moves.iter().map(|r| r.player_games).sum();
+        if total_observed_games == 0 {
+            total_observed_games = stats.map(|s| s.games).unwrap_or(0);
+        }
                     let inferred_moves: Vec<_> = rows
                         .iter()
                         .filter(|r| r.inferred && r.probability >= 0.08)
@@ -36473,7 +36496,45 @@ impl App {
                         );
                     } else if mode == crate::settings::PrepMode::Smart {
                         ui.add_space(4.0);
-                        // Explicit probability order: highest predicted likelihood first.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Sort:").small().weak());
+                            if ui
+                                .selectable_label(
+                                    !self.prep_smart_sort_by_games,
+                                    RichText::new("Predicted").small(),
+                                )
+                                .on_hover_text("Order moves by experimental model probability")
+                                .clicked()
+                            {
+                                self.prep_smart_sort_by_games = false;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.prep_smart_sort_by_games,
+                                    RichText::new("Games").small(),
+                                )
+                                .on_hover_text("Order moves strictly by raw observed game count")
+                                .clicked()
+                            {
+                                self.prep_smart_sort_by_games = true;
+                            }
+                            ui.label(RichText::new("·").small().weak());
+                            let conf_lbl = data.prediction.confidence_label();
+                            ui.label(
+                                RichText::new(format!("Confidence: {conf_lbl}"))
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.label(RichText::new("·").small().weak());
+                            ui.label(RichText::new("? How to read").small().color(GOLD))
+                                .on_hover_text(
+                                    "Games & Actual % = exact raw counts from this player's games (no model).\n\
+                                     Predicted % = experimental model weighting recent games (≤2y) and reference theory (hover % for 90% range).\n\
+                                     Opp Score = player's raw score % (+W =D -L on hover) with White/Draw/Black bar.\n\
+                                     Reference = reference database games & White/Draw/Black bar.",
+                                );
+                        });
                         // Moves looping back to an ancestor in the current line
                         // sort after genuine progress.
                         let is_loop = |mv: Move| {
@@ -36487,24 +36548,38 @@ impl App {
                                     .unwrap_or(false)
                         };
                         let mut smart_rows: Vec<_> = player_moves.iter().collect();
-                        smart_rows.sort_by(|a, b| {
-                            is_loop(a.mv)
-                                .cmp(&is_loop(b.mv))
-                                .then(
-                                    b.probability
-                                        .total_cmp(&a.probability)
-                                        .then(b.player_games.cmp(&a.player_games))
-                                        .then(a.san.cmp(&b.san)),
-                                )
-                        });
+                        if self.prep_smart_sort_by_games {
+                            smart_rows.sort_by(|a, b| {
+                                is_loop(a.mv)
+                                    .cmp(&is_loop(b.mv))
+                                    .then(b.player_games.cmp(&a.player_games))
+                                    .then(b.probability.total_cmp(&a.probability))
+                                    .then(a.san.cmp(&b.san))
+                            });
+                        } else {
+                            smart_rows.sort_by(|a, b| {
+                                is_loop(a.mv)
+                                    .cmp(&is_loop(b.mv))
+                                    .then(
+                                        b.probability
+                                            .total_cmp(&a.probability)
+                                            .then(b.player_games.cmp(&a.player_games))
+                                            .then(a.san.cmp(&b.san)),
+                                    )
+                            });
+                        }
+                        let conf_lbl = data.prediction.confidence_label();
                         ui.add_space(2.0);
                         egui::Grid::new("prep-smart-grid")
                             .num_columns(8)
                             .striped(true)
-                            .spacing([10.0, 4.0])
+                            .spacing([8.0, 4.0])
                             .show(ui, |ui| {
-                                for heading in PREP_SMART_COLUMNS {
-                                    ui.label(RichText::new(heading).strong().small());
+                                for (heading, tip) in
+                                    PREP_SMART_COLUMNS.iter().zip(PREP_SMART_COLUMN_TOOLTIPS.iter())
+                                {
+                                    ui.label(RichText::new(*heading).strong().small())
+                                        .on_hover_text(*tip);
                                 }
                                 ui.end_row();
 
@@ -36536,14 +36611,72 @@ impl App {
                                         clicked = Some(row.mv);
                                     }
 
-                                    let range_tooltip = format!(
-                                        "Predicted share: {:.0}% (likely range {:.0}%–{:.0}%)",
-                                        row.probability * 100.0,
-                                        row.probability_low * 100.0,
-                                        row.probability_high * 100.0
+                                    let actual_share = if total_observed_games > 0 {
+                                        row.player_games as f64 / total_observed_games as f64
+                                    } else {
+                                        0.0
+                                    };
+                                    let last_played_str = if row.last_date > 0 {
+                                        short_date(row.last_date)
+                                    } else {
+                                        "—".to_string()
+                                    };
+                                    let games_tooltip = format!(
+                                        "{} of {} observed games ({:.1}%)\nRecent (last 2 years): {}\nLast played: {}",
+                                        row.player_games,
+                                        total_observed_games,
+                                        actual_share * 100.0,
+                                        row.recent_games,
+                                        last_played_str
                                     );
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        ui.label(
+                                            RichText::new(row.player_games.to_string())
+                                                .monospace()
+                                                .strong(),
+                                        )
+                                        .on_hover_text(&games_tooltip);
+                                        if row.recent_games > 0 {
+                                            ui.label(
+                                                RichText::new(format!("{}r", row.recent_games))
+                                                    .small()
+                                                    .monospace()
+                                                    .weak(),
+                                            )
+                                            .on_hover_text(&games_tooltip);
+                                        }
+                                    });
+
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", actual_share * 100.0))
+                                            .monospace(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Raw observed share: {}/{} = {:.1}% (no model adjustment)",
+                                        row.player_games,
+                                        total_observed_games,
+                                        actual_share * 100.0
+                                    ));
+
+                                    let vs_field_line = row
+                                        .vs_field_pp
+                                        .map(|pp| format!("\nvs Reference field: {pp:+.0} pp"))
+                                        .unwrap_or_default();
+                                    let range_tooltip = format!(
+                                        "Model prediction: {:.0}% (90% range {:.0}%–{:.0}%)\nRaw observed share: {:.1}% ({}/{})\nRecent (≤2y): {} · Confidence: {}{}\nExperimental model blends recency weighting + reference prior.",
+                                        row.probability * 100.0,
+                                        row.probability_low * 100.0,
+                                        row.probability_high * 100.0,
+                                        actual_share * 100.0,
+                                        row.player_games,
+                                        total_observed_games,
+                                        row.recent_games,
+                                        conf_lbl,
+                                        vs_field_line
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         ui.label(
                                             RichText::new(format!(
                                                 "{:.0}%",
@@ -36560,50 +36693,99 @@ impl App {
                                             row.probability_low,
                                             row.probability_high,
                                             prob_color,
-                                            44.0,
+                                            40.0,
                                             10.0,
                                         )
                                         .on_hover_text(&range_tooltip);
                                     });
 
-                                    let games_text = if row.recent_games > 0 {
-                                        format!("{} ({})", row.player_games, row.recent_games)
+                                    let decided =
+                                        row.player_wins + row.player_draws + row.player_losses;
+                                    let opp_score_pct = if decided > 0 {
+                                        Some(
+                                            (row.player_wins as f32
+                                                + row.player_draws as f32 * 0.5)
+                                                / decided as f32
+                                                * 100.0,
+                                        )
                                     } else {
-                                        row.player_games.to_string()
+                                        None
                                     };
-                                    ui.label(games_text);
-
                                     let (opp_w, opp_b) = if facing == Color::White {
                                         (row.player_wins, row.player_losses)
                                     } else {
                                         (row.player_losses, row.player_wins)
                                     };
-                                    draw_wdl_bar(
-                                        ui,
-                                        opp_w,
-                                        row.player_draws,
-                                        opp_b,
-                                        60.0,
-                                        10.0,
-                                    );
-
-                                    if let Some(ref_stats) = ref_stats_map.get(&row.san) {
-                                        ui.label(ref_stats.0.to_string());
+                                    let opp_score_tip = if let Some(sp) = opp_score_pct {
+                                        format!(
+                                            "{}'s score: {:.1}% (+{} ={} -{} over {} decided games)",
+                                            prep.player_name,
+                                            sp,
+                                            row.player_wins,
+                                            row.player_draws,
+                                            row.player_losses,
+                                            decided
+                                        )
+                                    } else {
+                                        "No decided games for this move".to_string()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new(
+                                                opp_score_pct
+                                                    .map(|sp| format!("{sp:3.0}%"))
+                                                    .unwrap_or_else(|| "  —".to_string()),
+                                            )
+                                            .small()
+                                            .monospace(),
+                                        )
+                                        .on_hover_text(&opp_score_tip);
                                         draw_wdl_bar(
                                             ui,
-                                            ref_stats.1,
-                                            ref_stats.2,
-                                            ref_stats.3,
-                                            60.0,
+                                            opp_w,
+                                            row.player_draws,
+                                            opp_b,
+                                            52.0,
                                             10.0,
                                         );
+                                    });
+
+                                    if let Some(ref_stats) = ref_stats_map.get(&row.san) {
+                                        let ref_decided =
+                                            ref_stats.1 + ref_stats.2 + ref_stats.3;
+                                        let ref_w_score = if ref_decided > 0 {
+                                            (ref_stats.1 as f32 + ref_stats.2 as f32 * 0.5)
+                                                / ref_decided as f32
+                                                * 100.0
+                                        } else {
+                                            0.0
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                RichText::new(compact_count(u64::from(ref_stats.0)))
+                                                    .small()
+                                                    .monospace()
+                                                    .weak(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Reference database: {} games (White score {:.1}%)",
+                                                ref_stats.0, ref_w_score
+                                            ));
+                                            draw_wdl_bar(
+                                                ui,
+                                                ref_stats.1,
+                                                ref_stats.2,
+                                                ref_stats.3,
+                                                52.0,
+                                                10.0,
+                                            );
+                                        });
                                     } else {
-                                        ui.label(
-                                            row.vs_field_pp
-                                                .map(|pp| format!("{pp:+.0}pp"))
-                                                .unwrap_or_else(|| "—".to_string()),
+                                        ui.label(RichText::new("—").weak()).on_hover_text(
+                                            "Move not found in active reference source",
                                         );
-                                        ui.label("—");
                                     }
 
                                     let encoded_mv = position::encode_move(row.mv);
@@ -36631,69 +36813,116 @@ impl App {
                             ui.add_space(4.0);
                             egui::Frame::new()
                                 .fill(SURFACE)
-                                .corner_radius(8.0)
+                                .corner_radius(6.0)
                                 .stroke(Stroke::new(1.0, BORDER))
-                                .inner_margin(8.0)
+                                .inner_margin(6.0)
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "💡 Inferred from OTB Reference Theory (0 games by {})",
+                                            "💡 Unseen by {} here — Reference Theory Suggestions",
                                             prep.player_name
                                         ))
-                                        .strong()
-                                        .italics(),
+                                        .small()
+                                        .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "0 observed games by this player; estimated from reference database prior.",
+                                        )
+                                        .small()
+                                        .weak(),
                                     );
                                     egui::Grid::new("prep-inferred-grid")
-                                        .num_columns(3)
+                                        .num_columns(4)
                                         .striped(true)
-                                        .spacing([12.0, 4.0])
+                                        .spacing([10.0, 4.0])
                                         .show(ui, |ui| {
                                             ui.label(
                                                 RichText::new("Move").strong().small(),
                                             );
                                             ui.label(
                                                 RichText::new("Predicted").strong().small(),
+                                            )
+                                            .on_hover_text(
+                                                "Experimental model probability assigned from reference prior",
                                             );
                                             ui.label(
-                                                RichText::new("vs field").strong().small(),
+                                                RichText::new("Ref Games").strong().small(),
+                                            )
+                                            .on_hover_text("Raw game count in reference database");
+                                            ui.label(
+                                                RichText::new("Ref W/D/B").strong().small(),
                                             );
                                             ui.end_row();
                                             for row in &inferred_moves {
-                                                ui.horizontal(|ui| {
-                                                    let text = RichText::new(domain::figurine_san(
-                                                        &row.san,
-                                                    ))
-                                                    .monospace()
-                                                    .italics();
-                                                    let response = ui
-                                                        .selectable_label(false, text)
-                                                        .on_hover_text(if allow_play_on_live {
-                                                            "Hover to preview · click to play"
-                                                        } else {
-                                                            "Hover to preview mirrored reverse move"
-                                                        });
-                                                    if response.hovered() {
-                                                        hover_preview =
-                                                            preview_after_move(preview_pos, row.mv);
-                                                    }
-                                                    if allow_play_on_live && response.clicked() {
-                                                        clicked = Some(row.mv);
-                                                    }
-                                                    ui.label(
-                                                        RichText::new("[Inferred]")
-                                                            .small()
-                                                            .weak(),
-                                                    );
-                                                });
-                                                ui.label(format!(
-                                                    "{:.0}%",
-                                                    row.probability * 100.0
-                                                ));
+                                                let text = RichText::new(domain::figurine_san(
+                                                    &row.san,
+                                                ))
+                                                .monospace()
+                                                .italics();
+                                                let response = ui
+                                                    .selectable_label(false, text)
+                                                    .on_hover_text(if allow_play_on_live {
+                                                        "Hover to preview · click to play"
+                                                    } else {
+                                                        "Hover to preview mirrored reverse move"
+                                                    });
+                                                if response.hovered() {
+                                                    hover_preview =
+                                                        preview_after_move(preview_pos, row.mv);
+                                                }
+                                                if allow_play_on_live && response.clicked() {
+                                                    clicked = Some(row.mv);
+                                                }
                                                 ui.label(
-                                                    row.vs_field_pp
-                                                        .map(|pp| format!("{pp:+.0}pp"))
-                                                        .unwrap_or_else(|| "—".to_string()),
-                                                );
+                                                    RichText::new(format!(
+                                                        "{:.0}%",
+                                                        row.probability * 100.0
+                                                    ))
+                                                    .monospace(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Estimated likelihood {:.0}% (90% range {:.0}%–{:.0}%)",
+                                                    row.probability * 100.0,
+                                                    row.probability_low * 100.0,
+                                                    row.probability_high * 100.0
+                                                ));
+                                                if let Some(ref_stats) = ref_stats_map.get(&row.san)
+                                                {
+                                                    ui.label(
+                                                        RichText::new(compact_count(u64::from(
+                                                            ref_stats.0,
+                                                        )))
+                                                        .small()
+                                                        .monospace(),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} reference games",
+                                                        ref_stats.0
+                                                    ));
+                                                    draw_wdl_bar(
+                                                        ui,
+                                                        ref_stats.1,
+                                                        ref_stats.2,
+                                                        ref_stats.3,
+                                                        56.0,
+                                                        10.0,
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(if row.prior_games > 0 {
+                                                            compact_count(u64::from(
+                                                                row.prior_games,
+                                                            ))
+                                                        } else {
+                                                            "—".to_string()
+                                                        })
+                                                        .small()
+                                                        .monospace()
+                                                        .weak(),
+                                                    );
+                                                    ui.label(RichText::new("—").weak());
+                                                }
                                                 ui.end_row();
                                             }
                                         });
@@ -36702,37 +36931,46 @@ impl App {
                     } else {
                         ui.add_space(4.0);
                         egui::Grid::new("prep-player-moves-grid")
-                            .num_columns(6)
+                            .num_columns(7)
                             .striped(true)
-                            .spacing([12.0, 4.0])
+                            .spacing([10.0, 4.0])
                             .show(ui, |ui| {
-                                for heading in ["Move", "Games", "Score", "W/D/B", "Last Played", "Eval"] {
-                                    ui.label(RichText::new(heading).strong().small());
+                                for (heading, tip) in [
+                                    ("Move", "Candidate move played by the opponent"),
+                                    ("Games", "Raw observed game count"),
+                                    ("Share", "Raw observed frequency (Games / Total)"),
+                                    ("Score", "Opponent's raw point score % (+W =D -L on hover)"),
+                                    ("W/D/B", "White / Draw / Black game distribution"),
+                                    ("Last Played", "Most recent game date and count played in last 2 years"),
+                                    ("Eval", "Cached / book / engine evaluation"),
+                                ] {
+                                    ui.label(RichText::new(heading).strong().small())
+                                        .on_hover_text(tip);
                                 }
                                 ui.end_row();
 
-                                let mut classic_rows: Vec<_> = player_moves.iter().collect();
-                                classic_rows.sort_by_key(|row| {
-                                    allow_play_on_live
-                                        && pos
-                                            .clone()
-                                            .play(row.mv)
-                                            .map(|after| {
-                                                ancestor_keys
-                                                    .contains(&position::position_key(&after))
-                                            })
-                                            .unwrap_or(false)
+                                let mut classic_rows: Vec<(&PrepPredictionRow, bool)> = player_moves
+                                    .iter()
+                                    .map(|row| {
+                                        let loops = allow_play_on_live
+                                            && pos
+                                                .clone()
+                                                .play(row.mv)
+                                                .map(|after| {
+                                                    ancestor_keys
+                                                        .contains(&position::position_key(&after))
+                                                })
+                                                .unwrap_or(false);
+                                        (*row, loops)
+                                    })
+                                    .collect();
+                                classic_rows.sort_by(|(a, a_loop), (b, b_loop)| {
+                                    a_loop
+                                        .cmp(b_loop)
+                                        .then(b.player_games.cmp(&a.player_games))
+                                        .then(a.san.cmp(&b.san))
                                 });
-                                for row in &classic_rows {
-                                    let loops = allow_play_on_live
-                                        && pos
-                                            .clone()
-                                            .play(row.mv)
-                                            .map(|after| {
-                                                ancestor_keys
-                                                    .contains(&position::position_key(&after))
-                                            })
-                                            .unwrap_or(false);
+                                for &(row, loops) in &classic_rows {
                                     let mut label =
                                         domain::figurine_san(&row.san).to_string();
                                     if loops {
@@ -36756,7 +36994,22 @@ impl App {
                                         clicked = Some(row.mv);
                                     }
 
-                                    ui.label(row.player_games.to_string());
+                                    ui.label(
+                                        RichText::new(row.player_games.to_string()).monospace(),
+                                    );
+
+                                    let share_pct = if total_observed_games > 0 {
+                                        row.player_games as f64 / total_observed_games as f64 * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{share_pct:.0}%")).monospace(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}/{} games ({share_pct:.1}%)",
+                                        row.player_games, total_observed_games
+                                    ));
 
                                     let decided = row.player_wins + row.player_draws + row.player_losses;
                                     let score_pct = if decided > 0 {
@@ -36764,7 +37017,17 @@ impl App {
                                     } else {
                                         0.0
                                     };
-                                    ui.label(format!("{score_pct:.0}%"));
+                                    ui.label(
+                                        RichText::new(format!("{score_pct:.0}%")).monospace(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}'s score: {:.1}% (+{} ={} -{})",
+                                        prep.player_name,
+                                        score_pct,
+                                        row.player_wins,
+                                        row.player_draws,
+                                        row.player_losses
+                                    ));
 
                                     let (w, b) = if facing == Color::White {
                                         (row.player_wins, row.player_losses)
@@ -36779,7 +37042,7 @@ impl App {
                                         "—".to_string()
                                     };
                                     let recent_suffix = if row.recent_games > 0 {
-                                        format!(" ({})", row.recent_games)
+                                        format!(" ({} recent)", row.recent_games)
                                     } else {
                                         String::new()
                                     };
@@ -38161,6 +38424,31 @@ impl App {
         self.live_tour_rounds_rx = Some(rx);
     }
 
+    fn fetch_live_broadcast_standings(&mut self, tour_id: String, tour_name: String, force: bool) {
+        if tour_id.trim().is_empty() {
+            return;
+        }
+        if !force && self.live_tour_standings_cache.contains_key(&tour_id) {
+            return;
+        }
+        if self.live_tour_standings_rx.is_some()
+            && self.live_tour_standings_loading.as_deref() == Some(tour_id.as_str())
+        {
+            return;
+        }
+        self.live_tour_standings_loading = Some(tour_id.clone());
+        self.live_tour_standings_last_refresh = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::live::fetch_lichess_broadcast_standings(&tour_id, &tour_name)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send((tour_id, res));
+            ctx.request_repaint();
+        });
+        self.live_tour_standings_rx = Some(rx);
+    }
+
     fn request_live_preview(&mut self, game_id: &str) {
         let gid = game_id.trim().to_string();
         if gid.is_empty()
@@ -38273,6 +38561,21 @@ impl App {
             return;
         }
         if sub == LiveSubSource::LichessBroadcasts {
+            if self.live_view_mode == LiveViewMode::Standings
+                && self
+                    .live_tour_standings_last_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                && let Some(tid) = self.live_selected_tour.clone()
+            {
+                let tname = self
+                    .live_broadcasts
+                    .iter()
+                    .find(|b| b.tour_id == tid)
+                    .map(|b| b.tour_name.clone())
+                    .unwrap_or_else(|| self.live_watching_tour_name.clone());
+                self.live_tour_standings_last_refresh = Some(Instant::now());
+                self.fetch_live_broadcast_standings(tid, tname, true);
+            }
             if let Some(rid) = self.live_selected_round.clone() {
                 let tour_name = if self.live_watching_tour_name.trim().is_empty() {
                     "Broadcast".to_string()
@@ -38639,6 +38942,64 @@ impl App {
                 }
                 Ok((_, Err(_))) => {}
                 Err(TryRecvError::Empty) => self.live_tour_rounds_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
+        if let Some(rx) = self.live_tour_standings_rx.take() {
+            match rx.try_recv() {
+                Ok((tid, res)) => {
+                    if self.live_tour_standings_loading.as_deref() == Some(tid.as_str()) {
+                        self.live_tour_standings_loading = None;
+                    }
+                    let keep_cached_ok = res.is_err()
+                        && matches!(self.live_tour_standings_cache.get(&tid), Some(Ok(_)));
+                    if !keep_cached_ok {
+                        self.live_tour_standings_cache.insert(tid, res);
+                    }
+                }
+                Err(TryRecvError::Empty) => self.live_tour_standings_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.live_tour_standings_loading = None;
+                }
+            }
+        }
+
+        if let Some(rx) = self.live_watched_rounds_rx.take() {
+            match rx.try_recv() {
+                Ok(activities) => {
+                    let mut watchlist_dirty = false;
+                    for act in activities {
+                        if act.has_moves_started() {
+                            let key = format!("round-moves:{}", act.round_id);
+                            if self.live_watchlist.desktop_notifications
+                                && self.live_notified_keys.insert(key)
+                            {
+                                let boards_lbl = if act.games_with_moves == 1 {
+                                    "1 board".to_string()
+                                } else {
+                                    format!("{} boards", act.games_with_moves)
+                                };
+                                crate::live::send_desktop_notification(
+                                    "Brett — Round moves started",
+                                    &format!(
+                                        "{} — {} ({boards_lbl} active)",
+                                        act.tour_name, act.round_name
+                                    ),
+                                );
+                            }
+                            if self.live_watchlist.remove_round(&act.round_id) {
+                                watchlist_dirty = true;
+                            }
+                        } else if act.finished && self.live_watchlist.remove_round(&act.round_id) {
+                            watchlist_dirty = true;
+                        }
+                    }
+                    if watchlist_dirty {
+                        let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+                    }
+                }
+                Err(TryRecvError::Empty) => self.live_watched_rounds_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {}
             }
         }
@@ -39149,6 +39510,53 @@ impl App {
             });
             self.live_tracked_poll_rx = Some(rx);
         }
+
+        // Poll watched future broadcast rounds for incoming moves so desktop alerts fire
+        // even when viewing another tournament or when the Live Hub is closed.
+        if self.live_watchlist.desktop_notifications
+            && !self.live_watchlist.rounds.is_empty()
+            && self.live_watched_rounds_rx.is_none()
+            && self
+                .live_watched_rounds_last_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(45))
+        {
+            // Prune rounds already known to be finished from cached tour metadata.
+            let finished_ids: Vec<String> = self
+                .live_watchlist
+                .rounds
+                .iter()
+                .filter(|rid| {
+                    self.live_tour_rounds_cache
+                        .values()
+                        .flatten()
+                        .any(|r| r.id == **rid && r.finished)
+                })
+                .cloned()
+                .collect();
+            if !finished_ids.is_empty() {
+                self.live_watchlist.set_rounds_watched(&finished_ids, false);
+                let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+            }
+            if !self.live_watchlist.rounds.is_empty() {
+                self.live_watched_rounds_last_poll = Some(Instant::now());
+                let total = self.live_watchlist.rounds.len();
+                let batch_size = total.min(12);
+                let start = self.live_watched_rounds_cursor % total;
+                let mut round_ids = Vec::with_capacity(batch_size);
+                for offset in 0..batch_size {
+                    round_ids.push(self.live_watchlist.rounds[(start + offset) % total].clone());
+                }
+                self.live_watched_rounds_cursor = (start + batch_size) % total;
+                let (tx, rx) = mpsc::channel();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let activities = crate::live::check_watched_rounds_moves_started(&round_ids);
+                    let _ = tx.send(activities);
+                    ctx.request_repaint();
+                });
+                self.live_watched_rounds_rx = Some(rx);
+            }
+        }
     }
 
     fn hub_live_panel_ui(
@@ -39196,6 +39604,18 @@ impl App {
                 .clicked()
             {
                 self.fetch_live_entries();
+                if self.live_sub_source == LiveSubSource::LichessBroadcasts
+                    && self.live_view_mode == LiveViewMode::Standings
+                    && let Some(tid) = self.live_selected_tour.clone()
+                {
+                    let tname = self
+                        .live_broadcasts
+                        .iter()
+                        .find(|b| b.tour_id == tid)
+                        .map(|b| b.tour_name.clone())
+                        .unwrap_or_else(|| self.live_watching_tour_name.clone());
+                    self.fetch_live_broadcast_standings(tid, tname, true);
+                }
             }
             let mut sync_on = self.live_auto_refresh;
             if ui
@@ -39209,9 +39629,18 @@ impl App {
                 "Auto-follow rematch",
             )
             .on_hover_text("Automatically attach to rematches between the same players on Lichess or Chess.com");
+            let watched_rounds_n = self.live_watchlist.rounds.len();
+            let alerts_label = if watched_rounds_n > 0 {
+                format!("🔔 Alerts ({watched_rounds_n}r)")
+            } else {
+                "🔔 Alerts".to_string()
+            };
             if ui
-                .checkbox(&mut self.live_watchlist.desktop_notifications, "🔔 Alerts")
-                .on_hover_text("Desktop alerts for watched rounds (≤10m before start) and tracked live players")
+                .checkbox(&mut self.live_watchlist.desktop_notifications, alerts_label)
+                .on_hover_text(
+                    "Desktop alerts when watched future rounds start receiving moves and when tracked players go live.\n\
+                     Right-click any future round pill to arm or batch-arm round move alerts.",
+                )
                 .changed()
             {
                 let _ = crate::live::save_live_watchlist(&self.live_watchlist);
@@ -40245,19 +40674,34 @@ impl App {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_millis() as i64)
                                 .unwrap_or(0);
+                            let future_round_ids: Vec<String> = rounds
+                                .iter()
+                                .filter(|r| !r.ongoing && !r.finished)
+                                .map(|r| r.id.clone())
+                                .collect();
+                            let watched_future_count = future_round_ids
+                                .iter()
+                                .filter(|rid| self.live_watchlist.is_round_watched(rid))
+                                .count();
+                            let mut round_alert_action: Option<(Vec<String>, bool)> = None;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("Round:").small().strong());
                                 for r in &rounds {
                                     let active =
                                         self.live_selected_round.as_deref() == Some(r.id.as_str());
+                                    let is_future = !r.ongoing && !r.finished;
+                                    let is_watched =
+                                        is_future && self.live_watchlist.is_round_watched(&r.id);
                                     let badge = if r.ongoing {
                                         "● "
                                     } else if r.finished {
                                         "✓ "
+                                    } else if is_watched {
+                                        "🔔 "
                                     } else {
                                         "⏱ "
                                     };
-                                    let compact_when = (!r.ongoing && !r.finished)
+                                    let compact_when = is_future
                                         .then(|| {
                                             crate::live::format_expected_start_compact(
                                                 r.starts_at_ms,
@@ -40270,23 +40714,101 @@ impl App {
                                         Some(c) => format!("{badge}{} · {c}", r.name),
                                         None => format!("{badge}{}", r.name),
                                     };
-                                    let mut btn = ui.selectable_label(active, pill_text);
-                                    if !r.ongoing
-                                        && !r.finished
-                                        && let Some(when) =
-                                            crate::live::format_expected_start_local(
-                                                r.starts_at_ms,
-                                                r.starts_after_previous,
-                                                now_ms,
-                                            )
-                                    {
-                                        btn = btn.on_hover_text(when);
+                                    let pill_rt = if is_watched {
+                                        let col = if self.live_watchlist.desktop_notifications {
+                                            GOLD
+                                        } else {
+                                            GOLD.gamma_multiply(0.55)
+                                        };
+                                        RichText::new(pill_text).color(col)
+                                    } else {
+                                        RichText::new(pill_text)
+                                    };
+                                    let mut btn = ui.selectable_label(active, pill_rt);
+                                    if is_future {
+                                        let mut hover = crate::live::format_expected_start_local(
+                                            r.starts_at_ms,
+                                            r.starts_after_previous,
+                                            now_ms,
+                                        )
+                                        .unwrap_or_else(|| "Upcoming round".to_string());
+                                        if is_watched {
+                                            if self.live_watchlist.desktop_notifications {
+                                                hover.push_str(
+                                                    "\n🔔 Desktop alert armed: notifies when moves start coming in\nRight-click to manage alerts",
+                                                );
+                                            } else {
+                                                hover.push_str(
+                                                    "\n🔔 Round alert armed (global 🔔 Alerts is currently off)\nRight-click to manage alerts",
+                                                );
+                                            }
+                                        } else {
+                                            hover.push_str(
+                                                "\nRight-click to set a desktop alert when moves start coming in",
+                                            );
+                                        }
+                                        btn = btn.on_hover_text(hover);
+                                        btn.context_menu(|ui| {
+                                            if ui
+                                                .button(if is_watched {
+                                                    format!("🔕 Cancel alert for {}", r.name)
+                                                } else {
+                                                    format!(
+                                                        "🔔 Alert when moves start ({})",
+                                                        r.name
+                                                    )
+                                                })
+                                                .clicked()
+                                            {
+                                                round_alert_action =
+                                                    Some((vec![r.id.clone()], !is_watched));
+                                                ui.close();
+                                            }
+                                            if future_round_ids.len() > 1 {
+                                                ui.separator();
+                                                if watched_future_count < future_round_ids.len()
+                                                    && ui
+                                                        .button(format!(
+                                                            "🔔 Alert for all {} future rounds",
+                                                            future_round_ids.len()
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    round_alert_action =
+                                                        Some((future_round_ids.clone(), true));
+                                                    ui.close();
+                                                }
+                                                if watched_future_count > 0
+                                                    && ui
+                                                        .button(format!(
+                                                            "🔕 Clear alerts for all future rounds ({watched_future_count})"
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    round_alert_action =
+                                                        Some((future_round_ids.clone(), false));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                     }
                                     if btn.clicked() {
                                         pick_round = Some((r.id.clone(), tour_name.clone()));
                                     }
                                 }
                             });
+                            if let Some((ids, watch)) = round_alert_action {
+                                self.live_watchlist.set_rounds_watched(&ids, watch);
+                                if watch {
+                                    self.live_watchlist.desktop_notifications = true;
+                                    for rid in &ids {
+                                        self.live_notified_keys
+                                            .remove(&format!("round-moves:{rid}"));
+                                    }
+                                    self.live_watched_rounds_last_poll = None;
+                                }
+                                let _ = crate::live::save_live_watchlist(&self.live_watchlist);
+                            }
                             if let Some(sel_r) = self
                                 .live_selected_round
                                 .as_deref()
@@ -40393,25 +40915,167 @@ impl App {
                                 );
                             }
                             LiveViewMode::Standings => {
-                                let games: Vec<Game> = self
-                                    .live_entries
-                                    .iter()
-                                    .filter_map(|e| {
-                                        self.live_preview_cache
-                                            .get(&e.id)
-                                            .and_then(|c| c.game.clone())
-                                            .or_else(|| e.game.clone())
+                                let selected_tid = self.live_selected_tour.clone();
+                                let selected_tname = selected_tid
+                                    .as_deref()
+                                    .and_then(|tid| {
+                                        self.live_broadcasts
+                                            .iter()
+                                            .find(|b| b.tour_id == tid)
+                                            .map(|b| b.tour_name.clone())
                                     })
-                                    .collect();
+                                    .unwrap_or_else(|| {
+                                        if self.live_watching_tour_name.trim().is_empty() {
+                                            "Live Broadcast".to_string()
+                                        } else {
+                                            self.live_watching_tour_name.clone()
+                                        }
+                                    });
+                                let mut refresh_standings = false;
+                                if let Some(tid) = selected_tid.as_deref()
+                                    && !self.live_tour_standings_cache.contains_key(tid)
+                                    && self.live_tour_standings_loading.as_deref() != Some(tid)
+                                {
+                                    self.fetch_live_broadcast_standings(
+                                        tid.to_string(),
+                                        selected_tname.clone(),
+                                        false,
+                                    );
+                                }
                                 let mut clicked_player: Option<String> = None;
                                 ui.allocate_ui(vec2(ui.available_width(), games_h), |ui| {
-                                    clicked_player = Self::live_standings_ui(
-                                        ui,
-                                        "Live Broadcast Standings",
-                                        &games,
-                                        "live-broadcast-standings",
-                                    );
+                                    if let Some(tid) = selected_tid.as_deref() {
+                                        let is_loading = self.live_tour_standings_loading.as_deref()
+                                            == Some(tid);
+                                        match self.live_tour_standings_cache.get(tid) {
+                                            Some(Ok(
+                                                crate::live::BroadcastStandingsData::Official(rows),
+                                            )) => {
+                                                let (clicked, wants_refresh) =
+                                                    Self::live_official_standings_ui(
+                                                        ui,
+                                                        &selected_tname,
+                                                        rows,
+                                                        is_loading,
+                                                        "live-broadcast-standings",
+                                                    );
+                                                clicked_player = clicked;
+                                                refresh_standings = wants_refresh;
+                                            }
+                                            Some(Ok(
+                                                crate::live::BroadcastStandingsData::AllRoundsGames(
+                                                    all_games,
+                                                ),
+                                            )) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{selected_tname} · Tournament Standings (computed across {} games)",
+                                                            all_games.len()
+                                                        ))
+                                                        .small()
+                                                        .weak(),
+                                                    );
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_loading,
+                                                            egui::Button::new("↻").small(),
+                                                        )
+                                                        .on_hover_text("Refresh tournament standings")
+                                                        .clicked()
+                                                    {
+                                                        refresh_standings = true;
+                                                    }
+                                                });
+                                                clicked_player = Self::live_standings_ui(
+                                                    ui,
+                                                    &selected_tname,
+                                                    all_games,
+                                                    "live-broadcast-standings",
+                                                );
+                                            }
+                                            None if is_loading => {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Fetching tournament standings from Lichess…",
+                                                        )
+                                                        .small()
+                                                        .weak(),
+                                                    );
+                                                });
+                                            }
+                                            Some(Err(err)) => {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Tournament standings unavailable ({err}) — showing current round only."
+                                                        ))
+                                                        .small()
+                                                        .weak(),
+                                                    );
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_loading,
+                                                            egui::Button::new("Retry").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        refresh_standings = true;
+                                                    }
+                                                });
+                                                let games: Vec<Game> = self
+                                                    .live_entries
+                                                    .iter()
+                                                    .filter_map(|e| {
+                                                        self.live_preview_cache
+                                                            .get(&e.id)
+                                                            .and_then(|c| c.game.clone())
+                                                            .or_else(|| e.game.clone())
+                                                    })
+                                                    .collect();
+                                                clicked_player = Self::live_standings_ui(
+                                                    ui,
+                                                    "Live Broadcast Standings",
+                                                    &games,
+                                                    "live-broadcast-standings",
+                                                );
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Select a broadcast tournament to view standings.",
+                                                    )
+                                                    .small()
+                                                    .weak(),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        let games: Vec<Game> = self
+                                            .live_entries
+                                            .iter()
+                                            .filter_map(|e| {
+                                                self.live_preview_cache
+                                                    .get(&e.id)
+                                                    .and_then(|c| c.game.clone())
+                                                    .or_else(|| e.game.clone())
+                                            })
+                                            .collect();
+                                        clicked_player = Self::live_standings_ui(
+                                            ui,
+                                            "Live Broadcast Standings",
+                                            &games,
+                                            "live-broadcast-standings",
+                                        );
+                                    }
                                 });
+                                if refresh_standings
+                                    && let Some(tid) = selected_tid
+                                {
+                                    self.fetch_live_broadcast_standings(tid, selected_tname, true);
+                                }
                                 if let Some(pname) = clicked_player {
                                     self.open_live_player_profile(&pname, None);
                                 }
@@ -40423,7 +41087,10 @@ impl App {
 
             if let Some((tid, rid, tname)) = pick_tour {
                 self.live_selected_tour = Some(tid.clone());
-                self.fetch_live_broadcast_tour_rounds(tid);
+                self.fetch_live_broadcast_tour_rounds(tid.clone());
+                if self.live_view_mode == LiveViewMode::Standings {
+                    self.fetch_live_broadcast_standings(tid, tname.clone(), false);
+                }
                 self.live_entries.clear();
                 self.fetch_live_broadcast_round(rid, tname);
             }
@@ -53755,7 +54422,7 @@ impl App {
                                  player: &crate::live::LivePlayerInfo,
                                  is_turn: bool,
                                  board_no: Option<u32>,
-                                 show_star: bool,
+                                 is_watched: bool,
                                  status_fallback: Option<&str>| {
                                     let (srect, sresp) = ui.allocate_exact_size(
                                         vec2(board_sz, strip_h),
@@ -53787,40 +54454,42 @@ impl App {
                                             .layout(Layout::left_to_right(Align::Center)),
                                     );
                                     child.spacing_mut().item_spacing.x = 3.0;
-                                    if show_star {
-                                        let star_btn = child
-                                            .small_button(if either_watched {
-                                                "★"
+                                    let alerts_enabled = self.live_watchlist.desktop_notifications;
+                                    let alert_icon = if is_watched { "🔔" } else { "🔕" };
+                                    let alert_col = if is_watched {
+                                        if alerts_enabled {
+                                            GOLD
+                                        } else {
+                                            GOLD.gamma_multiply(0.55)
+                                        }
+                                    } else {
+                                        MUTED
+                                    };
+                                    let alert_btn = child
+                                        .small_button(
+                                            RichText::new(alert_icon).small().color(alert_col),
+                                        )
+                                        .on_hover_text(if is_watched {
+                                            if alerts_enabled {
+                                                format!(
+                                                    "Live alerts on for {} — click to stop tracking",
+                                                    player.name
+                                                )
                                             } else {
-                                                "☆"
-                                            })
-                                            .on_hover_text("Track White or Black player");
-                                        egui::Popup::menu(&star_btn).show(|ui| {
-                                            if ui
-                                                .button(if b_watched {
-                                                    format!("Untrack {}", display.black.name)
-                                                } else {
-                                                    format!("Track {}", display.black.name)
-                                                })
-                                                .clicked()
-                                            {
-                                                *track_player_toggle =
-                                                    Some(display.black.name.clone());
-                                                ui.close();
+                                                format!(
+                                                    "Tracking {} (global 🔔 Alerts is currently off) — click to stop tracking",
+                                                    player.name
+                                                )
                                             }
-                                            if ui
-                                                .button(if w_watched {
-                                                    format!("Untrack {}", display.white.name)
-                                                } else {
-                                                    format!("Track {}", display.white.name)
-                                                })
-                                                .clicked()
-                                            {
-                                                *track_player_toggle =
-                                                    Some(display.white.name.clone());
-                                                ui.close();
-                                            }
+                                        } else {
+                                            format!(
+                                                "Track {} for live game alerts",
+                                                player.name
+                                            )
                                         });
+                                    let alert_clicked = alert_btn.clicked();
+                                    if alert_clicked {
+                                        *track_player_toggle = Some(player.name.clone());
                                     }
                                     if let Some(bn) = board_no {
                                         child.label(
@@ -53919,7 +54588,7 @@ impl App {
                                             },
                                         );
                                     }
-                                    sresp
+                                    (sresp, alert_clicked)
                                 };
 
                             let card_resp = ui.allocate_ui_with_layout(
@@ -53937,15 +54606,16 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                                let top_resp = render_wall_strip(
-                                                    ui,
-                                                    &display.black,
-                                                    side_to_move == Color::Black,
-                                                    display.board_number,
-                                                    true,
-                                                    None,
-                                                );
-                                                if top_resp.clicked() {
+                                                let (top_resp, top_alert_clicked) =
+                                                    render_wall_strip(
+                                                        ui,
+                                                        &display.black,
+                                                        side_to_move == Color::Black,
+                                                        display.board_number,
+                                                        b_watched,
+                                                        None,
+                                                    );
+                                                if top_resp.clicked() && !top_alert_clicked {
                                                     strip_clicked = true;
                                                 }
                                                 let b_resp = self.draw_mini_board_pos_ex(
@@ -53973,15 +54643,16 @@ impl App {
                                                 let status_fb = (!display.ongoing
                                                     && !display.status_text.is_empty())
                                                 .then_some(display.status_text.as_str());
-                                                let bot_resp = render_wall_strip(
-                                                    ui,
-                                                    &display.white,
-                                                    side_to_move == Color::White,
-                                                    None,
-                                                    false,
-                                                    status_fb,
-                                                );
-                                                if bot_resp.clicked() {
+                                                let (bot_resp, bot_alert_clicked) =
+                                                    render_wall_strip(
+                                                        ui,
+                                                        &display.white,
+                                                        side_to_move == Color::White,
+                                                        None,
+                                                        w_watched,
+                                                        status_fb,
+                                                    );
+                                                if bot_resp.clicked() && !bot_alert_clicked {
                                                     strip_clicked = true;
                                                 }
                                             });
@@ -53995,9 +54666,9 @@ impl App {
                             card_resp.inner.context_menu(|ui| {
                                 if ui
                                     .button(if w_watched {
-                                        format!("Untrack White ({})", display.white.name)
+                                        format!("🔕 Stop alerts for White ({})", display.white.name)
                                     } else {
-                                        format!("Track White ({})", display.white.name)
+                                        format!("🔔 Alert for White ({})", display.white.name)
                                     })
                                     .clicked()
                                 {
@@ -54006,9 +54677,9 @@ impl App {
                                 }
                                 if ui
                                     .button(if b_watched {
-                                        format!("Untrack Black ({})", display.black.name)
+                                        format!("🔕 Stop alerts for Black ({})", display.black.name)
                                     } else {
-                                        format!("Track Black ({})", display.black.name)
+                                        format!("🔔 Alert for Black ({})", display.black.name)
                                     })
                                     .clicked()
                                 {
@@ -54207,6 +54878,186 @@ impl App {
         }
     }
 
+    fn live_official_standings_ui(
+        ui: &mut Ui,
+        tour_name: &str,
+        rows: &[crate::live::LiveBroadcastPlayerStats],
+        loading: bool,
+        id_salt: &str,
+    ) -> (Option<String>, bool) {
+        let mut clicked_player = None;
+        let mut wants_refresh = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{tour_name} · Tournament Standings ({} players)",
+                    rows.len()
+                ))
+                .small()
+                .weak(),
+            );
+            if ui
+                .add_enabled(!loading, egui::Button::new("↻").small())
+                .on_hover_text("Refresh tournament standings from Lichess")
+                .clicked()
+            {
+                wants_refresh = true;
+            }
+            if loading {
+                ui.spinner();
+            }
+        });
+        ui.add_space(2.0);
+        if rows.is_empty() {
+            ui.label(
+                RichText::new("No standings published for this tournament yet.")
+                    .small()
+                    .weak(),
+            );
+            return (None, wants_refresh);
+        }
+        let tb_sample = rows.iter().find(|r| !r.tiebreaks.is_empty());
+        let tb1_hdr = tb_sample
+            .and_then(|r| r.tiebreaks.first())
+            .map(|tb| (tb.code.as_str(), tb.description.as_str()));
+        let tb2_hdr = tb_sample
+            .and_then(|r| r.tiebreaks.get(1))
+            .map(|tb| (tb.code.as_str(), tb.description.as_str()));
+        let num_cols = 8 + usize::from(tb1_hdr.is_some()) + usize::from(tb2_hdr.is_some());
+        egui::ScrollArea::vertical()
+            .id_salt(format!("{id_salt}-official"))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new(format!("{id_salt}-official-grid"))
+                    .striped(true)
+                    .num_columns(num_cols)
+                    .spacing([10.0, 3.0])
+                    .show(ui, |ui| {
+                        for (h, tip) in [
+                            ("#", "Official tournament rank"),
+                            ("Player", "Player name — click to inspect profile & games"),
+                            ("Fed", "Federation"),
+                            ("Elo", "Tournament rating"),
+                            ("Pts", "Total tournament score"),
+                            ("Pl", "Total games played in tournament"),
+                        ] {
+                            ui.label(RichText::new(h).small().strong().monospace())
+                                .on_hover_text(tip);
+                        }
+                        if let Some((code, desc)) = tb1_hdr {
+                            let lbl = ui.label(RichText::new(code).small().strong().monospace());
+                            if !desc.is_empty() {
+                                lbl.on_hover_text(desc);
+                            }
+                        }
+                        if let Some((code, desc)) = tb2_hdr {
+                            let lbl = ui.label(RichText::new(code).small().strong().monospace());
+                            if !desc.is_empty() {
+                                lbl.on_hover_text(desc);
+                            }
+                        }
+                        ui.label(RichText::new("TPR").small().strong().monospace())
+                            .on_hover_text("Tournament performance rating");
+                        ui.label(RichText::new("ΔElo").small().strong().monospace())
+                            .on_hover_text("Rating change over the tournament");
+                        ui.end_row();
+
+                        for (idx, p) in rows.iter().enumerate() {
+                            let rank = p.rank.unwrap_or((idx + 1) as u32);
+                            ui.label(RichText::new(format!("{rank}")).small().monospace());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if let Some(t) = p.title {
+                                    paint_gold_title_pill(ui, t.short());
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(&p.name).small())
+                                            .frame(false),
+                                    )
+                                    .on_hover_text(
+                                        "Click to view player profile & Lichess tournament stats",
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_player = Some(p.name.clone());
+                                }
+                            });
+                            if let Some(cc) = p.fed.as_deref().and_then(country::normalize) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let (frect, _) =
+                                        ui.allocate_exact_size(vec2(13.0, 9.0), Sense::hover());
+                                    flags::paint_flag(&ui.painter_at(frect), cc, frect);
+                                    ui.label(RichText::new(cc.code).small().monospace().weak());
+                                });
+                            } else {
+                                ui.label(RichText::new("—").small().monospace().weak());
+                            }
+                            ui.label(
+                                RichText::new(
+                                    p.rating.map(|e| e.to_string()).unwrap_or_else(|| "—".into()),
+                                )
+                                .small()
+                                .monospace(),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1}", p.score))
+                                    .small()
+                                    .monospace()
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(p.played.to_string())
+                                    .small()
+                                    .monospace()
+                                    .weak(),
+                            );
+                            if tb1_hdr.is_some() {
+                                let tb_txt = p
+                                    .tiebreaks
+                                    .first()
+                                    .map(|tb| format!("{:.1}", tb.points))
+                                    .unwrap_or_else(|| "—".into());
+                                ui.label(RichText::new(tb_txt).small().monospace().weak());
+                            }
+                            if tb2_hdr.is_some() {
+                                let tb_txt = p
+                                    .tiebreaks
+                                    .get(1)
+                                    .map(|tb| format!("{:.1}", tb.points))
+                                    .unwrap_or_else(|| "—".into());
+                                ui.label(RichText::new(tb_txt).small().monospace().weak());
+                            }
+                            let tpr_txt = p
+                                .performance
+                                .map(|t| {
+                                    if p.performance_uncertain {
+                                        format!("~{t}")
+                                    } else {
+                                        t.to_string()
+                                    }
+                                })
+                                .unwrap_or_else(|| "—".into());
+                            ui.label(RichText::new(tpr_txt).small().monospace());
+                            let (d_txt, d_col) = match p.rating_diff {
+                                Some(d) if d > 0 => {
+                                    (format!("+{d}"), Color32::from_rgb(0x7E, 0xD3, 0x8A))
+                                }
+                                Some(d) if d < 0 => {
+                                    (format!("{d}"), Color32::from_rgb(0xE0, 0x6C, 0x75))
+                                }
+                                Some(0) => ("0".to_string(), MUTED),
+                                _ => ("—".to_string(), MUTED),
+                            };
+                            ui.label(RichText::new(d_txt).small().monospace().color(d_col));
+                            ui.end_row();
+                        }
+                    });
+            });
+        (clicked_player, wants_refresh)
+    }
+
     fn live_standings_ui(
         ui: &mut Ui,
         title: &str,
@@ -54297,22 +55148,49 @@ impl App {
         if !self.live_watchlist.desktop_notifications {
             return;
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        for rounds in self.live_tour_rounds_cache.values() {
-            for r in rounds {
-                if self.live_watchlist.is_round_watched(&r.id)
-                    && crate::live::upcoming_round_notification_due(r.starts_at_ms, now_ms, 600)
-                {
-                    let key = format!("round:{}", r.id);
-                    if self.live_notified_keys.insert(key) {
-                        crate::live::send_desktop_notification(
-                            "Brett — Round starting soon",
-                            &format!("{} starts within 10 minutes", r.name),
-                        );
-                    }
+        // If the currently loaded broadcast round is watched and has started receiving moves,
+        // fire its desktop alert immediately instead of waiting for the background poll.
+        if let Some(rid) = self.live_selected_round.clone()
+            && self.live_watchlist.is_round_watched(&rid)
+        {
+            let games_with_moves = self
+                .live_entries
+                .iter()
+                .filter(|e| {
+                    self.live_preview_cache
+                        .get(&e.id)
+                        .and_then(|c| c.game.as_ref())
+                        .or(e.game.as_ref())
+                        .is_some_and(|g| g.nodes.len() > 1)
+                })
+                .count();
+            if games_with_moves > 0 {
+                let key = format!("round-moves:{rid}");
+                if self.live_notified_keys.insert(key) {
+                    let round_name = self
+                        .live_selected_tour
+                        .as_deref()
+                        .and_then(|tid| self.live_tour_rounds_cache.get(tid))
+                        .and_then(|rounds| rounds.iter().find(|r| r.id == rid))
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "Broadcast round".to_string());
+                    let tour_name = if self.live_watching_tour_name.trim().is_empty() {
+                        "Broadcast".to_string()
+                    } else {
+                        self.live_watching_tour_name.clone()
+                    };
+                    let boards_lbl = if games_with_moves == 1 {
+                        "1 board".to_string()
+                    } else {
+                        format!("{games_with_moves} boards")
+                    };
+                    crate::live::send_desktop_notification(
+                        "Brett — Round moves started",
+                        &format!("{tour_name} — {round_name} ({boards_lbl} active)"),
+                    );
+                }
+                if self.live_watchlist.remove_round(&rid) {
+                    let _ = crate::live::save_live_watchlist(&self.live_watchlist);
                 }
             }
         }
@@ -54703,6 +55581,8 @@ impl eframe::App for App {
         if self.live_stream_rx.is_some()
             || self.live_preview_rx.is_some()
             || self.live_tour_rounds_rx.is_some()
+            || self.live_tour_standings_rx.is_some()
+            || self.live_watched_rounds_rx.is_some()
             || self.live_clock_state.as_ref().is_some_and(|s| s.ongoing)
         {
             let soonest_ms = self
@@ -54728,6 +55608,11 @@ impl eframe::App for App {
                 250
             };
             ctx.request_repaint_after(Duration::from_millis(ms));
+            repainted_for_live = true;
+        } else if self.live_watchlist.desktop_notifications
+            && (!self.live_watchlist.rounds.is_empty() || !self.live_watchlist.players.is_empty())
+        {
+            ctx.request_repaint_after(Duration::from_secs(15));
             repainted_for_live = true;
         }
         let _ = repainted_for_live;
@@ -63318,13 +64203,24 @@ fn trend_badge_color(badge: crate::recent::TrendBadge) -> Color32 {
 /// a named constant so tests can assert the probability column is present.
 const PREP_SMART_COLUMNS: [&str; 8] = [
     "Move",
+    "Games",
+    "Actual",
     "Predicted",
-    "Opp",
-    "Opp W/D/B",
-    "Ref",
-    "Ref W/D/B",
+    "Opp Score",
+    "Reference",
     "Trend",
     "Eval",
+];
+
+const PREP_SMART_COLUMN_TOOLTIPS: [&str; 8] = [
+    "Legal candidate move played by the opponent in this position",
+    "Raw observed game count (e.g. '12 · 4r' = 12 total games, 4 in the last 2 years)",
+    "Raw observed share: Games / total opponent games in this position (no model adjustment)",
+    "Experimental model probability (weights recent games & reference prior; hover for 90% range)",
+    "Opponent's raw point score % and White / Draw / Black distribution on this move",
+    "Reference database game count and White / Draw / Black distribution for comparison",
+    "Opening popularity trend over recent quarters",
+    "Cached / book / engine evaluation",
 ];
 
 /// Prominent probability colour for the Smart predictor table, applied to
@@ -65297,6 +66193,7 @@ mod tests {
             prep_filter_facing_color: true,
             prep_show_all_games: false,
             prep_swapped_view: false,
+            prep_smart_sort_by_games: false,
             prep_setup_open: false,
             prep_setup_use_current: true,
             prep_setup_use_reference: true,
@@ -65470,6 +66367,13 @@ mod tests {
             live_auto_open_round_id: None,
             live_tour_rounds_cache: HashMap::new(),
             live_tour_rounds_rx: None,
+            live_tour_standings_cache: HashMap::new(),
+            live_tour_standings_rx: None,
+            live_tour_standings_loading: None,
+            live_tour_standings_last_refresh: None,
+            live_watched_rounds_rx: None,
+            live_watched_rounds_last_poll: None,
+            live_watched_rounds_cursor: 0,
             live_entries: Vec::new(),
             live_rx: None,
             live_stream_rx: None,
@@ -68755,6 +69659,10 @@ mod tests {
         assert!(
             PREP_SMART_COLUMNS.contains(&"Predicted"),
             "Smart table keeps its probability column"
+        );
+        assert!(
+            PREP_SMART_COLUMNS.contains(&"Games") && PREP_SMART_COLUMNS.contains(&"Actual"),
+            "Smart table exposes raw game count and observed share alongside prediction"
         );
         assert_eq!(
             predicted_prob_color(0.88),

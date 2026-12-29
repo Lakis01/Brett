@@ -3608,6 +3608,39 @@ impl LiveWatchlist {
         }
     }
 
+    /// Set whether a round is watched, returning `true` when the watchlist changed.
+    pub fn set_round_watched(&mut self, round_id: &str, watched: bool) -> bool {
+        let trimmed = round_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let existing = self.rounds.iter().position(|r| r == trimmed);
+        match (watched, existing) {
+            (true, None) => {
+                self.rounds.push(trimmed.to_string());
+                true
+            }
+            (false, Some(pos)) => {
+                self.rounds.remove(pos);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Set several rounds to the same watched state, returning how many rounds changed.
+    pub fn set_rounds_watched(&mut self, round_ids: &[String], watched: bool) -> usize {
+        round_ids
+            .iter()
+            .filter(|round_id| self.set_round_watched(round_id, watched))
+            .count()
+    }
+
+    /// Remove a round from the watchlist, returning `true` if it was present.
+    pub fn remove_round(&mut self, round_id: &str) -> bool {
+        self.set_round_watched(round_id, false)
+    }
+
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(&serde_json::json!({
@@ -3690,6 +3723,111 @@ pub fn upcoming_round_notification_due(
     };
     let delta_secs = ts.saturating_sub(now_ms) / 1000;
     delta_secs > 0 && delta_secs <= lead_secs
+}
+
+/// Snapshot of a broadcast round's metadata and whether any games have left the
+/// initial position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BroadcastRoundActivity {
+    pub round_id: String,
+    pub tour_name: String,
+    pub round_name: String,
+    pub ongoing: bool,
+    pub finished: bool,
+    pub total_games: usize,
+    pub games_with_moves: usize,
+}
+
+impl BroadcastRoundActivity {
+    #[must_use]
+    pub fn has_moves_started(&self) -> bool {
+        self.games_with_moves > 0
+    }
+}
+
+/// Parse Lichess `/api/broadcast/-/-/{round_id}` JSON into round activity.
+#[must_use]
+pub fn parse_broadcast_round_activity(round_id: &str, json: &Value) -> BroadcastRoundActivity {
+    let tour_name = json
+        .pointer("/tour/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Broadcast")
+        .to_string();
+    let round_name = json
+        .pointer("/round/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(round_id)
+        .to_string();
+    let ongoing = json
+        .pointer("/round/ongoing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let finished = json
+        .pointer("/round/finished")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let games = json.get("games").and_then(Value::as_array);
+    let total_games = games.map_or(0, Vec::len);
+    let games_with_moves = games.map_or(0, |games| {
+        games
+            .iter()
+            .filter(|g| {
+                let has_last_move = g
+                    .get("lastMove")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| !m.trim().is_empty());
+                // A Chess960/custom game at move 0 has a non-standard board layout but still
+                // starts at White to move on fullmove 1 (`... w ... 1`). Checking turn/fullmove
+                // avoids false positives on Chess960 pairings before any move is played.
+                let advanced_fen = g.get("fen").and_then(Value::as_str).is_some_and(|f| {
+                    let mut parts = f.split_whitespace();
+                    let board = parts.next().unwrap_or("");
+                    let turn = parts.next().unwrap_or("w");
+                    let fullmove = parts
+                        .nth(3)
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(1);
+                    !board.is_empty() && (turn == "b" || fullmove > 1)
+                });
+                has_last_move || advanced_fen
+            })
+            .count()
+    });
+    BroadcastRoundActivity {
+        round_id: round_id.to_string(),
+        tour_name,
+        round_name,
+        ongoing,
+        finished,
+        total_games,
+        games_with_moves,
+    }
+}
+
+/// Fetch metadata for up to 24 watched round IDs and report which ones have
+/// games that have started moving.
+#[must_use]
+pub fn check_watched_rounds_moves_started(round_ids: &[String]) -> Vec<BroadcastRoundActivity> {
+    let mut out = Vec::new();
+    let mut checked = 0usize;
+    for raw_id in round_ids {
+        if checked >= 24 {
+            break;
+        }
+        let rid = raw_id.trim();
+        if rid.is_empty() {
+            continue;
+        }
+        checked += 1;
+        if let Ok(meta) = fetch_lichess_broadcast_round_meta(rid) {
+            out.push(parse_broadcast_round_activity(rid, &meta));
+        }
+    }
+    out
 }
 
 /// A tiebreak entry returned by Lichess broadcast player stats.
@@ -4071,6 +4209,105 @@ pub fn fetch_lichess_broadcast_player_stats(
     parse_lichess_broadcast_player_stats(tid, tour_name, &exact_id, item)
 }
 
+/// Standings source for a broadcast tournament: official player standings or
+/// all games across rounds as a fallback crosstable input.
+#[derive(Clone, Debug)]
+pub enum BroadcastStandingsData {
+    /// Official tournament standings from Lichess `GET /broadcast/{tour_id}/players`.
+    Official(Vec<LiveBroadcastPlayerStats>),
+    /// Fallback crosstable computed from all tournament rounds (`GET /api/broadcast/{tour_id}.pgn`).
+    AllRoundsGames(Vec<Game>),
+}
+
+/// Parse and sort Lichess broadcast tournament standings (`GET /broadcast/{tour_id}/players`).
+pub fn parse_lichess_broadcast_standings(
+    tour_id: &str,
+    tour_name: &str,
+    v: &Value,
+) -> Result<Vec<LiveBroadcastPlayerStats>> {
+    let arr = v
+        .as_array()
+        .context("broadcast standings response was not a JSON array")?;
+    let mut rows = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Ok(stats) = parse_lichess_broadcast_player_stats(tour_id, tour_name, "", item) {
+            rows.push(stats);
+        }
+    }
+    rows.sort_by(|a, b| {
+        let rank_order = match (a.rank, b.rank) {
+            (Some(ra), Some(rb)) => ra.cmp(&rb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let tiebreak_order = {
+            let max_len = a.tiebreaks.len().max(b.tiebreaks.len());
+            let mut ord = std::cmp::Ordering::Equal;
+            for idx in 0..max_len {
+                let step = match (a.tiebreaks.get(idx), b.tiebreaks.get(idx)) {
+                    (Some(ta), Some(tb)) => tb.points.total_cmp(&ta.points),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                if step != std::cmp::Ordering::Equal {
+                    ord = step;
+                    break;
+                }
+            }
+            ord
+        };
+        let rating_order = match (a.rating, b.rating) {
+            (Some(ra), Some(rb)) => rb.cmp(&ra),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        rank_order
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then(tiebreak_order)
+            .then(rating_order)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+    if rows.is_empty() {
+        bail!("Lichess broadcast standings for {tour_name} ({tour_id}) contained no players");
+    }
+    Ok(rows)
+}
+
+/// Fetch broadcast tournament standings from Lichess, falling back to all
+/// tournament PGN games when official standings are unavailable.
+pub fn fetch_lichess_broadcast_standings(
+    tour_id: &str,
+    tour_name: &str,
+) -> Result<BroadcastStandingsData> {
+    let tid = tour_id.trim();
+    if tid.is_empty() {
+        bail!("Missing Lichess broadcast tournament ID");
+    }
+    let players_url = format!("https://lichess.org/broadcast/{tid}/players");
+    if let Ok(val) = get_json(&players_url, None)
+        && let Ok(rows) = parse_lichess_broadcast_standings(tid, tour_name, &val)
+        && !rows.is_empty()
+    {
+        return Ok(BroadcastStandingsData::Official(rows));
+    }
+    let pgn_url = format!("https://lichess.org/api/broadcast/{tid}.pgn");
+    let pgn_text = get_text(&pgn_url, "application/x-chess-pgn", None)
+        .with_context(|| format!("fetching broadcast tournament PGN for {tour_name} ({tid})"))?;
+    let games = parse_pgn(pgn_text.as_bytes())
+        .with_context(|| format!("parsing broadcast tournament PGN for {tour_name} ({tid})"))?;
+    if !games.is_empty() {
+        return Ok(BroadcastStandingsData::AllRoundsGames(games));
+    }
+    bail!("No broadcast standings or tournament games found for {tour_name} ({tid})")
+}
+
 /// Parse Lichess `/api/user/{username}` profile statistics.
 pub fn parse_lichess_user_stats(v: &Value) -> Result<LiveLichessUserStats> {
     let username = v
@@ -4350,26 +4587,71 @@ pub fn check_tracked_players_live(
     matches
 }
 
-/// Send a native OS desktop notification (best-effort, non-blocking).
-///
 /// Escape a string for safe inclusion inside a single-quoted GVariant literal.
 pub(crate) fn gvariant_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if ch == '\0' {
+            continue;
+        }
         match ch {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("\\'"),
-            '\n' | '\r' => out.push(' '),
+            ch if ch.is_control() => out.push(' '),
             _ => out.push(ch),
         }
     }
     out
 }
 
+/// Escape and sanitize arbitrary text for inclusion in XML element content or
+/// attribute values. Invalid XML 1.0 control characters are stripped and
+/// whitespace controls are flattened to spaces.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(crate) fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(2048));
+    for ch in s.chars().take(2048) {
+        if matches!(ch, '\t' | '\n' | '\r') {
+            out.push(' ');
+            continue;
+        }
+        if ch < '\u{20}' || matches!(ch, '\u{FFFE}' | '\u{FFFF}') {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build the Windows toast XML payload from plain summary/body text.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(crate) fn build_windows_toast_xml(summary: &str, body: &str) -> String {
+    format!(
+        "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
+        xml_escape_text(summary),
+        xml_escape_text(body)
+    )
+}
+
+/// Static PowerShell WinRT toast script. Untrusted text is passed through the
+/// `BRETT_TOAST_XML` environment variable so it is never interpolated into
+/// PowerShell source or command arguments.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_TOAST_SCRIPT: &str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); $xml.LoadXml($env:BRETT_TOAST_XML); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Brett').Show([Windows.UI.Notifications.ToastNotification]::new($xml))";
+
 /// Send a cross-platform desktop notification:
 /// - Linux: `notify-send`, falling back to `gdbus` desktop portal notification
-/// - macOS: `osascript` notification
-/// - Windows: hidden PowerShell WinRT toast notification
+/// - macOS: `osascript` notification (env-var backed, zero interpolation)
+/// - Windows: hidden PowerShell WinRT toast notification (env-var backed, zero interpolation)
 pub fn send_desktop_notification(summary: &str, body: &str) {
     #[cfg(test)]
     {
@@ -4377,8 +4659,12 @@ pub fn send_desktop_notification(summary: &str, body: &str) {
     }
     #[cfg(not(test))]
     {
-        let summary = summary.to_string();
-        let body = body.to_string();
+        let summary: String = summary
+            .chars()
+            .filter(|&c| c != '\0')
+            .take(512)
+            .collect();
+        let body: String = body.chars().filter(|&c| c != '\0').take(2048).collect();
         std::thread::spawn(move || {
             #[cfg(target_os = "linux")]
             {
@@ -4413,7 +4699,7 @@ pub fn send_desktop_notification(summary: &str, body: &str) {
                     return;
                 }
                 let ok = std::process::Command::new("notify-send")
-                    .args(["--app-name=Brett", "--icon=brett", &summary, &body])
+                    .args(["--app-name=Brett", "--icon=brett", "--", &summary, &body])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -4425,14 +4711,13 @@ pub fn send_desktop_notification(summary: &str, body: &str) {
             }
             #[cfg(target_os = "macos")]
             {
-                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-                let script = format!(
-                    "display notification \"{}\" with title \"{}\"",
-                    esc(&body),
-                    esc(&summary)
-                );
                 let _ = std::process::Command::new("osascript")
-                    .args(["-e", &script])
+                    .args([
+                        "-e",
+                        "display notification (system attribute \"BRETT_NOTIFY_BODY\") with title (system attribute \"BRETT_NOTIFY_TITLE\")",
+                    ])
+                    .env("BRETT_NOTIFY_TITLE", &summary)
+                    .env("BRETT_NOTIFY_BODY", &body)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -4441,23 +4726,7 @@ pub fn send_desktop_notification(summary: &str, body: &str) {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
-                let xml_esc = |s: &str| {
-                    s.replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;")
-                        .replace('"', "&quot;")
-                        .replace('\'', "&apos;")
-                        .replace('\n', " ")
-                        .replace('\r', " ")
-                };
-                let ps_script = format!(
-                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-                     $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); \
-                     $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>'); \
-                     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Brett').Show([Windows.UI.Notifications.ToastNotification]::new($xml))",
-                    xml_esc(&summary),
-                    xml_esc(&body)
-                );
+                let toast_xml = build_windows_toast_xml(&summary, &body);
                 let _ = std::process::Command::new("powershell")
                     .args([
                         "-NoProfile",
@@ -4465,8 +4734,9 @@ pub fn send_desktop_notification(summary: &str, body: &str) {
                         "-WindowStyle",
                         "Hidden",
                         "-Command",
-                        &ps_script,
+                        WINDOWS_TOAST_SCRIPT,
                     ])
+                    .env("BRETT_TOAST_XML", &toast_xml)
                     .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -5325,5 +5595,255 @@ mod tests {
             list[0].image_url.as_deref(),
             Some("https://image.lichess1.org/display?fmt=webp&h=400&op=thumbnail&path=relay:tata.png")
         );
+    }
+
+    #[test]
+    fn windows_toast_xml_escapes_untrusted_text_and_isolates_script() {
+        let summary = "A\u{2018}B\u{2019}C\u{201A}D\u{201B}E & <tag> \"q\" 's'";
+        let body = "line1\nline2\r\n$(calc); & < > \" ' \0\u{0007}\u{FFFE}\u{FFFF}tail";
+        let xml = build_windows_toast_xml(summary, body);
+        assert_eq!(
+            xml,
+            concat!(
+                "<toast><visual><binding template=\"ToastText02\">",
+                "<text id=\"1\">A\u{2018}B\u{2019}C\u{201A}D\u{201B}E &amp; &lt;tag&gt; &quot;q&quot; &apos;s&apos;</text>",
+                "<text id=\"2\">line1 line2  $(calc); &amp; &lt; &gt; &quot; &apos; tail</text>",
+                "</binding></visual></toast>"
+            )
+        );
+        assert!(!xml.contains('\0'));
+        assert!(!xml.contains('\n'));
+        assert!(!xml.contains('\r'));
+        assert!(!xml.contains('\u{0007}'));
+        assert!(!xml.contains('\u{FFFE}'));
+        assert!(!xml.contains('\u{FFFF}'));
+        assert!(xml.contains("$(calc);"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("$env:BRETT_TOAST_XML"));
+        assert!(!WINDOWS_TOAST_SCRIPT.contains("$xml.LoadXml('"));
+
+        assert_eq!(
+            xml_escape_text("a\u{0001}\u{001F}\u{FFFE}\u{FFFF}b\tc\nd\re"),
+            "ab c d e"
+        );
+        assert_eq!(xml_escape_text("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
+    }
+
+    #[test]
+    fn gvariant_escape_filters_nul_controls_and_escapes_quotes() {
+        let escaped = gvariant_escape("a\0b\nc\rd\te\x07f'g\\h");
+        assert_eq!(escaped, "ab c d e f\\'g\\\\h");
+        assert!(!escaped.contains('\0'));
+        assert_eq!(gvariant_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn live_watchlist_batch_round_helpers() {
+        let mut wl = LiveWatchlist::default();
+        assert!(wl.set_round_watched(" r1 ", true));
+        assert!(!wl.set_round_watched("r1", true));
+        assert!(wl.is_round_watched("r1"));
+        assert!(!wl.set_round_watched("", true));
+        assert!(!wl.set_round_watched("   ", true));
+
+        assert_eq!(
+            wl.set_rounds_watched(
+                &[
+                    "r2".to_string(),
+                    "r3".to_string(),
+                    "r1".to_string(),
+                    " ".to_string(),
+                    "r3".to_string(),
+                ],
+                true
+            ),
+            2
+        );
+        assert_eq!(
+            wl.rounds,
+            vec!["r1".to_string(), "r2".to_string(), "r3".to_string()]
+        );
+        assert_eq!(
+            wl.set_rounds_watched(&["r1".to_string(), "missing".to_string()], false),
+            1
+        );
+        assert!(!wl.is_round_watched("r1"));
+        assert!(wl.remove_round(" r2 "));
+        assert!(!wl.remove_round("r2"));
+        assert!(!wl.remove_round(""));
+        assert_eq!(wl.rounds, vec!["r3".to_string()]);
+        assert!(wl.set_round_watched("r3", false));
+        assert!(!wl.set_round_watched("r3", false));
+        assert!(wl.rounds.is_empty());
+    }
+
+    #[test]
+    fn parse_lichess_broadcast_standings_sorts_and_extracts_stats() {
+        let payload = json!([
+            {
+                "name": "bob",
+                "rank": 2,
+                "score": 4.5,
+                "rating": 2400,
+                "tiebreaks": [{"extendedCode": "BH", "description": "Buchholz", "points": 11.0}],
+                "ratingDiffs": {"rapid": -3},
+                "performances": {"rapid": {"rating": 2410, "isUncertain": true}}
+            },
+            {
+                "name": "Cara",
+                "rank": 2,
+                "score": 4.5,
+                "rating": 2450,
+                "tiebreaks": [{"extendedCode": "BH", "description": "Buchholz", "points": 11.0}]
+            },
+            {"score": 3.0},
+            "junk",
+            {
+                "name": "dave",
+                "rank": 2,
+                "score": 4.5,
+                "rating": 2600,
+                "tiebreaks": [{"extendedCode": "BH", "description": "Buchholz", "points": 10.0}]
+            },
+            {
+                "name": "carol",
+                "rank": 2,
+                "score": 4.5,
+                "rating": 2450,
+                "tiebreaks": [{"extendedCode": "BH", "description": "Buchholz", "points": 11.0}]
+            },
+            {
+                "name": "alice",
+                "rank": 1,
+                "score": 5.0,
+                "rating": 2500,
+                "tiebreaks": [{"extendedCode": "BH", "description": "Buchholz", "points": 12.0}],
+                "ratingDiffs": {"standard": 7},
+                "performances": {"standard": {"rating": 2700, "isUncertain": false}}
+            },
+            {
+                "name": "ranked3",
+                "rank": 3,
+                "score": 5.5,
+                "rating": 2000
+            },
+            {
+                "name": "Unranked High",
+                "score": 6.5,
+                "rating": 2300
+            },
+            {
+                "name": "unranked low",
+                "score": 6.0,
+                "rating": 2300
+            }
+        ]);
+        let rows = parse_lichess_broadcast_standings("tid1", "Tata Steel", &payload).unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "alice",
+                "Cara",
+                "carol",
+                "bob",
+                "dave",
+                "ranked3",
+                "Unranked High",
+                "unranked low"
+            ]
+        );
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0].tour_id, "tid1");
+        assert_eq!(rows[0].tour_name, "Tata Steel");
+        assert_eq!(rows[0].rating_diff, Some(7));
+        assert_eq!(rows[0].performance, Some(2700));
+        assert!(!rows[0].performance_uncertain);
+        let bob = rows.iter().find(|r| r.name == "bob").unwrap();
+        assert_eq!(bob.rating_diff, Some(-3));
+        assert_eq!(bob.performance, Some(2410));
+        assert!(bob.performance_uncertain);
+        assert!(parse_lichess_broadcast_standings("tid1", "T", &json!({})).is_err());
+        assert!(parse_lichess_broadcast_standings("tid1", "T", &json!([])).is_err());
+    }
+
+    #[test]
+    fn parse_broadcast_round_activity_detects_move_start() {
+        let empty_future = json!({
+            "tour": {"name": "Candidates 2026"},
+            "round": {"name": "Round 9", "ongoing": false, "finished": false},
+            "games": []
+        });
+        let activity = parse_broadcast_round_activity("r9", &empty_future);
+        assert_eq!(
+            activity,
+            BroadcastRoundActivity {
+                round_id: "r9".to_string(),
+                tour_name: "Candidates 2026".to_string(),
+                round_name: "Round 9".to_string(),
+                ongoing: false,
+                finished: false,
+                total_games: 0,
+                games_with_moves: 0,
+            }
+        );
+        assert!(!activity.has_moves_started());
+
+        let fallback = parse_broadcast_round_activity("rfallback", &json!({}));
+        assert_eq!(fallback.tour_name, "Broadcast");
+        assert_eq!(fallback.round_name, "rfallback");
+        assert_eq!(fallback.total_games, 0);
+        assert!(!fallback.has_moves_started());
+
+        let starting_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let pairings = json!({
+            "tour": {"name": "Candidates 2026"},
+            "round": {"name": "Round 1", "ongoing": true, "finished": false},
+            "games": [
+                {"id": "g1", "fen": starting_fen},
+                {"id": "g2", "fen": starting_fen, "lastMove": "   "},
+                {"id": "g3"}
+            ]
+        });
+        let activity = parse_broadcast_round_activity("r1", &pairings);
+        assert_eq!(activity.total_games, 3);
+        assert_eq!(activity.games_with_moves, 0);
+        assert!(!activity.has_moves_started());
+        assert!(activity.ongoing);
+        assert!(!activity.finished);
+
+        let first_move = json!({
+            "tour": {"name": "Candidates 2026"},
+            "round": {"name": "Round 1", "ongoing": true, "finished": false},
+            "games": [
+                {"id": "g1", "fen": starting_fen, "lastMove": "e2e4"},
+                {"id": "g2", "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"},
+                {"id": "g3", "fen": starting_fen}
+            ]
+        });
+        let activity = parse_broadcast_round_activity("r1", &first_move);
+        assert_eq!(activity.total_games, 3);
+        assert_eq!(activity.games_with_moves, 2);
+        assert!(activity.has_moves_started());
+
+        let chess960_start = json!({
+            "tour": {"name": "Freestyle 2026"},
+            "round": {"name": "Round 1", "ongoing": true, "finished": false},
+            "games": [
+                {"id": "g960", "fen": "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w KQkq - 0 1"}
+            ]
+        });
+        let act960 = parse_broadcast_round_activity("r960", &chess960_start);
+        assert_eq!(act960.total_games, 1);
+        assert_eq!(act960.games_with_moves, 0);
+        assert!(!act960.has_moves_started());
+
+        let mixed_tb = json!([
+            {"name": "A", "rank": 1, "score": 5.0, "rating": 2600, "tiebreaks": [{"extendedCode": "BH", "points": 10.0}]},
+            {"name": "B", "rank": 1, "score": 5.0, "rating": 2500},
+            {"name": "C", "rank": 1, "score": 5.0, "rating": 2400, "tiebreaks": [{"extendedCode": "BH", "points": 12.0}]}
+        ]);
+        let sorted_mixed = parse_lichess_broadcast_standings("tid2", "Mixed", &mixed_tb).unwrap();
+        let mixed_names: Vec<&str> = sorted_mixed.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(mixed_names, vec!["C", "A", "B"]);
     }
 }
