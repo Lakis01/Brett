@@ -4230,7 +4230,10 @@ impl App {
         visuals.widgets.active.bg_fill = Color32::from_rgb(0x2F, 0x35, 0x42);
         visuals.selection.bg_fill = SELECT_BG;
         visuals.selection.stroke = Stroke::new(1.0, SELECT_ACCENT);
-        cc.egui_ctx.set_visuals(visuals);
+        // Brett only has a dark palette. Pin the theme so that egui does not switch
+        // to its default light style when the system reports a light theme.
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
         fonts::install(&cc.egui_ctx);
         #[cfg(not(test))]
         league_import::clear_ephemeral_pgn_cache();
@@ -69360,6 +69363,8 @@ mod tests {
         );
     }
 
+    // The sample paths are only absolute on Unix.
+    #[cfg(unix)]
     #[test]
     fn parse_xdg_documents_dir_handles_home_expansion_absolute_and_comments() {
         let home = PathBuf::from("/home/tester");
