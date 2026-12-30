@@ -989,7 +989,7 @@ const PLAYERS_HEADER_LEN: usize = 80;
 ///
 /// The index is never written next to a database or PGN file in the cache
 /// layout: the file is `<hash>.brettplayers` under `~/.cache/brett/players/`
-/// (or `$XDG_CACHE_HOME/brett/players/`) where `<hash>` is the same FNV-1a of
+/// (or `<cache>/brett/players/`) where `<hash>` is the same FNV-1a of
 /// the canonical source path used for position indexes. The `SourceMeta`
 /// fingerprint (len + mtime) inside the file still decides freshness.
 pub fn players_cache_path(source: &Path) -> PathBuf {

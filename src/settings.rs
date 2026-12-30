@@ -247,7 +247,9 @@ fn read_proc_meminfo_mb() -> Option<u32> {
         .trim()
         .parse::<u64>()
         .ok()?;
-    u32::try_from(bytes / (1024 * 1024)).ok().filter(|&mb| mb > 0)
+    u32::try_from(bytes / (1024 * 1024))
+        .ok()
+        .filter(|&mb| mb > 0)
 }
 
 #[cfg(target_os = "windows")]
@@ -2610,27 +2612,27 @@ impl CloudPrefs {
     }
 }
 
-/// `$XDG_CONFIG_HOME/brett/engine.json`, or `$HOME/.config/...`.
+/// `<config>/brett/engine.json`, or `$HOME/.config/...`.
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|path| path.join("engine.json"))
 }
 
-/// `$XDG_CONFIG_HOME/brett/references.json`, or `$HOME/.config/...`.
+/// `<config>/brett/references.json`, or `$HOME/.config/...`.
 pub fn cloud_path() -> Option<PathBuf> {
     config_dir().map(|path| path.join("references.json"))
 }
 
-/// `$XDG_CONFIG_HOME/brett/preparation.json`, or `$HOME/.config/...`.
+/// `<config>E/brett/preparation.json`, or `$HOME/.config/...`.
 pub fn preparation_path() -> Option<PathBuf> {
     config_dir().map(|path| path.join("preparation.json"))
 }
 
-/// `$XDG_CONFIG_HOME/brett/display.json`, or `$HOME/.config/...`.
+/// `<config>/brett/display.json`, or `$HOME/.config/...`.
 pub fn display_path() -> Option<PathBuf> {
     config_dir().map(|path| path.join("display.json"))
 }
 
-/// `$XDG_CONFIG_HOME/brett/leagues.json`, or `$HOME/.config/...`.
+/// `<config>/brett/leagues.json`, or `$HOME/.config/...`.
 pub fn leagues_path() -> Option<PathBuf> {
     config_dir().map(|path| path.join("leagues.json"))
 }
@@ -2836,138 +2838,33 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Platform-appropriate configuration directory for Brett.
-///
-/// Honors `XDG_CONFIG_HOME` when set. On macOS, preserves an existing
-/// `~/.config/brett` directory for seamless migration before falling back to
-/// `~/Library/Application Support/Brett`. On Windows, uses `%APPDATA%\Brett`.
+/// Gets the config directory using [`dirs`], then appends 'brett'
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
+    if cfg!(test) {
         Some(std::env::temp_dir().join(format!("brett-test-config-{}", std::process::id())))
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return Some(xdg.join("brett"));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(appdata) = std::env::var_os("APPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return Some(appdata.join("Brett"));
-            }
-            return home_dir().map(|h| h.join("AppData").join("Roaming").join("Brett"));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let home = home_dir()?;
-            let legacy = home.join(".config").join("brett");
-            if legacy.exists() {
-                return Some(legacy);
-            }
-            return Some(home.join("Library").join("Application Support").join("Brett"));
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let home = home_dir()?;
-            Some(home.join(".config").join("brett"))
-        }
+    } else {
+        dirs::config_local_dir().map(|x| x.join("brett"))
     }
 }
 
-/// Platform-appropriate cache directory for Brett.
-///
-/// Honors `XDG_CACHE_HOME` when set. On macOS, preserves an existing
-/// `~/.cache/brett` directory before falling back to `~/Library/Caches/Brett`.
-/// On Windows, uses `%LOCALAPPDATA%\Brett\cache`.
+/// Finds the cache dir using [`dirs`], then appends 'brett'
 #[must_use]
 pub fn cache_dir() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
+    if cfg!(test) {
         Some(std::env::temp_dir().join(format!("brett-test-cache-{}", std::process::id())))
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return Some(xdg.join("brett"));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return Some(local.join("Brett").join("cache"));
-            }
-            return home_dir().map(|h| {
-                h.join("AppData")
-                    .join("Local")
-                    .join("Brett")
-                    .join("cache")
-            });
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let home = home_dir()?;
-            let legacy = home.join(".cache").join("brett");
-            if legacy.exists() {
-                return Some(legacy);
-            }
-            return Some(home.join("Library").join("Caches").join("Brett"));
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let home = home_dir()?;
-            Some(home.join(".cache").join("brett"))
-        }
+    } else {
+        dirs::cache_dir().map(|p| p.join("brett"))
     }
 }
 
 /// Platform-appropriate persistent data directory for Brett.
 #[must_use]
 pub fn data_dir() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
+    if cfg!(test) {
         Some(std::env::temp_dir().join(format!("brett-test-data-{}", std::process::id())))
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return Some(xdg.join("brett"));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return Some(local.join("Brett").join("data"));
-            }
-            return home_dir().map(|h| h.join("AppData").join("Local").join("Brett").join("data"));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let home = home_dir()?;
-            return Some(home.join("Library").join("Application Support").join("Brett"));
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let home = home_dir()?;
-            Some(home.join(".local").join("share").join("brett"))
-        }
+    } else {
+        dirs::data_local_dir().map(|p| p.join("brett"))
     }
 }
 

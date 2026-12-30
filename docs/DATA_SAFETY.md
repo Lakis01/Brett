@@ -61,13 +61,13 @@ provenance are documented in [SCID.md](SCID.md), [CBH.md](CBH.md), and
 Player and reference position indexes live only under:
 
 ```text
-$XDG_CACHE_HOME/brett/index/       (or ~/.cache/brett/index/)
+<config>/brett/index/       (or ~/.cache/brett/index/)
 ```
 
 Online imports live only under:
 
 ```text
-$XDG_CACHE_HOME/brett/online/      (or ~/.cache/brett/online/)
+<config>/brett/online/      (or ~/.cache/brett/online/)
 ```
 
 User preferences, including the selected UCI engine path, thread count, hash
@@ -75,10 +75,10 @@ size, display choices, reference-database settings, correspondence-database
 settings, and the optional Lichess token, live under:
 
 ```text
-$XDG_CONFIG_HOME/brett/engine.json       (or ~/.config/brett/engine.json)
-$XDG_CONFIG_HOME/brett/display.json      (or ~/.config/brett/display.json)
-$XDG_CONFIG_HOME/brett/preparation.json  (or ~/.config/brett/preparation.json)
-$XDG_CONFIG_HOME/brett/references.json   (or ~/.config/brett/references.json)
+<config>/brett/engine.json       (or ~/.config/brett/engine.json)
+<config>/brett/display.json      (or ~/.config/brett/display.json)
+<config>/brett/preparation.json  (or ~/.config/brett/preparation.json)
+<config>/brett/references.json   (or ~/.config/brett/references.json)
 ```
 
 `references.json` can contain a Lichess token and account names. Never commit

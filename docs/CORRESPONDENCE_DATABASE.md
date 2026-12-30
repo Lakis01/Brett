@@ -61,7 +61,7 @@ database**; the setting is stored in `preparation.json` beside the other
 preparation preferences. `BRETT_CORRESPONDENCE` overrides the saved path. With
 no saved choice, Brett looks for the bundled snapshot in a source checkout and
 then for the conventional local copy. The first open builds a position index in
-the background and caches it under `$XDG_CACHE_HOME/brett/index/`; later opens
+the background and caches it under `<cache>/brett/index/`; later opens
 memory-map the cached `.brettpos` file. At runtime the source triple is never
 modified; snapshot maintenance rewrites it only before a release.
 

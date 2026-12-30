@@ -283,10 +283,10 @@ Reference indexing is optional and background-only:
 4. Once ready, the panel uses the reference prior and shows the window, game
    count, and position count.
 
-Reference indexes live under `$XDG_CACHE_HOME/brett/index/` with a tagged
+Reference indexes live under `<cache>/brett/index/` with a tagged
 filename. They can never be confused with the player's own index or another
 player's rating window. Settings are stored in
-`$XDG_CONFIG_HOME/brett/preparation.json`. Source databases are read-only; all
+`<config>/brett/preparation.json`. Source databases are read-only; all
 writes go to the cache directory.
 
 If the reference is disabled, missing, fails to build, contains no rated games

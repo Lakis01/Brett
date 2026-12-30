@@ -34,6 +34,7 @@ tar = "0.4"
 sha2 = "0.10"
 rfd = "0.18.0"
 chesstal = { version = "0.1.1", default-features = false, optional = true }
+dirs = "7.0.0"
 
 [features]
 default = ["image-import"]

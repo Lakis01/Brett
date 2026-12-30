@@ -10855,7 +10855,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.correspondence_download_rx = Some(rx);
         self.correspondence_download_status = "Connecting to repository…".to_string();
-        let target_dir = xdg_data_dir()
+        let target_dir = appdata_dir()
             .map(|d| d.join("brett/databases/iccf"))
             .unwrap_or_else(|| PathBuf::from("databases/iccf"));
         let ctx = ctx.clone();
@@ -31138,8 +31138,8 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label("Executable");
                             let width = (ui.available_width() - 8.0).max(120.0);
-                            let hint = if sel == 0 {
-                                "/usr/bin/stockfish"
+                            let hint = if sel == 0 && cfg!(target_os = "linux") {
+                                    "/usr/bin/stockfish"
                             } else {
                                 "Path to engine executable"
                             };
@@ -64522,6 +64522,16 @@ fn home_path(relative: &str) -> Option<PathBuf> {
     }
 }
 
+fn downloads_path() -> Option<PathBuf> {
+    dirs::download_dir()
+}
+
+/// Trys to get a portable documents path using [`dirs`]
+/// If it doesn't work, just fallback to '.'
+fn documents_path() -> PathBuf {
+    dirs::document_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// The reference database used when no explicit choice has been saved.
 /// `BRETT_REFERENCE` wins, then a conventional Mega Database location.
 fn default_reference_path() -> Option<PathBuf> {
@@ -64589,20 +64599,21 @@ fn default_correspondence_path() -> Option<PathBuf> {
     let executable = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf));
+    let downloads_path = downloads_path();
     let candidates = [
         Some(PathBuf::from("databases/iccf/Correspondence_2350.si4")),
         Some(manifest.join("Correspondence_2350.si4")),
         executable.map(|dir| dir.join("databases/iccf/Correspondence_2350.si4")),
-        xdg_data_dir().map(|dir| dir.join("brett/databases/iccf/Correspondence_2350.si4")),
-        home_path("Downloads/Brett Resources/Correspondence Database/Correspondence_2350.si4"),
-        home_path("Downloads/CBH/Pimped Correspondence Database.cbh"),
+        appdata_dir().map(|dir| dir.join("brett/databases/iccf/Correspondence_2350.si4")),
+        downloads_path.as_ref().map(|f| f.join("Brett Resources/Correspondence Database/Correspondence_2350.si4")),
+        downloads_path.map(|f| f.join("CBH/Pimped Correspondence Database.cbh")),
     ];
     env.into_iter()
         .chain(candidates.into_iter().flatten())
         .find(|path| path.exists())
 }
 
-fn xdg_data_dir() -> Option<PathBuf> {
+fn appdata_dir() -> Option<PathBuf> {
     crate::settings::data_dir()
 }
 
@@ -65093,109 +65104,6 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             | "LPT8"
             | "LPT9"
     )
-}
-
-/// Parse `XDG_DOCUMENTS_DIR` from an XDG `user-dirs.dirs` file.
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-fn parse_xdg_documents_dir(contents: &str, home: &Path) -> Option<PathBuf> {
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("XDG_DOCUMENTS_DIR=") else {
-            continue;
-        };
-        let raw_val = rest.trim();
-        let unquoted = raw_val
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(raw_val);
-        let mut unescaped = String::with_capacity(unquoted.len());
-        let mut chars = unquoted.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('"') => unescaped.push('"'),
-                    Some('\\') => unescaped.push('\\'),
-                    Some(other) => {
-                        unescaped.push('\\');
-                        unescaped.push(other);
-                    }
-                    None => unescaped.push('\\'),
-                }
-            } else {
-                unescaped.push(ch);
-            }
-        }
-        let path = if unescaped == "$HOME" {
-            home.to_path_buf()
-        } else if let Some(rel) = unescaped.strip_prefix("$HOME/") {
-            home.join(rel)
-        } else {
-            PathBuf::from(unescaped)
-        };
-        return path.is_absolute().then_some(path);
-    }
-    None
-}
-
-/// User's Documents folder, falling back to the home directory when it does
-/// not exist. Print exports default here so a compiled PDF is easy to find.
-fn documents_path() -> PathBuf {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(dir) = std::env::var_os("XDG_DOCUMENTS_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_dir())
-        {
-            return dir;
-        }
-        if let Some(home) = crate::settings::home_dir() {
-            let user_dirs = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".config"))
-                .join("user-dirs.dirs");
-            if let Ok(contents) = std::fs::read_to_string(user_dirs)
-                && let Some(dir) =
-                    parse_xdg_documents_dir(&contents, &home).filter(|p| p.is_dir())
-            {
-                return dir;
-            }
-        }
-        home_path("Documents")
-            .filter(|path| path.is_dir())
-            .or_else(|| home_path("").filter(|path| path.is_dir()))
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        home_path("Documents")
-            .filter(|path| path.is_dir())
-            .or_else(|| home_path("").filter(|path| path.is_dir()))
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(dir) = home_path("Documents").filter(|path| path.is_dir()) {
-            return dir;
-        }
-        for var in ["OneDrive", "OneDriveConsumer"] {
-            if let Some(dir) = std::env::var_os(var)
-                .filter(|v| !v.is_empty())
-                .map(|v| PathBuf::from(v).join("Documents"))
-                .filter(|p| p.is_dir())
-            {
-                return dir;
-            }
-        }
-        home_path("OneDrive\\Documents")
-            .filter(|path| path.is_dir())
-            .or_else(|| home_path("").filter(|path| path.is_dir()))
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
 }
 
 fn send_os_notification(title: &str, body: &str) {
@@ -70268,43 +70176,6 @@ mod tests {
         assert_eq!(
             app.default_print_export_path(),
             temp_dir.join("Paul Morphy - Duke Karl and Count Isouard.typ")
-        );
-    }
-
-    // The sample paths are only absolute on Unix.
-    #[cfg(unix)]
-    #[test]
-    fn parse_xdg_documents_dir_handles_home_expansion_absolute_and_comments() {
-        let home = PathBuf::from("/home/tester");
-        let sample = "\
-# This file is written by xdg-user-dirs-update
-XDG_DESKTOP_DIR=\"$HOME/Desktop\"
-XDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"
-";
-        assert_eq!(
-            parse_xdg_documents_dir(sample, &home),
-            Some(PathBuf::from("/home/tester/Dokumente"))
-        );
-
-        assert_eq!(
-            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\n", &home),
-            Some(PathBuf::from("/home/tester/Documents"))
-        );
-        assert_eq!(
-            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"/mnt/docs/\\\"chess\\\"\"\n", &home),
-            Some(PathBuf::from("/mnt/docs/\"chess\""))
-        );
-        assert_eq!(
-            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"$HOME\"\n", &home),
-            Some(PathBuf::from("/home/tester"))
-        );
-        assert_eq!(
-            parse_xdg_documents_dir("# XDG_DOCUMENTS_DIR=\"$HOME/Ignored\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n", &home),
-            None
-        );
-        assert_eq!(
-            parse_xdg_documents_dir("XDG_DOCUMENTS_DIR=\"relative/docs\"\n", &home),
-            None
         );
     }
 

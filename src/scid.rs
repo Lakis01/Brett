@@ -184,7 +184,7 @@ impl ScidLibrary {
 
         // Best-effort `.brettacc` CSR sidecar for O(1) event/player lookups.
         // Never write into the database directory on open; auto-built sidecars
-        // live under `$XDG_CACHE_HOME/brett/scid/`.
+        // live under `<cache-dir>/brett/scid/`.
         let accelerator = ScidAccelerator::load(path).ok().flatten().or_else(|| {
             let sidecar = ScidAccelerator::cache_path_for(path);
             let library = ScidLibrary {
