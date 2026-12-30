@@ -28,6 +28,7 @@ modules:
       - install -Dm644 tmp/com.lakis01.brett.desktop -t /app/share/applications/
       - install -Dm644 tmp/com.lakis01.brett.metainfo.xml -t /app/share/metainfo/
       - install -Dm644 tmp/com.lakis01.brett.png /app/share/icons/hicolor/256x256/apps/com.lakis01.brett.png
+      - install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t /app/share/doc/brett/
     sources:
       - type: dir
         path: ../..

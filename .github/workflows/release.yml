@@ -75,7 +75,7 @@ jobs:
           cp assets/brett.desktop "${ARCHIVE_DIR}/"
           cp assets/brett.appdata.xml "${ARCHIVE_DIR}/"
           cp assets/brett.png "${ARCHIVE_DIR}/"
-          cp README.md LICENSE "${ARCHIVE_DIR}/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "${ARCHIVE_DIR}/"
           tar -czf "${ARCHIVE_DIR}.tar.gz" "${ARCHIVE_DIR}"
 
       - name: Build Debian package (.deb)
@@ -106,7 +106,7 @@ jobs:
           cp assets/brett.desktop "${DEB_DIR}/usr/share/applications/"
           cp assets/brett.appdata.xml "${DEB_DIR}/usr/share/metainfo/brett.appdata.xml"
           cp assets/brett.png "${DEB_DIR}/usr/share/icons/hicolor/128x128/apps/brett.png"
-          cp README.md LICENSE "${DEB_DIR}/usr/share/doc/brett/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "${DEB_DIR}/usr/share/doc/brett/"
 
           dpkg-deb --build "${DEB_DIR}" "brett_${VERSION}_amd64.deb"
 
@@ -117,7 +117,9 @@ jobs:
           mkdir -p "${APPDIR}/usr/bin"
           mkdir -p "${APPDIR}/usr/share/metainfo"
           mkdir -p "${APPDIR}/usr/share/icons/hicolor/128x128/apps"
+          mkdir -p "${APPDIR}/usr/share/doc/brett"
 
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "${APPDIR}/usr/share/doc/brett/"
           cp "target/${{ matrix.target }}/release/brett" "${APPDIR}/usr/bin/brett"
           cp assets/brett.desktop "${APPDIR}/"
           cp assets/brett.appdata.xml "${APPDIR}/usr/share/metainfo/brett.appdata.xml"
@@ -198,7 +200,7 @@ jobs:
           ZIP_DIR="brett-v${VERSION}-${{ matrix.target }}"
           mkdir -p "${ZIP_DIR}"
           cp "target/${{ matrix.target }}/release/brett.exe" "${ZIP_DIR}/"
-          cp README.md LICENSE "${ZIP_DIR}/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "${ZIP_DIR}/"
           7z a "${ZIP_DIR}.zip" "${ZIP_DIR}"
 
       - name: Upload artifacts
@@ -250,6 +252,7 @@ jobs:
 
           cp "target/${{ matrix.target }}/release/brett" "${APP}/Contents/MacOS/brett"
           chmod +x "${APP}/Contents/MacOS/brett"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "${APP}/Contents/Resources/"
 
           # Generate Brett.icns from assets/brett.png using built-in macOS tools.
           ICONSET="Brett.iconset"
