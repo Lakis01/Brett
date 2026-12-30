@@ -25,7 +25,7 @@ const DATABASE_EXTENSIONS: &[&str] = &["cbh", "cbg", "cba", "cbp", "cbt", "cbc",
 /// Materialise the database members of `archive` and return the path of the
 /// extracted `.cbh`.
 ///
-/// The cache lives under `$XDG_CACHE_HOME/brett/cbv` (or the platform cache
+/// The cache lives under `<config>/brett/cbv` (or the platform cache
 /// fallback).  It is keyed by the archive's canonical path, size and mtime, so
 /// replacing the archive never silently reuses stale data.
 pub fn materialize(archive: &Path) -> Result<PathBuf> {

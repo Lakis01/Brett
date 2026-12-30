@@ -3518,7 +3518,7 @@ pub fn resolve_league_url(input: &str) -> Result<ResolvedLeagueUrl> {
 }
 
 /// Directory for cached league listings and PGN downloads
-/// (`$XDG_CACHE_HOME/brett/league_cache` or `~/.cache/brett/league_cache`).
+/// (`<cache-dir>/brett/league_cache` or `~/.cache/brett/league_cache`).
 #[must_use]
 pub fn league_cache_dir() -> PathBuf {
     #[cfg(test)]

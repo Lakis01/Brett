@@ -407,7 +407,7 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
   Chess.com has no bulk PGN endpoint, so Brett combines up to 36 recent monthly
   archives. ChessABC searches by player name or FIDE id.
 - Imports are capped at 5,000 games and cached under
-  `$XDG_CACHE_HOME/brett/online/`. Nothing is written next to a source database.
+  `<cache-dir>/brett/online/`. Nothing is written next to a source database.
 
 ### Tree, cloud evaluation, and online accounts
 
@@ -464,8 +464,7 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
 - Choose the engine's **Threads** and **Hash / RAM** size (up to 32,768 MB),
   then press **Apply & restart**. The settings are sent as UCI `setoption`
   commands when the engine advertises those options, saved in
-  `$XDG_CONFIG_HOME/brett/engine.json` (or
-  `~/.config/brett/engine.json`), and reused at the next launch. Display and
+  `<config>/brett/engine.json`, and reused at the next launch. Display and
   preparation/reference settings are stored in `display.json` and
   `preparation.json` beside it.
 - Choose depth or time, 1–5 MultiPV lines, and auto-analysis on position change.
@@ -633,8 +632,8 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
   **Show PGN tags** (on by default), **Show annotations** (off by default; toggle
   anytime via **Annotate** or `A`), **Game category colors** (Classical, Rapid,
   Blitz, Online), and **Preview moves on hover** (off by default). Custom player
-  portraits live in `$XDG_CONFIG_HOME/brett/portraits/` and custom position
-  presets live in `$XDG_CONFIG_HOME/brett/custom_structures.json`, so both
+  portraits live in `<config>/brett/portraits/` and custom position
+  presets live in `<config>/brett/custom_structures.json`, so both
   persist across builds and updates. Photo data is not redistributed with Brett;
   see [docs/PHOTOS.md](docs/PHOTOS.md) and
   [docs/CHAMPIONS.md](docs/CHAMPIONS.md).

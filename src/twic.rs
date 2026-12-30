@@ -734,7 +734,6 @@ pub fn resolve_prep_issue_numbers(span: &TwicPrepSpan, issues: &[TwicIssue]) -> 
 }
 
 /// Directory for cached TWIC catalog & immutable weekly `.pgn` files
-/// (`$XDG_CACHE_HOME/brett/twic_cache` or `~/.cache/brett/twic_cache`).
 #[must_use]
 pub fn twic_cache_dir() -> PathBuf {
     #[cfg(test)]

@@ -315,6 +315,6 @@ complete classic multi-file database from the ordered session:
 The conventional `$HOME/Downloads/CBH/` sample directory and the user's chess
 database tree are strictly read-only. Brett opens every source file with
 `File::open` and writes only derived position indexes under
-`$XDG_CACHE_HOME/brett/index/`. Add extra protected roots with
+`<cache>/brett/index/`. Add extra protected roots with
 `BRETT_READ_ONLY_ROOTS`. For external comparisons, copy the database to
 `/tmp/opencode/` first; see [DATA_SAFETY.md](DATA_SAFETY.md).

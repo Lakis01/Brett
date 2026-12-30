@@ -75,10 +75,12 @@ sorted edge array, then a linear scan of the matching run.
 The index is never written next to the PGN or a database directory. It lives at:
 
 ```text
-$XDG_CACHE_HOME/brett/index/<fnv1a-of-canonical-path>.brettpos
+<cache>/brett/index/<fnv1a-of-canonical-path>.brettpos
 ```
 
-or `~/.cache/brett/index/` when `XDG_CACHE_HOME` is unset. The filename depends
+`cache` is being provided by the external crate `dirs`.
+
+The filename depends
 on the canonical path of the PGN, the SCID `.si` file, or the classic CBH
 `.cbh` file.
 

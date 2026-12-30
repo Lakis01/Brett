@@ -147,7 +147,7 @@ library is a PGN file and the generic library loader for SCID. The resulting
 The cache is keyed by the canonical `.si` path. Its fingerprint combines the
 lengths of all three files and the newest modification time. Changing any part
 of the triple therefore invalidates the cached position index. Cache files live
-under `$XDG_CACHE_HOME/brett/index/` (or `~/.cache/brett/index/`); nothing is
+under `<cache>/brett/index/`; nothing is
 stored beside the database.
 
 ## Limits

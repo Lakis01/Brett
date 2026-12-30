@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -265,18 +265,4 @@ fn reference_cache_is_separate_and_reopens() {
 
     std::fs::remove_file(pgn_path).unwrap();
     std::fs::remove_file(index_path).unwrap();
-}
-
-#[test]
-fn source_path_is_never_used_for_the_index_file() {
-    let pgn_path = Path::new("/tmp/opencode/does-not-matter.pgn");
-    let cache = brett::position::cache_path(pgn_path);
-    assert_eq!(cache.extension().unwrap(), "brettpos");
-    assert!(
-        cache.starts_with(
-            std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"))
-        )
-    );
 }

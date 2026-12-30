@@ -60,12 +60,14 @@ directories with Brett's writer at test time. Everything under
 Brett keeps personal state outside the repository:
 
 ```text
-$XDG_CONFIG_HOME/brett/references.json   (or ~/.config/brett/references.json)
-$XDG_CONFIG_HOME/brett/display.json
-$XDG_CONFIG_HOME/brett/preparation.json
-$XDG_CONFIG_HOME/brett/engine.json
-$XDG_CACHE_HOME/brett/                  (or ~/.cache/brett/)
+<config>/brett/references.json
+<config>/brett/display.json
+<config>/brett/preparation.json
+<config>/brett/engine.json
+<cache>/brett/
 ```
+
+`config` and `cache` are being provided by the external crate `dirs`.
 
 `references.json` can contain a Lichess token and account names.
 `preparation.json` can contain local database paths. `engine.json` can contain
@@ -136,7 +138,7 @@ Brett's built-in **position search filters** and **strategic plan illustrations*
 Brett also persists saved custom presets locally in:
 
 ```text
-$XDG_CONFIG_HOME/brett/custom_structures.json
+<config>/brett/custom_structures.json
 ```
 
 Please ensure any contributed prose or sample FENs are original and do not copy text or diagrams from copyrighted chess books.
