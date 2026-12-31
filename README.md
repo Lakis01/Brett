@@ -58,8 +58,8 @@ Brett is a free, open-source pure-Rust chess preparation and database suite buil
 
 ### Recommended Setup (Optional, ~1 min)
 
-- **ICCF Correspondence Reference Base:** Strongly recommended for opening preparation and engine verification (~88k high-level ICCF games, 2350+ Elo). Brett offers a one-click download on first launch, or grab it manually from [Lakis01/brett-correspondence_reference_base](https://github.com/Lakis01/brett-correspondence_reference_base) (includes both Git CLI and non-technical ZIP instructions and default folders; see also [ICCF database notice](#iccf-database-notice)).
-- **Personal Lichess API Token (~1 min):** Strongly recommended to unlock the full Lichess Opening Explorer (**Lichess** & **Both** tabs in **Tree**), faster account imports, and higher-limit cloud eval lookups (no scopes/permissions needed). Follow the **[1-Minute Lichess API Token Recipe](#lichess-api-token-setup)** below.
+- **ICCF Correspondence Reference Base** for opening preparation and engine verification (~88k high-level ICCF games, 2350+ Elo). Brett offers a one-click download on first launch, or grab it manually from [Lakis01/brett-correspondence_reference_base](https://github.com/Lakis01/brett-correspondence_reference_base) (includes both Git CLI and non-technical ZIP instructions and default folders; see also [ICCF database notice](#iccf-database-notice)).
+- **Personal Lichess API Token (~1 min)** to unlock the full Lichess Opening Explorer (**Lichess** & **Both** tabs in **Tree**), faster account imports, and higher-limit cloud eval lookups (no scopes/permissions needed). Follow the **[1-Minute Lichess API Token Recipe](#lichess-api-token-setup)** below.
 
 ## Performance & Benchmarks
 
