@@ -35,8 +35,8 @@ Brett is a free, open-source pure-Rust chess preparation and database suite buil
   <a href="#databases"><img src="https://img.shields.io/badge/CBH%20(.cbh)-Read%20%26%20Write-2EA043?style=flat-square" alt="CBH (.cbh) Read & Write"></a>
   <a href="#databases"><img src="https://img.shields.io/badge/SCID4%20(.si4)-Read%20%26%20Write-2EA043?style=flat-square" alt="SCID4 (.si4) Read & Write"></a>
   <a href="#databases"><img src="https://img.shields.io/badge/PGN%20(.pgn)-Read%20%26%20Write-2EA043?style=flat-square" alt="PGN (.pgn) Read & Write"></a>
-  <a href="#databases"><img src="https://img.shields.io/badge/SCID3%20(.si3)-Read-4C9AFF?style=flat-square" alt="SCID3 (.si3) Read"></a>
-  <a href="#databases"><img src="https://img.shields.io/badge/CBV%20(.cbv)-Unpack-4C9AFF?style=flat-square" alt="CBV (.cbv) Unpack"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/SCID3%20(.si3)-Read%20%26%20Write-2EA043?style=flat-square" alt="SCID3 (.si3) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/CBV%20(.cbv)-Pack%20%26%20Unpack-2EA043?style=flat-square" alt="CBV (.cbv) Pack & Unpack"></a>
 </p>
 <p align="center">
   <strong>Opening Books &amp; Print:</strong>&nbsp;
@@ -195,7 +195,7 @@ sudo dnf install \
 | --- | --- | --- |
 | [`eframe`](https://crates.io/crates/eframe) / [`egui`](https://crates.io/crates/egui) | Native immediate-mode desktop UI (Wayland & X11, glow) | MIT OR Apache-2.0 |
 | [`cozy-chess`](https://crates.io/crates/cozy-chess) | Chess rules, legal move generation, SAN/FEN | MIT |
-| [`cbvault-format`](https://crates.io/crates/cbvault-format) | ChessBase `.cbv` container unpacking | MIT |
+| [`cbvault-format`](https://crates.io/crates/cbvault-format) | ChessBase `.cbv` container reading (Brett packs stored blocks itself) | MIT |
 | [`chesstal`](https://crates.io/crates/chesstal) *(optional, default on)* | Offline 2D diagram/screenshot position recognition (`image-import` feature) | MIT |
 | [`rusqlite`](https://crates.io/crates/rusqlite) *(bundled)* | Persistent local SQLite `analysis.db` cache | MIT |
 | [`memmap2`](https://crates.io/crates/memmap2) | Memory-mapped position indexes & optional photo packs | MIT OR Apache-2.0 |
@@ -281,11 +281,12 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
   (`src/scid.rs`). Brett reads the `.si4`/`.sn4`/`.sg4` triple directly; no SCID
   installation, conversion step, or SCID code is involved. Legacy SCID3
   (`.si3`/`.sn3`/`.sg3`) uses the same reader.
-- **SCID4 export** through a native writer (`src/scid/writer.rs`).
+- **SCID4 and SCID3 export** through a native writer (`src/scid/writer.rs`).
   **File → Save database as… → SCID4** writes a new `.si4`/`.sn4`/`.sg4` triple
-  with headers, comments, clocks, NAGs, variations, and custom starts. Existing
-  triples are backed up and restored if the replacement fails; source databases
-  are never overwritten.
+  with headers, comments, clocks, NAGs, variations, and custom starts;
+  **Save database as… → SCID3** writes the legacy `.si3`/`.sn3`/`.sg3` layout
+  (128-byte index header, 46-byte entries). Existing triples are backed up and
+  restored if the replacement fails; source databases are never overwritten.
 - **Typst print export** for the current game. **File → Export current game as
   Typst…** writes A4, two-column source with a bold mainline, indented
   variations and comments, and real SVG board diagrams at user-chosen plies.
@@ -301,6 +302,12 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
   `.cba` annotations, and `.cbp`/`.cbt`/`.cbc`/`.cbs` names directly. This is
   the older multi-file format, not CBH2/2CBH. **File → Save database as… →
   Classic CBH** writes a fresh companion set.
+- **ChessBase CBV archives** (`src/cbv.rs`): Brett unpacks `.cbv` containers
+  into a classic CBH library, and packs them again — **File → Save database
+  as… → CBV** writes the classic companion set into a single `.cbv` archive
+  from any open database (PGN, SCID3/4, CBH, 2CBH), using stored (uncompressed)
+  blocks in v1, so archives are larger than ChessBase-compressed ones. CBV
+  saving is Save-As only and never rewrites the opened archive in place.
 - Lazy game loading for all three formats, a searchable game list, and a
   **Players** tab with career W/D/L, score, Elo, year range, and per-player
   game lists.
@@ -710,7 +717,7 @@ never writes to the source database.
 | `src/engine.rs` | Asynchronous UCI process, multi-slot orchestration, parser, worker threads |
 | `src/analysis_cache.rs` | Persistent SQLite `analysis.db` cache across engine families |
 | `src/book.rs` & `src/book/` | Native Polyglot (`.bin`), ChessBase (`.ctg`), Arena (`.abk`), Shredder (`.bkt`) readers |
-| `src/cbv.rs` | ChessBase `.cbv` container extraction into a classic CBH library |
+| `src/cbv.rs` | ChessBase `.cbv` container extraction into a classic CBH library, and stored-block packing of classic CBH sets |
 | `src/search.rs` & `src/structure_plans.rs` | Clean-room 64-square bitboard position search, 51 middlegame structure presets, custom overrides with JSON export/import, and 92 animated strategic plans across 16 structure families |
 | `src/repertoire.rs` & `src/srs_drills.rs` | Opening Repertoire Builder, SM-2+ & FSRS spaced-repetition drills |
 | `src/puzzles.rs` | Interactive Lichess puzzles workspace |

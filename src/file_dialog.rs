@@ -52,10 +52,10 @@ pub fn open_dialog(initial_dir: Option<&Path>) -> Option<std::path::PathBuf> {
         "Open",
         initial_dir,
         &[
-            ("Chess databases", &["pgn", "si4", "si3", "cbh", "2cbh"]),
+            ("Chess databases", &["pgn", "si4", "si3", "cbh", "cbv", "2cbh"]),
             ("PGN files", &["pgn", "PGN"]),
             ("SCID databases", &["si4", "si3"]),
-            ("ChessBase databases", &["cbh", "CBH", "2cbh", "2CBH"]),
+            ("ChessBase databases", &["cbh", "CBH", "cbv", "CBV", "2cbh", "2CBH"]),
             ("Any", &["*"]),
         ],
     )

@@ -1865,6 +1865,8 @@ impl DisplayPrefs {
             .as_deref()
         {
             Some("si4" | "scid") => "si4",
+            Some("si3" | "scid3") => "si3",
+            Some("cbv") => "cbv",
             Some("cbh") => "cbh",
             Some("pgn") => "pgn",
             _ => "2cbh",

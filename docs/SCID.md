@@ -2,8 +2,9 @@
 
 Brett reads and writes SCID databases directly. Opening a `.si4` or `.si3` file
 does not require SCID to be installed, does not convert the database to PGN,
-and never writes to the source files. Exporting creates a new SCID4 triple; the
-writer is a separate, explicit **Save database as… → SCID4** action.
+and never writes to the source files. Exporting creates a new SCID4 or legacy
+SCID3 triple; the writer is a separate, explicit **Save database as… → SCID4**
+or **Save database as… → SCID3** action.
 
 Both implementations are independent: they were written from the published
 on-disk layout and the SCID project's format documentation. No SCID source code
@@ -84,9 +85,16 @@ SCID code, or convert through PGN.
   files aside, and restores them if any step of the replacement fails.
 - The source database cannot be selected as the export target. Exporting is
   disabled while no database is open.
-- A single record is limited to 131,071 bytes, the game file to 4 GiB, and a
+- A single record is limited to 131,071 bytes (SCID4) or 65,535 bytes (SCID3,
+  whose index entry stores a plain 16-bit length), the game file to 4 GiB, and a
   database to 16,777,214 games. Chess960 and other non-standard variants are
   rejected instead of being written incorrectly.
+- The SCID3 layout shares the namebase and game-record encodings with SCID4;
+  only the index differs (128-byte header ending at the description field,
+  46-byte entries with 16-bit length and flags, no length-high byte). The
+  writer was validated by exporting a corpus with Brett, reading the `.si3`
+  triple back with SCID's own `scidpgn`, and comparing its PGN output against
+  the SCID4 export's.
 
 For diagnostics and format work, the helper exports any PGN file:
 
@@ -159,8 +167,8 @@ stored beside the database.
 - Brett reads existing databases and exports a new SCID4 triple. It does not
   edit games in place, add annotations to a source database, delete games, or
   compact databases.
-- The writer currently targets the SCID4 (version 400) layout only. It does not
-  write SCID3, and it does not implement Chess960.
+- The writer targets the SCID4 (version 400) and legacy SCID3 (version 300)
+  layouts. It does not implement Chess960.
 - Clock/evaluation annotations are not separately modelled; clocks are
   preserved as `[%clk]` text inside comments, and only textual comments and
   standard NAGs are represented in the game tree.

@@ -1,4 +1,5 @@
-//! Native writer for SCID4 databases (`.si4`/`.sn4`/`.sg4`).
+//! Native writer for SCID databases (`.si4`/`.sn4`/`.sg4` and the legacy
+//! `.si3`/`.sn3`/`.sg3` triple).
 //!
 //! The format is documented by the SCID project. This is an independent
 //! implementation written from the published on-disk layout; no SCID source
@@ -6,10 +7,14 @@
 //! game file, with a compact provisional index beside it, so exporting a large
 //! session does not require holding every record in memory.
 //!
-//! The writer emits the modern 400 layout: a 182-byte index header, 47-byte
-//! index entries, a 36-byte namebase header with front-coded names, and game
-//! records containing extra tags, an optional start FEN, the compact move
-//! stream, NAGs, variations, and trailing comment strings.
+//! The writer emits either the modern 400 layout (182-byte index header,
+//! 47-byte index entries) or the legacy 300 layout (128-byte index header,
+//! 46-byte entries with a plain 16-bit length), a 36-byte namebase header with
+//! front-coded names, and game records containing extra tags, an optional
+//! start FEN, the compact move stream, NAGs, variations, and trailing comment
+//! strings. The namebase and game-record encodings are shared between the two
+//! layouts; only the index header/entry framing and the record-length cap
+//! differ.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -28,11 +33,9 @@ use crate::scid::PieceLists;
 
 const INDEX_MAGIC: &[u8; 8] = b"Scid.si\0";
 const NAME_MAGIC: &[u8; 8] = b"Scid.sn\0";
-const INDEX_VERSION: u16 = 400;
-const INDEX_HEADER_LEN: usize = 182;
-const ENTRY_LEN: usize = 47;
 const NAME_HEADER_LEN: usize = 36;
-const MAX_GAME_LEN: usize = 131_071;
+const MAX_GAME_LEN_V4: usize = 131_071;
+const MAX_GAME_LEN_V3: usize = 65_535;
 const MAX_GAMES: usize = 16_777_214;
 const MAX_ELO: u16 = 4_000;
 const MAX_NAME_LEN: usize = 255;
@@ -63,6 +66,69 @@ pub struct ScidWriteReport {
     pub bytes: u64,
 }
 
+/// Which SCID on-disk layout to write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScidVersion {
+    /// Legacy SCID3 layout (version 300): `.si3`/`.sn3`/`.sg3`, 128-byte index
+    /// header, 46-byte entries, 16-bit record lengths.
+    V3,
+    /// Modern SCID4 layout (version 400): `.si4`/`.sn4`/`.sg4`, 182-byte index
+    /// header, 47-byte entries, 17-bit record lengths.
+    #[default]
+    V4,
+}
+
+impl ScidVersion {
+    fn index_version(self) -> u16 {
+        match self {
+            ScidVersion::V3 => 300,
+            ScidVersion::V4 => 400,
+        }
+    }
+
+    fn index_header_len(self) -> usize {
+        match self {
+            ScidVersion::V3 => 128,
+            ScidVersion::V4 => 182,
+        }
+    }
+
+    fn entry_len(self) -> usize {
+        match self {
+            ScidVersion::V3 => 46,
+            ScidVersion::V4 => 47,
+        }
+    }
+
+    fn max_game_len(self) -> usize {
+        match self {
+            ScidVersion::V3 => MAX_GAME_LEN_V3,
+            ScidVersion::V4 => MAX_GAME_LEN_V4,
+        }
+    }
+
+    fn index_extension(self) -> &'static str {
+        match self {
+            ScidVersion::V3 => "si3",
+            ScidVersion::V4 => "si4",
+        }
+    }
+
+    fn name_extension(self) -> &'static str {
+        match self {
+            ScidVersion::V3 => "sn3",
+            ScidVersion::V4 => "sn4",
+        }
+    }
+
+    fn game_extension(self) -> &'static str {
+        match self {
+            ScidVersion::V3 => "sg3",
+            ScidVersion::V4 => "sg4",
+        }
+    }
+}
+
 /// Write a SCID4 triple at `path` (which should end in `.si4`).
 ///
 /// The iterator is consumed in order. Each item is one game; returning an
@@ -72,7 +138,21 @@ pub fn write_database<I>(path: &Path, description: &str, games: I) -> Result<Sci
 where
     I: IntoIterator<Item = Result<Game>>,
 {
-    let mut writer = ScidWriter::create(path, description)?;
+    write_database_with_version(path, description, ScidVersion::V4, games)
+}
+
+/// Write a SCID triple at `path` in the given layout (`path` must end in
+/// `.si4` for [`ScidVersion::V4`] or `.si3` for [`ScidVersion::V3`]).
+pub fn write_database_with_version<I>(
+    path: &Path,
+    description: &str,
+    version: ScidVersion,
+    games: I,
+) -> Result<ScidWriteReport>
+where
+    I: IntoIterator<Item = Result<Game>>,
+{
+    let mut writer = ScidWriter::create(path, description, version)?;
     for game in games {
         writer.add_game(&game?)?;
     }
@@ -93,18 +173,20 @@ struct ScidWriter {
     games: usize,
     game_offset: u64,
     description: String,
+    version: ScidVersion,
     guard: TempGuard,
 }
 
 impl ScidWriter {
-    fn create(path: &Path, description: &str) -> Result<Self> {
+    fn create(path: &Path, description: &str, version: ScidVersion) -> Result<Self> {
         if !path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("si4"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(version.index_extension()))
         {
             bail!(
-                "SCID export target must end in .si4 (got {})",
+                "SCID export target must end in .{} (got {})",
+                version.index_extension(),
                 path.display()
             );
         }
@@ -116,8 +198,8 @@ impl ScidWriter {
         }
 
         let target = path.to_path_buf();
-        let name_target = target.with_extension("sn4");
-        let game_target = target.with_extension("sg4");
+        let name_target = target.with_extension(version.name_extension());
+        let game_target = target.with_extension(version.game_extension());
         let unique = format!(
             "{}-{}",
             std::process::id(),
@@ -169,6 +251,7 @@ impl ScidWriter {
             games: 0,
             game_offset: 0,
             description: description.to_string(),
+            version,
             guard,
         })
     }
@@ -178,13 +261,13 @@ impl ScidWriter {
             bail!("SCID databases cannot hold more than {MAX_GAMES} games");
         }
         let prepared = self.prepare_game(game)?;
-        if prepared.record.len() > MAX_GAME_LEN {
+        if prepared.record.len() > self.version.max_game_len() {
             bail!(
                 "game {} - {} needs {} bytes, but one SCID record can hold at most {}",
                 game.white(),
                 game.black(),
                 prepared.record.len(),
-                MAX_GAME_LEN
+                self.version.max_game_len()
             );
         }
         if self.game_offset > u64::from(u32::MAX) {
@@ -367,6 +450,7 @@ impl ScidWriter {
             &final_ids,
             games,
             &self.description,
+            self.version,
         )
         .context("writing the SCID index")?;
 
@@ -721,12 +805,13 @@ fn write_index(
     final_ids: &[Vec<u32>],
     games: usize,
     description: &str,
+    version: ScidVersion,
 ) -> Result<usize> {
     let mut file = BufWriter::new(
         File::create(path).with_context(|| format!("creating SCID index {}", path.display()))?,
     );
     file.write_all(INDEX_MAGIC)?;
-    file.write_all(&INDEX_VERSION.to_be_bytes())?;
+    file.write_all(&version.index_version().to_be_bytes())?;
     file.write_all(&0u32.to_be_bytes())?;
     write_u24(&mut file, games as u32)?;
     write_u24(&mut file, 2)?;
@@ -734,7 +819,11 @@ fn write_index(
     truncate_utf8_bytes(&mut description_bytes, 107);
     file.write_all(&description_bytes)?;
     file.write_all(&vec![0u8; 108 - description_bytes.len()])?;
-    file.write_all(&[0u8; 54])?;
+    // The 400 layout carries a 54-byte tail after the description field; the
+    // 300 layout's header ends at the description.
+    if version == ScidVersion::V4 {
+        file.write_all(&[0u8; 54])?;
+    }
 
     entries
         .seek(std::io::SeekFrom::Start(0))
@@ -757,7 +846,7 @@ fn write_index(
         entry.round = *final_ids[3]
             .get(entry.round as usize)
             .context("SCID round name id is out of range")?;
-        write_index_entry(&mut file, &entry)?;
+        write_index_entry(&mut file, &entry, version)?;
         written += 1;
     }
     if written != games {
@@ -768,11 +857,15 @@ fn write_index(
         .map_err(|err| err.into_error())
         .context("flushing the SCID index")?;
     file.sync_all().context("syncing the SCID index")?;
-    Ok(INDEX_HEADER_LEN + written * ENTRY_LEN)
+    Ok(version.index_header_len() + written * version.entry_len())
 }
 
-fn write_index_entry(writer: &mut impl Write, entry: &PendingEntry) -> Result<()> {
-    if entry.length > MAX_GAME_LEN as u32 {
+fn write_index_entry(
+    writer: &mut impl Write,
+    entry: &PendingEntry,
+    version: ScidVersion,
+) -> Result<()> {
+    if entry.length > version.max_game_len() as u32 {
         bail!("SCID record length {} is too large", entry.length);
     }
     let length_high = ((entry.length >> 16) as u8) << 7;
@@ -783,7 +876,13 @@ fn write_index_entry(writer: &mut impl Write, entry: &PendingEntry) -> Result<()
 
     writer.write_all(&entry.offset.to_be_bytes())?;
     writer.write_all(&((entry.length & 0xFFFF) as u16).to_be_bytes())?;
-    writer.write_all(&[length_high])?;
+    if version == ScidVersion::V4 {
+        // The 400 entry packs the length's high bit and the flags' high bits
+        // into one byte before the low 16 flag bits; the 300 entry stores the
+        // plain 16-bit length and 16-bit flags back to back. Every field
+        // after the flags sits at the same relative offset in both layouts.
+        writer.write_all(&[length_high])?;
+    }
     writer.write_all(&entry.flags.to_be_bytes())?;
     writer.write_all(&[white_black_high])?;
     writer.write_all(&((entry.white & 0xFFFF) as u16).to_be_bytes())?;
@@ -1685,6 +1784,118 @@ mod tests {
             names.push(name);
         }
         assert_eq!(names, [b"Adam".to_vec(), b"Zoe".to_vec()]);
+    }
+
+    #[test]
+    fn round_trips_v3_layout() {
+        let dir = TempDir::new();
+        let path = dir.0.join("out.si3");
+        let games = parse_pgn(
+            r#"[Event "Writer Test"]
+[Site "Test Site"]
+[Date "2026.10.27"]
+[Round "1"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+[WhiteElo "2500"]
+[BlackElo "2400"]
+[ECO "C41"]
+[Opening "Philidor Defense"]
+[Annotator "Brett"]
+[TimeControl "600+5"]
+[WhiteTitle "GM"]
+[BlackTitle "IM"]
+
+1. e4 e5 {King pawn.} 2. Nf3 (2. Bc4 Nf6) 2... d6 $1 3. d4 1-0
+"#
+            .as_bytes(),
+        )
+        .unwrap();
+        let report = write_database_with_version(
+            &path,
+            "Brett writer test",
+            ScidVersion::V3,
+            games.iter().cloned().map(Ok),
+        )
+        .unwrap();
+        assert_eq!(report.games, 1);
+
+        // Byte-level shape of the 300 layout: version 300, a 128-byte header
+        // and one 46-byte entry, with .sn3/.sg3 companions and no .si4 file.
+        let index = fs::read(&path).unwrap();
+        assert_eq!(&index[0..8], INDEX_MAGIC);
+        assert_eq!(u16::from_be_bytes([index[8], index[9]]), 300);
+        assert_eq!(index.len(), 128 + 46);
+        assert!(path.with_extension("sn3").exists());
+        assert!(path.with_extension("sg3").exists());
+        assert!(!path.with_extension("si4").exists());
+
+        let library = ScidLibrary::open(&path).unwrap();
+        let loaded = library.load(0).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.header("White"), Some("Alice"));
+        assert_eq!(loaded.header("Black"), Some("Bob"));
+        assert_eq!(loaded.header("WhiteElo"), Some("2500"));
+        assert_eq!(loaded.header("ECO"), Some("C41"));
+        assert_eq!(loaded.header("Opening"), Some("Philidor Defense"));
+        assert_eq!(sans(&loaded), sans(&games[0]));
+        assert!(
+            loaded
+                .nodes
+                .iter()
+                .any(|node| node.comment.contains("King pawn."))
+        );
+        assert!(loaded.nodes.iter().any(|node| node.nags.contains(&1)));
+        assert!(loaded.nodes.iter().any(|node| node.san() == Some("Bc4")));
+    }
+
+    #[test]
+    fn writes_an_empty_v3_database() {
+        let dir = TempDir::new();
+        let path = dir.0.join("out.si3");
+        let report = write_database_with_version(
+            &path,
+            "Empty",
+            ScidVersion::V3,
+            std::iter::empty::<Result<Game>>(),
+        )
+        .unwrap();
+        assert_eq!(report.games, 0);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 128);
+        let library = ScidLibrary::open(&path).unwrap();
+        assert_eq!(library.len(), 0);
+    }
+
+    #[test]
+    fn rejects_v3_with_si4_extension() {
+        let dir = TempDir::new();
+        let error = write_database_with_version(
+            &dir.0.join("out.si4"),
+            "Bad",
+            ScidVersion::V3,
+            std::iter::empty::<Result<Game>>(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(".si3"));
+    }
+
+    #[test]
+    fn rejects_record_over_v3_cap() {
+        let dir = TempDir::new();
+        let long_comment = "x".repeat(70_000);
+        let pgn = format!(
+            "[Event \"Big\"]\n[White \"A\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 {{{long_comment}}} e5 *\n"
+        );
+        let games = parse_pgn(pgn.as_bytes()).unwrap();
+        let error = write_database_with_version(
+            &dir.0.join("out.si3"),
+            "Big",
+            ScidVersion::V3,
+            games.into_iter().map(Ok),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("65535"), "{error:#}");
     }
 
     #[test]

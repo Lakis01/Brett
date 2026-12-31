@@ -1832,6 +1832,14 @@ struct PendingCbhExport {
 }
 
 #[derive(Clone, Debug)]
+struct PendingCbvExport {
+    path: PathBuf,
+    games: usize,
+    close_after: bool,
+    diff: SaveDiffSummary,
+}
+
+#[derive(Clone, Debug)]
 struct PendingTwoCbhExport {
     path: PathBuf,
     games: usize,
@@ -1847,13 +1855,28 @@ struct PendingTwoCbhExport {
 enum DatabaseFormat {
     Pgn,
     Scid,
+    Scid3,
     Cbh,
+    Cbv,
     TwoCbh,
 }
 
 impl DatabaseFormat {
     /// Formats offered when the user has to choose a save format.
-    const WRITABLE: [Self; 4] = [Self::Pgn, Self::Scid, Self::Cbh, Self::TwoCbh];
+    const WRITABLE: [Self; 6] = [
+        Self::Pgn,
+        Self::Scid,
+        Self::Scid3,
+        Self::Cbh,
+        Self::Cbv,
+        Self::TwoCbh,
+    ];
+
+    /// Formats offered as the default for newly created databases. SCID3 and
+    /// CBV are Save-As conversion targets only: newly created My Games and
+    /// downloaded databases use these four, matching what every
+    /// create-empty-database path can write.
+    const DEFAULTABLE: [Self; 4] = [Self::Pgn, Self::Scid, Self::Cbh, Self::TwoCbh];
 
     fn from_path(path: &Path) -> Self {
         match path
@@ -1863,8 +1886,10 @@ impl DatabaseFormat {
             .to_ascii_lowercase()
             .as_str()
         {
-            "si4" | "si3" => Self::Scid,
-            "cbh" | "cbv" => Self::Cbh,
+            "si4" => Self::Scid,
+            "si3" => Self::Scid3,
+            "cbh" => Self::Cbh,
+            "cbv" => Self::Cbv,
             "2cbh" | "2cbg" | "2cba" | "2lid" => Self::TwoCbh,
             _ => Self::Pgn,
         }
@@ -1874,7 +1899,9 @@ impl DatabaseFormat {
         match self {
             Self::Pgn => "PGN (plain text, portable)",
             Self::Scid => "SCID4 database (.si4)",
+            Self::Scid3 => "Legacy SCID3 database (.si3)",
             Self::Cbh => "Classic ChessBase database (.cbh)",
+            Self::Cbv => "ChessBase CBV archive (.cbv)",
             Self::TwoCbh => "ChessBase 2CBH database (.2cbh)",
         }
     }
@@ -1883,7 +1910,9 @@ impl DatabaseFormat {
         match self {
             Self::Pgn => "pgn",
             Self::Scid => "si4",
+            Self::Scid3 => "si3",
             Self::Cbh => "cbh",
+            Self::Cbv => "cbv",
             Self::TwoCbh => "2cbh",
         }
     }
@@ -1892,7 +1921,9 @@ impl DatabaseFormat {
         match self {
             Self::Pgn => "PGN files",
             Self::Scid => "SCID4 database",
+            Self::Scid3 => "SCID3 database",
             Self::Cbh => "Classic ChessBase database",
+            Self::Cbv => "ChessBase CBV archive",
             Self::TwoCbh => "ChessBase 2CBH database",
         }
     }
@@ -1901,7 +1932,9 @@ impl DatabaseFormat {
         match self {
             Self::Pgn => "PGN",
             Self::Scid => "SCID",
+            Self::Scid3 => "SCID3",
             Self::Cbh => "CBH",
+            Self::Cbv => "CBV",
             Self::TwoCbh => "2CBH",
         }
     }
@@ -1914,7 +1947,9 @@ impl DatabaseFormat {
         match self {
             Self::Pgn => "pgn",
             Self::Scid => "si4",
+            Self::Scid3 => "si3",
             Self::Cbh => "cbh",
+            Self::Cbv => "cbv",
             Self::TwoCbh => "2cbh",
         }
     }
@@ -1923,7 +1958,9 @@ impl DatabaseFormat {
         match value.trim().to_ascii_lowercase().as_str() {
             "pgn" => Self::Pgn,
             "si4" | "scid" => Self::Scid,
+            "si3" | "scid3" => Self::Scid3,
             "cbh" => Self::Cbh,
+            "cbv" => Self::Cbv,
             _ => Self::TwoCbh,
         }
     }
@@ -4060,6 +4097,7 @@ pub struct App {
     pending_pgn_export: Option<PendingPgnExport>,
     pending_scid_export: Option<PendingScidExport>,
     pending_cbh_export: Option<PendingCbhExport>,
+    pending_cbv_export: Option<PendingCbvExport>,
     pending_two_cbh_export: Option<PendingTwoCbhExport>,
     /// Node ids where the user asked for a printed diagram. The final
     /// position is controlled separately by `print_export_include_final`.
@@ -5172,6 +5210,7 @@ impl App {
             pending_pgn_export: None,
             pending_scid_export: None,
             pending_cbh_export: None,
+            pending_cbv_export: None,
             pending_two_cbh_export: None,
             print_diagrams: BTreeSet::new(),
             print_export_open: false,
@@ -8346,7 +8385,9 @@ impl App {
     }
 
     fn is_writable_in_place_path(path: &Path) -> bool {
+        // CBV archives are Save-As only in v1: never rewrite one in place.
         DatabaseFormat::from_path(path).is_writable()
+            && DatabaseFormat::from_path(path) != DatabaseFormat::Cbv
             && !is_read_only_export_target(path)
             && !reference_path_is_mega(path)
     }
@@ -8498,8 +8539,11 @@ impl App {
         };
         match format {
             DatabaseFormat::Pgn => self.start_pgn_save_mode(path, close_after, allow_in_place),
-            DatabaseFormat::Scid => self.start_scid_save_mode(path, close_after, allow_in_place),
+            DatabaseFormat::Scid | DatabaseFormat::Scid3 => {
+                self.start_scid_save_mode(format, path, close_after, allow_in_place)
+            }
             DatabaseFormat::Cbh => self.start_cbh_save_mode(path, close_after, allow_in_place),
+            DatabaseFormat::Cbv => self.start_cbv_save_mode(path, close_after, allow_in_place),
             DatabaseFormat::TwoCbh => {
                 self.start_two_cbh_save_mode(path, close_after, allow_in_place)
             }
@@ -8532,8 +8576,11 @@ impl App {
     fn save_diff_target_exists(&self, path: &std::path::Path, format: DatabaseFormat) -> bool {
         match format {
             DatabaseFormat::Pgn => path.exists(),
-            DatabaseFormat::Scid => scid_triple(path).iter().any(|p| p.exists()),
+            DatabaseFormat::Scid | DatabaseFormat::Scid3 => {
+                scid_triple(path).iter().any(|p| p.exists())
+            }
             DatabaseFormat::Cbh => !crate::cbh::existing_companion_files(path).is_empty(),
+            DatabaseFormat::Cbv => path.exists(),
             DatabaseFormat::TwoCbh => !crate::twocbh::existing_companion_files(path).is_empty(),
         }
     }
@@ -8552,8 +8599,11 @@ impl App {
             && open_same_format
             && match format {
                 DatabaseFormat::Pgn => self.pgn_export_would_overwrite_source(target_path),
-                DatabaseFormat::Scid => self.scid_export_would_overwrite_source(target_path),
+                DatabaseFormat::Scid | DatabaseFormat::Scid3 => {
+                    self.scid_export_would_overwrite_source(target_path)
+                }
                 DatabaseFormat::Cbh => self.cbh_export_would_overwrite_source(target_path),
+                DatabaseFormat::Cbv => self.cbv_export_would_overwrite_source(target_path),
                 DatabaseFormat::TwoCbh => self.two_cbh_export_would_overwrite_source(target_path),
             };
 
@@ -8922,6 +8972,9 @@ impl App {
                     | "2lgd"
                     | "sn4"
                     | "sg4"
+                    | "sn3"
+                    | "sg3"
+                    | "cbj"
                     | "cbg"
                     | "cba"
                     | "cbp"
@@ -8931,7 +8984,7 @@ impl App {
                     | "cbe"
             ) {
                 self.status = format!(
-                    "Cannot save directly over companion file '.{ext}'. Choose a .pgn, .si4, .cbh, or .2cbh path."
+                    "Cannot save directly over companion file '.{ext}'. Choose a .pgn, .si4, .si3, .cbh, .cbv, or .2cbh path."
                 );
                 return;
             }
@@ -9018,6 +9071,15 @@ impl App {
                         browse = true;
                     }
                 });
+                if self.save_database_format == DatabaseFormat::Cbv {
+                    ui.label(
+                        RichText::new(
+                            "CBV packs a classic ChessBase database (stored uncompressed in v1); headers and annotations follow the classic CBH rules.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
                 if self.save_database_format == DatabaseFormat::TwoCbh {
                     ui.label(
                         RichText::new(
@@ -9347,7 +9409,13 @@ impl App {
         }
     }
 
-    fn start_scid_save_mode(&mut self, mut path: PathBuf, close_after: bool, allow_in_place: bool) {
+    fn start_scid_save_mode(
+        &mut self,
+        format: DatabaseFormat,
+        mut path: PathBuf,
+        close_after: bool,
+        allow_in_place: bool,
+    ) {
         if self.session.is_empty() && !(allow_in_place && self.session_dirty) {
             self.status = "There are no games to save.".to_string();
             return;
@@ -9355,9 +9423,9 @@ impl App {
         if !path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("si4"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(format.extension()))
         {
-            path.set_extension("si4");
+            path.set_extension(format.extension());
         }
         if is_read_only_export_target(&path) {
             self.status =
@@ -9380,7 +9448,7 @@ impl App {
         if existing.is_empty() || allowed_in_place {
             self.write_scid_export(&path, close_after);
         } else {
-            let diff = self.compute_save_diff(&path, DatabaseFormat::Scid);
+            let diff = self.compute_save_diff(&path, format);
             self.pending_scid_export = Some(PendingScidExport {
                 path,
                 games,
@@ -9400,8 +9468,19 @@ impl App {
             return false;
         };
         let source = library.path();
+        // Protect only the target's own version trio: converting si4 -> si3
+        // or si3 -> si4 beside the same stem never touches the source files.
+        let suffix = if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("si3"))
+        {
+            "3"
+        } else {
+            "4"
+        };
         let mut protected = vec![source.to_path_buf()];
-        for extension in ["si4", "sn4", "sg4", "si3", "sn3", "sg3"] {
+        for extension in [format!("si{suffix}"), format!("sn{suffix}"), format!("sg{suffix}")] {
             protected.push(source.with_extension(extension));
         }
         scid_triple(path).iter().any(|target| {
@@ -9442,9 +9521,19 @@ impl App {
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_else(|| "Brett export".to_string());
         let description = format!("Brett export: {stem}");
-        crate::scid::write_database(
+        let version = if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("si3"))
+        {
+            crate::scid::ScidVersion::V3
+        } else {
+            crate::scid::ScidVersion::V4
+        };
+        crate::scid::write_database_with_version(
             path,
             &description,
+            version,
             ids.into_iter()
                 .map(|id| self.session.load(id, &self.edited)),
         )
@@ -9599,6 +9688,138 @@ impl App {
 
         let ids: Vec<usize> = self.session.slots().iter().map(|slot| slot.id).collect();
         crate::cbh::write_database(
+            path,
+            ids.into_iter()
+                .map(|id| self.session.load(id, &self.edited)),
+        )
+        .map_err(|err| format!("{err:#}"))
+    }
+
+    fn cbv_export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_cbv_export.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Replace CBV archive")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "This will write {} to:",
+                    games_label(pending.games)
+                ));
+                ui.label(RichText::new(pending.path.display().to_string()).monospace());
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "A CBV archive packs a classic ChessBase database. The existing file will be replaced once the new archive is complete.",
+                    )
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                render_save_diff_ui(ui, &pending.diff);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Replace archive").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.pending_cbv_export = None;
+            self.write_cbv_export(&pending.path, pending.close_after);
+        } else if cancel || !open {
+            self.pending_cbv_export = None;
+            self.status = "Save cancelled.".to_string();
+        }
+    }
+
+    fn start_cbv_save_mode(&mut self, mut path: PathBuf, close_after: bool, _allow_in_place: bool) {
+        // CBV archives are Save-As only in v1: an opened .cbv is never
+        // rewritten in place, and the open source cannot be the target.
+        if self.session.is_empty() {
+            self.status = "There are no games to save.".to_string();
+            return;
+        }
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cbv"))
+        {
+            path.set_extension("cbv");
+        }
+        if is_read_only_export_target(&path) {
+            self.status =
+                "That folder is read-only in Brett. Choose a path outside the source collection."
+                    .to_string();
+            return;
+        }
+        if self.cbv_export_would_overwrite_source(&path) {
+            self.status =
+                "Refusing to overwrite the open source database. Choose a new file.".to_string();
+            return;
+        }
+
+        let games = self.session.len();
+        if path.exists() {
+            let diff = self.compute_save_diff(&path, DatabaseFormat::Cbv);
+            self.pending_cbv_export = Some(PendingCbvExport {
+                path,
+                games,
+                close_after,
+                diff,
+            });
+            self.status = format!(
+                "Confirm replacing the existing CBV archive for {}.",
+                games_label(games)
+            );
+        } else {
+            self.write_cbv_export(&path, close_after);
+        }
+    }
+
+    fn cbv_export_would_overwrite_source(&self, path: &std::path::Path) -> bool {
+        let Some(library) = &self.library else {
+            return false;
+        };
+        // Only the opened archive itself is protected: packing Mega.cbh to
+        // Mega.cbv beside it never touches the .cbh companion set.
+        same_file_path(path, library.path())
+    }
+
+    fn write_cbv_export(&mut self, path: &std::path::Path, close_after: bool) {
+        self.persist_current_edit();
+        match self.try_write_cbv_export(path) {
+            Ok(report) => {
+                self.status = format!(
+                    "Saved {} to {} ({}).",
+                    games_label(report.games),
+                    path.display(),
+                    human_bytes(report.bytes)
+                );
+                self.finish_saved_database(path, close_after);
+            }
+            Err(err) => {
+                self.status = format!("CBV save failed: {err}");
+            }
+        }
+    }
+
+    fn try_write_cbv_export(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::cbv::CbvWriteReport, String> {
+        crate::session::ensure_unique_ids(&self.session)
+            .map_err(|err| format!("checking the session: {err:#}"))?;
+
+        let ids: Vec<usize> = self.session.slots().iter().map(|slot| slot.id).collect();
+        crate::cbv::write_database(
             path,
             ids.into_iter()
                 .map(|id| self.session.load(id, &self.edited)),
@@ -11157,7 +11378,7 @@ impl App {
 
                         ui.label(RichText::new("Default database format").strong());
                         ui.horizontal_wrapped(|ui| {
-                            for format in DatabaseFormat::WRITABLE {
+                            for format in DatabaseFormat::DEFAULTABLE {
                                 ui.radio_value(
                                     &mut self.default_database_format,
                                     format,
@@ -24507,6 +24728,7 @@ impl App {
             || self.pending_pgn_export.is_some()
             || self.pending_scid_export.is_some()
             || self.pending_cbh_export.is_some()
+            || self.pending_cbv_export.is_some()
             || self.pending_two_cbh_export.is_some()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -52570,7 +52792,7 @@ impl App {
                                     SettingsTab::Databases => {
                                         ui.heading("Default database format");
                                         ui.horizontal_wrapped(|ui| {
-                                            for format in DatabaseFormat::WRITABLE {
+                                            for format in DatabaseFormat::DEFAULTABLE {
                                                 ui.radio_value(
                                                     &mut self.settings_default_database_format,
                                                     format,
@@ -57957,6 +58179,7 @@ impl eframe::App for App {
         self.pgn_export_dialog(&ctx);
         self.scid_export_dialog(&ctx);
         self.cbh_export_dialog(&ctx);
+        self.cbv_export_dialog(&ctx);
         self.two_cbh_export_dialog(&ctx);
         self.print_export_dialog(&ctx);
         self.command_palette_dialog(&ctx);
@@ -62376,12 +62599,21 @@ fn is_read_only_export_target(path: &std::path::Path) -> bool {
         .any(|root| path_is_under(path, root))
 }
 
-/// The three files that make up one SCID4 database.
+/// The three files that make up one SCID database (`.si3` or `.si4`).
 fn scid_triple(path: &std::path::Path) -> [PathBuf; 3] {
+    let suffix = if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("si3"))
+    {
+        "3"
+    } else {
+        "4"
+    };
     [
         path.to_path_buf(),
-        path.with_extension("sn4"),
-        path.with_extension("sg4"),
+        path.with_extension(format!("sn{suffix}")),
+        path.with_extension(format!("sg{suffix}")),
     ]
 }
 
@@ -66859,7 +67091,7 @@ fn ensure_format_extension(mut path: PathBuf, format: DatabaseFormat) -> PathBuf
         .to_ascii_lowercase();
     let known = matches!(
         ext.as_str(),
-        "pgn" | "si4" | "si3" | "cbh" | "2cbh" | "2cbg" | "2cba" | "2lid"
+        "pgn" | "si4" | "si3" | "cbh" | "cbv" | "2cbh" | "2cbg" | "2cba" | "2lid"
     );
     if !known {
         path.set_extension(format.extension());
@@ -66930,7 +67162,9 @@ fn save_database_as_native_dialog(
         match default_format {
             DatabaseFormat::Pgn => &["pgn"],
             DatabaseFormat::Scid => &["si4"],
+            DatabaseFormat::Scid3 => &["si3"],
             DatabaseFormat::Cbh => &["cbh"],
+            DatabaseFormat::Cbv => &["cbv"],
             DatabaseFormat::TwoCbh => &["2cbh"],
         },
     ));
@@ -66943,12 +67177,17 @@ fn save_database_as_native_dialog(
             match fmt {
                 DatabaseFormat::Pgn => &["pgn"],
                 DatabaseFormat::Scid => &["si4"],
+                DatabaseFormat::Scid3 => &["si3"],
                 DatabaseFormat::Cbh => &["cbh"],
+                DatabaseFormat::Cbv => &["cbv"],
                 DatabaseFormat::TwoCbh => &["2cbh"],
             },
         ));
     }
-    filters.push(("All supported databases", &["pgn", "si4", "cbh", "2cbh"]));
+    filters.push((
+        "All supported databases",
+        &["pgn", "si4", "si3", "cbh", "cbv", "2cbh"],
+    ));
     save_file_dialog("Save database as", Some(default_path), &filters)
 }
 
@@ -68346,6 +68585,7 @@ mod tests {
             pending_pgn_export: None,
             pending_scid_export: None,
             pending_cbh_export: None,
+            pending_cbv_export: None,
             pending_two_cbh_export: None,
             print_diagrams: BTreeSet::new(),
             print_export_open: false,
@@ -69075,6 +69315,73 @@ mod tests {
         for path in scid_triple(&path) {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn exports_session_games_as_scid3_triple() {
+        let mut app = test_app();
+        let game = app.current.clone().unwrap();
+        let mut first = game.clone();
+        first.set_header("White", "First".to_string());
+        let mut second = game;
+        second.set_header("White", "Second".to_string());
+        app.session.insert_game(first, None);
+        app.session.insert_game(second, None);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "brett-scid3-export-{}-{stamp}.si3",
+            std::process::id()
+        ));
+        let report = app.try_write_scid_export(&path).unwrap();
+        assert_eq!(report.games, 2);
+        assert!(path.exists());
+        assert!(path.with_extension("sn3").exists());
+        assert!(path.with_extension("sg3").exists());
+
+        let library = ScidLibrary::open(&path).unwrap();
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.load(0).unwrap().white(), "First");
+        assert_eq!(library.load(1).unwrap().white(), "Second");
+
+        for path in scid_triple(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn exports_session_games_as_cbv_archive() {
+        let mut app = test_app();
+        let game = app.current.clone().unwrap();
+        let mut first = game.clone();
+        first.set_header("White", "First".to_string());
+        let mut second = game;
+        second.set_header("White", "Second".to_string());
+        app.session.insert_game(first, None);
+        app.session.insert_game(second, None);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "brett-cbv-export-{}-{stamp}.cbv",
+            std::process::id()
+        ));
+        let report = app.try_write_cbv_export(&path).unwrap();
+        assert_eq!(report.games, 2);
+        assert_eq!(report.members, 7);
+        assert!(path.exists());
+
+        let library = CbhLibrary::open_cbv(&path).unwrap();
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.load(0).unwrap().white(), "First");
+        assert_eq!(library.load(1).unwrap().white(), "Second");
+
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -72159,8 +72466,18 @@ mod tests {
             DatabaseFormat::TwoCbh
         );
         assert!(DatabaseFormat::TwoCbh.is_writable());
-        assert_eq!(DatabaseFormat::WRITABLE.len(), 4);
+        assert_eq!(DatabaseFormat::WRITABLE.len(), 6);
         assert!(DatabaseFormat::WRITABLE.contains(&DatabaseFormat::TwoCbh));
+        assert!(DatabaseFormat::WRITABLE.contains(&DatabaseFormat::Scid3));
+        assert!(DatabaseFormat::WRITABLE.contains(&DatabaseFormat::Cbv));
+        assert_eq!(
+            DatabaseFormat::from_path(Path::new("games.si3")),
+            DatabaseFormat::Scid3
+        );
+        assert_eq!(
+            DatabaseFormat::from_path(Path::new("games.cbv")),
+            DatabaseFormat::Cbv
+        );
     }
 
     #[test]

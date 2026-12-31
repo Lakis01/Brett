@@ -208,7 +208,8 @@ impl ScidAccelerator {
     /// Load the sidecar for an index path, checking a sibling `.brettacc`
     /// first and then the cache directory under `$XDG_CACHE_HOME/brett/scid/`.
     /// Returns `Ok(None)` when missing or its size/mtime fingerprint no longer
-    /// matches the `.si4`/`.sn4`/`.sg4` trio.
+    /// matches the trio matching the index extension (`.si3` databases
+    /// validate against `.sn3`/`.sg3`, never a same-stem `.si4` trio).
     pub fn load(index_path: &Path) -> Result<Option<Self>> {
         let sibling_path = Self::path_for(index_path);
         let cache_path = Self::cache_path_for(index_path);
@@ -235,14 +236,17 @@ impl ScidAccelerator {
             name.push(ext);
             PathBuf::from(name)
         };
-        let _ = suffix;
-        let trio = [sibling(".si4"), sibling(".sn4"), sibling(".sg4")];
-        // Also accept the v3 trio.
-        let trios = if trio.iter().all(|p| p.is_file()) {
-            trio.to_vec()
+        let version_suffix = if suffix.eq_ignore_ascii_case("si3") {
+            "3"
         } else {
-            [sibling(".si3"), sibling(".sn3"), sibling(".sg3")].to_vec()
+            "4"
         };
+        let trios = [
+            sibling(&format!(".si{version_suffix}")),
+            sibling(&format!(".sn{version_suffix}")),
+            sibling(&format!(".sg{version_suffix}")),
+        ]
+        .to_vec();
         let current: Vec<SourceMeta> = trios
             .iter()
             .map(|candidate| SourceMeta::read(candidate))

@@ -651,6 +651,19 @@ pub fn write_games_to_path(path: &Path, games: Vec<Game>) -> Result<usize> {
             crate::scid::write_database(path, "My Games", games.into_iter().map(Ok))
                 .with_context(|| format!("writing SCID database at {}", path.display()))?;
         }
+        "si3" => {
+            crate::scid::write_database_with_version(
+                path,
+                "My Games",
+                crate::scid::ScidVersion::V3,
+                games.into_iter().map(Ok),
+            )
+            .with_context(|| format!("writing SCID3 database at {}", path.display()))?;
+        }
+        "cbv" => {
+            crate::cbv::write_database(path, games.into_iter().map(Ok))
+                .with_context(|| format!("writing CBV archive at {}", path.display()))?;
+        }
         "cbh" => {
             crate::cbh::write_database(path, games.into_iter().map(Ok))
                 .with_context(|| format!("writing CBH database at {}", path.display()))?;
@@ -1148,7 +1161,7 @@ fn db_supports_game_variant(path: &Path, game: &Game) -> bool {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "2cbh" | "cbh" | "si4") {
+    if !matches!(ext.as_str(), "2cbh" | "cbh" | "cbv" | "si4" | "si3") {
         return true;
     }
     let variant = game
@@ -1165,8 +1178,8 @@ fn db_supports_game_variant(path: &Path, game: &Game) -> bool {
     let is_from_pos = variant == "from position" || variant == "fromposition";
     let root = &game.nodes[0].pos;
     match ext.as_str() {
-        "si4" => !root.castling_mode().is_chess960() && is_std_variant,
-        "cbh" => {
+        "si4" | "si3" => !root.castling_mode().is_chess960() && is_std_variant,
+        "cbh" | "cbv" => {
             if root.castling_mode().is_chess960() {
                 variant.is_empty() || is_960_variant
             } else {
@@ -1705,7 +1718,7 @@ mod tests {
 
     #[test]
     fn create_empty_database_and_reopen_all_formats() {
-        for ext in ["2cbh", "si4", "cbh", "pgn"] {
+        for ext in ["2cbh", "si4", "si3", "cbh", "cbv", "pgn"] {
             let path = temp_path("empty").with_extension(ext);
             create_empty_database(&path)
                 .unwrap_or_else(|e| panic!("failed creating empty .{ext}: {e:#}"));

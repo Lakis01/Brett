@@ -28,7 +28,7 @@ mod accelerator;
 mod writer;
 
 pub use accelerator::{PlayerStats, ScidAccelerator};
-pub use writer::{ScidWriteReport, write_database};
+pub use writer::{ScidVersion, ScidWriteReport, write_database, write_database_with_version};
 
 const INDEX_MAGIC: &[u8; 8] = b"Scid.si\0";
 const NAME_MAGIC: &[u8; 8] = b"Scid.sn\0";

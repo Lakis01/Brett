@@ -296,6 +296,35 @@ complete classic multi-file database from the ordered session:
   `cbvault-format` reader (`Headers`, `Entities`, `Batch`, `Annotations`, and
   `Wide`).
 
+## Packing CBV archives (`src/cbv.rs`)
+
+A `.cbv` is a single-file container around a classic CBH set: an 8-byte
+header (`08 00`, u16 member count, `AD 00 03 00`), a table of 173-byte member
+records in name byte order, and a pool of block-framed member streams. Each
+record carries the member name in a 128-byte field, a redundant
+offset/packed/size trio (u32) and quartet (u64), with the packed stream
+lengths in between. Member streams are runs of independently decodable
+blocks (`u16` payload length, u16 unnamed word, mode byte, body); readers
+accept four modes (stored, LZ, Huffman, Huffman+LZ) per block.
+
+Brett's writer is an original clean-room implementation from that published
+layout; it writes **stored (mode 0) blocks only**, which every conforming
+reader must accept, at the cost of archive size (no compression, so a packed
+archive is roughly the decoded size of the companion set, about twice a
+ChessBase-compressed archive at Mega scale). **File → Save database as… →
+CBV** writes the classic companion set with the CBH writer above into a
+staging directory and packs the core members (`cbh`, `cbg`, `cba`, `cbp`,
+`cbt`, `cbc`, `cbs`, plus `cbj` when emitted) — so any database Brett can
+open (PGN, SCID3/4, classic CBH, CBV, 2CBH) can be packed, with the classic
+format's losses applying. Packing is Save-As only: an opened `.cbv` is never
+rewritten in place, and the open source cannot be the target. Because
+offsets/sizes are duplicated as u32 in each record, v1 refuses archives
+whose packed offsets would cross 4 GiB; asset members (boards, HTML, photos)
+and the derived `.cbe`/`.cbm`/`.cbtt`/`.cbl`/`.ini` members ChessBase adds
+are not written. Packed archives are validated by round-tripping through
+the independent `cbvault-format` reader (byte-exact member decode) and
+through Brett's own CBV open path.
+
 ## Limits
 
 - Exporting writes a fresh classic database via Save As; in-place record
