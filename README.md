@@ -23,7 +23,7 @@
   <a href="https://github.com/Lakis01/Brett/issues/new?template=bug_report.yml">Report a Bug</a>
 </p>
 
-> **Releases & Dependencies at a Glance:** Prebuilt packages (Linux `.AppImage`, `.deb`, `.flatpak`, `.tar.gz`, experimental Windows `.zip`, and macOS `.dmg`) live on **[GitHub Releases](https://github.com/Lakis01/Brett/releases)**. Built on a pure-Rust, zero-GPL permissive stack (`eframe`/`egui`, `cozy-chess`, `rusqlite`, `memmap2`, `rayon`, `ureq`) with optional runtime integrations for Stockfish / `lc0`, Typst PDF export, and `libnotify` desktop alerts — see **[Dependencies](#dependencies)** for full build & runtime details.
+> **Releases & Dependencies at a Glance:** Prebuilt packages (Linux `.AppImage`, `.deb`, `.flatpak`, `.tar.gz`, experimental Windows `.zip`, and macOS `.dmg`) live on **[GitHub Releases](https://github.com/Lakis01/Brett/releases)**. Built on a pure-Rust, zero-GPL permissive stack (`eframe`/`egui`, `cozy-chess`, `rusqlite`, `memmap2`, `rayon`, `ureq`) with optional runtime integrations for Stockfish / `lc0` and Typst PDF export — see **[Dependencies](#dependencies)** for full build & runtime details.
 
 Brett is a free, open-source pure-Rust chess preparation and database suite built for opening preparation, multi-source opponent scouting, database management, game review, and deep position analysis. It handles multi-million-game archives such as Mega Database 2026 (~12M games) with background indexing so the workspace stays responsive.
 
@@ -31,12 +31,9 @@ Brett is a free, open-source pure-Rust chess preparation and database suite buil
 
 <p align="center">
   <strong>Databases:</strong>&nbsp;
-  <a href="#databases"><img src="https://img.shields.io/badge/2CBH%20(.2cbh)-Read%20%26%20Write-2EA043?style=flat-square" alt="2CBH (.2cbh) Read & Write"></a>
-  <a href="#databases"><img src="https://img.shields.io/badge/CBH%20(.cbh)-Read%20%26%20Write-2EA043?style=flat-square" alt="CBH (.cbh) Read & Write"></a>
-  <a href="#databases"><img src="https://img.shields.io/badge/SCID4%20(.si4)-Read%20%26%20Write-2EA043?style=flat-square" alt="SCID4 (.si4) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/ChessBase%20(.2cbh%2C%20.cbh%2C%20.cbv)-Read%20%26%20Write-2EA043?style=flat-square" alt="ChessBase (.2cbh, .cbh, .cbv) Read & Write"></a>
+  <a href="#databases"><img src="https://img.shields.io/badge/SCID%20(.si4%2C%20.si3)-Read%20%26%20Write-2EA043?style=flat-square" alt="SCID (.si4, .si3) Read & Write"></a>
   <a href="#databases"><img src="https://img.shields.io/badge/PGN%20(.pgn)-Read%20%26%20Write-2EA043?style=flat-square" alt="PGN (.pgn) Read & Write"></a>
-  <a href="#databases"><img src="https://img.shields.io/badge/SCID3%20(.si3)-Read%20%26%20Write-2EA043?style=flat-square" alt="SCID3 (.si3) Read & Write"></a>
-  <a href="#databases"><img src="https://img.shields.io/badge/CBV%20(.cbv)-Pack%20%26%20Unpack-2EA043?style=flat-square" alt="CBV (.cbv) Pack & Unpack"></a>
 </p>
 <p align="center">
   <strong>Opening Books &amp; Print:</strong>&nbsp;
@@ -141,7 +138,7 @@ cargo run --release
 Pass `--no-default-features` to omit the embedded `chesstal` diagram-recognition model (~4.5 MB).
 
 The first launch opens an empty workspace with an **Open** prompt. Use
-**File → Open database…** or drop a `.pgn`, `.si4`, `.si3`, `.cbh`, or `.2cbh`
+**File → Open database…** or drop a `.pgn`, `.si4`, `.si3`, `.cbh`, `.cbv`, or `.2cbh`
 onto the window. You can also pass a database path on the command line:
 `cargo run --release -- /path/to/database.pgn`. Personal settings, caches, and
 secrets live outside the repository; see [CONTRIBUTING.md](CONTRIBUTING.md) and
@@ -185,7 +182,6 @@ sudo dnf install \
 - **[Stockfish](https://stockfishchess.org/)** or any UCI chess engine (auto-detected via `$BRETT_ENGINE` or `/usr/bin/stockfish`)
 - **[Leela Chess Zero (`lc0`)](https://lczero.org/)** — optional neural UCI engine (auto-detected with centipawn scaling)
 - **[Typst CLI](https://typst.app/)** — compiles `.typ` exports from **Print Studio** directly into PDFs
-- **`libnotify` (`notify-send`)** — optional desktop notifications on Linux for Live Watchlist alerts
 - **XDG Desktop Portal** (GTK, GNOME, or KDE) — required for native file dialogs via [rfd](https://crates.io/crates/rfd)
 - **[ICCF Correspondence Reference Base](https://github.com/Lakis01/brett-correspondence_reference_base)** — optional one-click download (~25 MB; non-commercial license)
 
@@ -203,6 +199,7 @@ sudo dnf install \
 | [`ureq`](https://crates.io/crates/ureq) | HTTP client for Lichess, Chess.com, ChessABC, `chessdb.cn`, TWIC, Wikipedia | MIT OR Apache-2.0 |
 | [`image`](https://crates.io/crates/image) | PNG, WebP, JPEG, and GIF decoding/encoding (pieces, flags, portraits) | MIT OR Apache-2.0 |
 | [`rfd`](https://crates.io/crates/rfd) | Native OS file open/save dialogs | MIT |
+| [`notify-rust`](https://crates.io/crates/notify-rust) / [`zbus`](https://crates.io/crates/zbus) | Native OS desktop notifications (D-Bus / XDG Portal on Linux, WinRT Toast, macOS) | MIT OR Apache-2.0 |
 | [`serde_json`](https://crates.io/crates/serde_json) | Settings, API payloads, and Position Search filter JSON export/import | MIT OR Apache-2.0 |
 | [`flate2`](https://crates.io/crates/flate2) / [`tar`](https://crates.io/crates/tar) | Archive handling for ICCF downloads and TWIC zips | MIT OR Apache-2.0 |
 | [`sha2`](https://crates.io/crates/sha2) | SHA-256 verification for reference database downloads | MIT OR Apache-2.0 |
@@ -313,7 +310,7 @@ Creating a personal Lichess API token takes about a minute and unlocks the full 
   game lists.
 - Full game-tree import for all formats: recursive variations, comments, NAGs,
   `SetUp`/`FEN` positions, and analysis null moves.
-- Drag and drop a `.pgn`, `.si4`, `.si3`, or `.cbh` onto the window, or use
+- Drag and drop a `.pgn`, `.si4`, `.si3`, `.cbh`, `.cbv`, or `.2cbh` onto the window, or use
   **File → Open database…**.
 - Large archives such as the 11.1-million-game Mega Database are handled with
   interned headers, lazy session rows, and an O(1) row lookup. Above 500,000
@@ -701,7 +698,7 @@ never writes to the source database.
 | --- | --- |
 | `src/library.rs` | `GameLibrary` interface, streaming PGN index, shared source metadata |
 | `src/scid.rs` | Native SCID3/SCID4 reader and `ScidLibrary` |
-| `src/scid/writer.rs` | Native SCID4 writer, namebase/index construction, rollback-safe export |
+| `src/scid/writer.rs` | Native SCID4/SCID3 writer, namebase/index construction, rollback-safe export |
 | `src/cbh/` | Native classic ChessBase CBH reader and writer |
 | `src/twocbh/` | Native ChessBase 2CBH reader, `.2lgd` accelerator, and writer |
 | `src/position.rs` | Position index, opening-tree statistics, shared library builder |

@@ -298,8 +298,10 @@ jobs:
                       <array>
                           <string>pgn</string>
                           <string>cbh</string>
+                          <string>cbv</string>
                           <string>2cbh</string>
                           <string>si4</string>
+                          <string>si3</string>
                       </array>
                   </dict>
               </array>

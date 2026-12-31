@@ -3,6 +3,35 @@ use std::sync::mpsc::{self, Receiver};
 
 use rfd::FileDialog;
 
+/// Supported chess database extensions.
+/// Both lowercase and uppercase variants are listed explicitly because rfd's
+/// XDG Desktop Portal backend converts each extension into a case-sensitive
+/// `*.{ext}` glob on Linux.
+pub const DATABASE_EXTENSIONS: &[&str] = &[
+    "pgn", "PGN", "si4", "SI4", "si3", "SI3", "cbh", "CBH", "cbv", "CBV", "2cbh", "2CBH",
+];
+
+/// Supported native opening book extensions.
+pub const BOOK_EXTENSIONS: &[&str] = &["bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"];
+
+/// Supported reference database or opening book extensions.
+pub const REFERENCE_EXTENSIONS: &[&str] = &[
+    "2cbh", "2CBH", "cbh", "CBH", "cbv", "CBV", "si4", "SI4", "si3", "SI3", "pgn", "PGN", "bin",
+    "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT",
+];
+
+/// Filter list used by the main "Open database" picker.
+pub const OPEN_DATABASE_FILTERS: &[(&str, &[&str])] = &[
+    ("Chess databases", DATABASE_EXTENSIONS),
+    (
+        "ChessBase databases",
+        &["2cbh", "2CBH", "cbh", "CBH", "cbv", "CBV"],
+    ),
+    ("SCID databases", &["si4", "SI4", "si3", "SI3"]),
+    ("PGN files", &["pgn", "PGN"]),
+    ("Any", &["*"]),
+];
+
 pub fn spawn_dialog<T, F, W>(work: F, wake: W) -> Receiver<T>
 where
     T: Send + 'static,
@@ -34,8 +63,6 @@ pub fn open_file_dialog_ex(
     initial_dir: Option<&Path>,
     filters: &[(&str, &[&str])],
 ) -> Option<PathBuf> {
-    use rfd::FileDialog;
-
     let mut fd = FileDialog::new();
     fd = fd.set_title(title);
     if let Some(initial_dir) = initial_dir {
@@ -47,16 +74,20 @@ pub fn open_file_dialog_ex(
     fd.pick_file()
 }
 
-pub fn open_dialog(initial_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+pub fn open_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    open_file_dialog_ex("Open", initial_dir, OPEN_DATABASE_FILTERS)
+}
+
+pub fn open_book_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
     open_file_dialog_ex(
-        "Open",
+        "Open opening book",
         initial_dir,
         &[
-            ("Chess databases", &["pgn", "si4", "si3", "cbh", "cbv", "2cbh"]),
-            ("PGN files", &["pgn", "PGN"]),
-            ("SCID databases", &["si4", "si3"]),
-            ("ChessBase databases", &["cbh", "CBH", "cbv", "CBV", "2cbh", "2CBH"]),
-            ("Any", &["*"]),
+            ("Opening books", BOOK_EXTENSIONS),
+            ("Polyglot books", &["bin", "BIN"]),
+            ("ChessBase books (*.ctg)", &["ctg", "CTG"]),
+            ("Arena books (*.abk)", &["abk", "ABK"]),
+            ("Shredder books (*.bkt)", &["bkt", "BKT"]),
         ],
     )
 }
@@ -91,9 +122,10 @@ pub fn save_file_dialog(
     fd = fd.set_title(title);
     if let Some(path) = path {
         if let Some(filename) = path.file_name()
-            && let Some(filename) = filename.to_str() {
-                fd = fd.set_file_name(filename);
-            }
+            && let Some(filename) = filename.to_str()
+        {
+            fd = fd.set_file_name(filename);
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && parent.is_dir()
@@ -105,4 +137,48 @@ pub fn save_file_dialog(
         fd = fd.add_filter(*fname, frule);
     }
     fd.save_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_and_reference_filters_include_all_formats_both_cases() {
+        let expected = [
+            "cbv", "CBV", "cbh", "CBH", "2cbh", "2CBH", "si4", "SI4", "si3", "SI3", "pgn", "PGN",
+        ];
+        let default_filter = OPEN_DATABASE_FILTERS[0].1;
+        for ext in expected {
+            assert!(
+                default_filter.contains(&ext),
+                "default open filter missing {ext}"
+            );
+            assert!(
+                REFERENCE_EXTENSIONS.contains(&ext),
+                "reference filter missing {ext}"
+            );
+        }
+        let chessbase_filter = OPEN_DATABASE_FILTERS
+            .iter()
+            .find(|(name, _)| *name == "ChessBase databases")
+            .map(|(_, exts)| *exts)
+            .expect("ChessBase filter present");
+        for ext in ["cbv", "CBV", "cbh", "CBH", "2cbh", "2CBH"] {
+            assert!(
+                chessbase_filter.contains(&ext),
+                "ChessBase filter missing {ext}"
+            );
+        }
+        for ext in ["bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"] {
+            assert!(
+                BOOK_EXTENSIONS.contains(&ext),
+                "book filter missing {ext}"
+            );
+            assert!(
+                REFERENCE_EXTENSIONS.contains(&ext),
+                "reference filter missing book ext {ext}"
+            );
+        }
+    }
 }

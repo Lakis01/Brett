@@ -11,9 +11,9 @@
       opening study, game review, and position analysis.
     </p>
     <p>
-      It unifies local databases (.2cbh, .cbh, .si4, .pgn, .bin, .ctg, .abk,
-      .bkt) with live reference sources, UCI engine evaluation, and opponent
-      repertoire modeling.
+      It unifies local databases (.2cbh, .cbh, .cbv, .si4, .si3, .pgn, .bin,
+      .ctg, .abk, .bkt) with live reference sources, UCI engine evaluation, and
+      opponent repertoire modeling.
     </p>
   </description>
   <launchable type="desktop-id">com.lakis01.brett.desktop</launchable>

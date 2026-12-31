@@ -271,17 +271,20 @@ enum FileDialogTarget {
     SettingsMyGames,
     SettingsCreateMyGames,
     MyGamesImport,
-    SettingsEngine(usize),
+    EngineExecutable(usize),
     MergeIntoMyGamesSection(MyGamesSection),
     TwicSaveNew,
     LeagueSaveNew,
     ImportRepertoirePgn,
-    EngineBrowse(usize),
     PlayerPortrait(String),
     PieceSetFolder,
+    SyzygyFolder,
     ImportSettings,
     ImportAnalysisCache,
     SetupImage,
+    ImportCustomPresets {
+        load_first_into_editor: bool,
+    },
     /// Native "Save database as" picker; the chosen extension decides the format.
     SaveDatabaseAs {
         format: DatabaseFormat,
@@ -6578,15 +6581,7 @@ impl App {
                             format!("Could not parse {}: {err:#}", path.display());
                     }
                 },
-                FileDialogTarget::SettingsEngine(idx) => {
-                    if let Some(slot) = self.engine_slots.get_mut(idx) {
-                        slot.path = path.display().to_string();
-                        if idx == 0 {
-                            self.engine_path = slot.path.clone();
-                        }
-                    }
-                }
-                FileDialogTarget::EngineBrowse(idx) => {
+                FileDialogTarget::EngineExecutable(idx) => {
                     if let Some(slot) = self.engine_slots.get_mut(idx) {
                         slot.path = path.display().to_string();
                         if idx == 0 {
@@ -6613,6 +6608,15 @@ impl App {
                     self.custom_piece_set_dir = Some(s);
                     let ctx = self.ctx.clone();
                     self.reload_piece_textures(&ctx);
+                }
+                FileDialogTarget::SyzygyFolder => {
+                    self.syzygy_path = path.display().to_string();
+                    self.save_engine_prefs();
+                }
+                FileDialogTarget::ImportCustomPresets {
+                    load_first_into_editor,
+                } => {
+                    self.import_custom_presets_from_path(&path, load_first_into_editor);
                 }
                 FileDialogTarget::ImportSettings => {
                     match crate::settings::SettingsBundle::import_from_file(&path) {
@@ -11478,12 +11482,7 @@ impl App {
         if choose_book {
             let initial = self.last_database_dir.clone();
             self.spawn_file_dialog(FileDialogTarget::ReferenceSetupBook, move || {
-                open_file_dlg_single_filter(
-                    "Choose default opening book",
-                    initial.as_deref(),
-                    "Opening books",
-                    &["bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"],
-                )
+                open_book_dialog(initial.as_deref())
             });
         }
         if choose_ref {
@@ -11492,11 +11491,8 @@ impl App {
                 open_file_dlg_single_filter(
                     "Choose default reference database",
                     initial.as_deref(),
-                    "Reference databases",
-                    &[
-                        "2cbh", "2CBH", "cbh", "CBH", "si4", "SI4", "pgn", "PGN", "bin", "BIN",
-                        "ctg", "CTG", "abk", "ABK", "bkt", "BKT",
-                    ],
+                    "Reference databases and opening books",
+                    REFERENCE_EXTENSIONS,
                 )
             });
         }
@@ -14593,7 +14589,7 @@ impl App {
             } else {
                 self.review_status.clone()
             };
-            send_os_notification(title, &body);
+            crate::live::send_desktop_notification(title, &body);
         }
     }
 
@@ -22209,7 +22205,7 @@ impl App {
             self.clock_analysis_rx = Some(rx);
         }
         if let Some(body) = notify {
-            send_os_notification("Brett — Clock Analysis Ready", &body);
+            crate::live::send_desktop_notification("Brett — Clock Analysis Ready", &body);
         }
     }
 
@@ -25778,7 +25774,7 @@ impl App {
                         }
                     });
                     ui.separator();
-                    ui.label("Or drop a .pgn, .si4, .si3, .cbh, or .2cbh onto the window.");
+                    ui.label("Or drop a .pgn, .si4, .si3, .cbh, .cbv, or .2cbh onto the window.");
                 });
 
                 ui.menu_button("Game", |ui| {
@@ -31834,7 +31830,7 @@ impl App {
         }
         if browse_engine {
             let sel = self.selected_engine_slot;
-            self.spawn_file_dialog(FileDialogTarget::EngineBrowse(sel), open_engine_dialog);
+            self.spawn_file_dialog(FileDialogTarget::EngineExecutable(sel), open_engine_dialog);
         }
         if apply_engine {
             self.apply_engine_settings();
@@ -36589,7 +36585,7 @@ impl App {
                                 "Choose reference database or book",
                                 initial.as_deref(),
                                 "Reference databases and opening books",
-                                &["2cbh", "2CBH", "cbh", "CBH", "si4", "SI4", "pgn", "PGN", "bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"]
+                                REFERENCE_EXTENSIONS,
                             )
                         });
                     }
@@ -47802,15 +47798,23 @@ impl App {
     }
 
     fn import_custom_presets_dialog(&mut self, load_first_into_editor: bool) {
-        let Some(path) = open_file_dlg_single_filter(
-            "Import positional filter(s)",
-            Some(&documents_path()),
-            "Brett filter JSON",
-            &["json"],
-        ) else {
-            return;
-        };
-        let text = match std::fs::read_to_string(&path) {
+        self.spawn_file_dialog(
+            FileDialogTarget::ImportCustomPresets {
+                load_first_into_editor,
+            },
+            || {
+                open_file_dlg_single_filter(
+                    "Import positional filter(s)",
+                    Some(&documents_path()),
+                    "Brett filter JSON",
+                    &["json", "JSON"],
+                )
+            },
+        );
+    }
+
+    fn import_custom_presets_from_path(&mut self, path: &Path, load_first_into_editor: bool) {
+        let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(err) => {
                 self.pos_search_status = format!("Could not read filter file: {err}");
@@ -53617,10 +53621,17 @@ impl App {
                                                     .hint_text("e.g. /path/to/syzygy-3-4-5"),
                                             );
                                             if ui.button("Browse…").clicked() {
-                                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                                    self.syzygy_path = dir.display().to_string();
-                                                    self.save_engine_prefs();
-                                                }
+                                                let initial = (!self.syzygy_path.trim().is_empty())
+                                                    .then(|| PathBuf::from(self.syzygy_path.trim()));
+                                                self.spawn_file_dialog(
+                                                    FileDialogTarget::SyzygyFolder,
+                                                    move || {
+                                                        open_folder_dialog(
+                                                            "Select local Syzygy tablebase directory",
+                                                            initial.as_deref(),
+                                                        )
+                                                    },
+                                                );
                                             }
                                             if !self.syzygy_path.is_empty() && ui.button("Clear").clicked() {
                                                 self.syzygy_path.clear();
@@ -53883,7 +53894,7 @@ impl App {
             });
         }
         if let Some(idx) = choose_engine_idx {
-            self.spawn_file_dialog(FileDialogTarget::SettingsEngine(idx), open_engine_dialog);
+            self.spawn_file_dialog(FileDialogTarget::EngineExecutable(idx), open_engine_dialog);
         }
         if choose_reference_database {
             self.spawn_file_dialog(FileDialogTarget::SettingsReference, || open_dialog(None));
@@ -58077,7 +58088,7 @@ impl eframe::App for App {
                     ui.label(RichText::new("Drop a chess database here").heading());
                     ui.label(
                         RichText::new(
-                            "PGN, SCID4/3, or classic ChessBase · or use File → Open database…",
+                            "PGN, SCID4/3, or ChessBase (.2cbh, .cbh, .cbv) · or use File → Open database…",
                         )
                         .weak(),
                     );
@@ -66741,22 +66752,6 @@ fn is_book_file(path: &Path) -> bool {
     )
 }
 
-fn open_book_dialog(initial_dir: Option<&Path>) -> Option<std::path::PathBuf> {
-    open_file_dialog_ex(
-        "Open opening book",
-        initial_dir,
-        &[
-            (
-                "Opening books",
-                &["bin", "BIN", "ctg", "CTG", "abk", "ABK", "bkt", "BKT"],
-            ),
-            ("Polyglot books", &["bin", "BIN"]),
-            ("ChessBase books (*.ctg)", &["ctg", "CTG"]),
-            ("Arena books (*.abk)", &["abk", "ABK"]),
-        ],
-    )
-}
-
 /// Native Save As dialog for one database format.
 /// Uses rfd for dialogs on every OS.
 /// It usually asks explicitly to avoid overwriting
@@ -67073,10 +67068,6 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     )
 }
 
-fn send_os_notification(title: &str, body: &str) {
-    crate::live::send_desktop_notification(title, body);
-}
-
 fn default_database_dir() -> PathBuf {
     home_path("")
         .filter(|path| path.is_dir())
@@ -67157,32 +67148,22 @@ fn save_database_as_native_dialog(
     default_path: &std::path::Path,
 ) -> Option<PathBuf> {
     let mut filters: Vec<(&str, &[&str])> = Vec::with_capacity(DatabaseFormat::WRITABLE.len() + 1);
-    filters.push((
-        default_format.filter_name(),
-        match default_format {
-            DatabaseFormat::Pgn => &["pgn"],
-            DatabaseFormat::Scid => &["si4"],
-            DatabaseFormat::Scid3 => &["si3"],
-            DatabaseFormat::Cbh => &["cbh"],
-            DatabaseFormat::Cbv => &["cbv"],
-            DatabaseFormat::TwoCbh => &["2cbh"],
-        },
-    ));
+    let mut format_exts: Vec<[&str; 1]> = Vec::with_capacity(DatabaseFormat::WRITABLE.len());
+    format_exts.push([default_format.extension()]);
     for fmt in DatabaseFormat::WRITABLE {
-        if fmt == default_format {
-            continue;
+        if fmt != default_format {
+            format_exts.push([fmt.extension()]);
         }
-        filters.push((
-            fmt.filter_name(),
-            match fmt {
-                DatabaseFormat::Pgn => &["pgn"],
-                DatabaseFormat::Scid => &["si4"],
-                DatabaseFormat::Scid3 => &["si3"],
-                DatabaseFormat::Cbh => &["cbh"],
-                DatabaseFormat::Cbv => &["cbv"],
-                DatabaseFormat::TwoCbh => &["2cbh"],
-            },
-        ));
+    }
+    let mut ordered_formats = Vec::with_capacity(DatabaseFormat::WRITABLE.len());
+    ordered_formats.push(default_format);
+    for fmt in DatabaseFormat::WRITABLE {
+        if fmt != default_format {
+            ordered_formats.push(fmt);
+        }
+    }
+    for (fmt, ext) in ordered_formats.into_iter().zip(format_exts.iter()) {
+        filters.push((fmt.filter_name(), ext));
     }
     filters.push((
         "All supported databases",
@@ -74268,14 +74249,6 @@ mod tests {
         assert_eq!(skipped, 1);
         assert_eq!(app.prep_merged_games.len(), 2);
         assert_eq!(app.player_book.as_ref().map(|b| b.games()), Some(2));
-    }
-
-    #[test]
-    fn gvariant_escape_handles_quotes_backslashes_and_newlines() {
-        assert_eq!(
-            crate::live::gvariant_escape("Carlsen's win\\loss\nWhite 92%"),
-            "Carlsen\\'s win\\\\loss White 92%"
-        );
     }
 
     #[test]

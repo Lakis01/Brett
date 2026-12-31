@@ -33,8 +33,12 @@ flate2 = "1.0"
 tar = "0.4"
 sha2 = "0.10"
 rfd = "0.18.0"
+notify-rust = "4.19"
 chesstal = { version = "0.1.1", default-features = false, optional = true }
 dirs = "7.0.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
 
 [features]
 default = ["image-import"]

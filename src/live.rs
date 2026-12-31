@@ -4904,72 +4904,89 @@ pub fn check_tracked_players_live(
     matches
 }
 
-/// Escape a string for safe inclusion inside a single-quoted GVariant literal.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn gvariant_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch == '\0' {
+/// Sanitize an untrusted notification summary (single-line plain text).
+/// Flattens whitespace controls to spaces, strips NUL/control/noncharacter
+/// code points, and caps length to 512 chars.
+pub(crate) fn sanitize_notification_summary(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(512));
+    for ch in s.chars().take(512) {
+        if matches!(ch, '\t' | '\n' | '\r') {
+            out.push(' ');
+        } else if ch == '\0' || ch.is_control() || matches!(ch, '\u{FFFE}' | '\u{FFFF}') {
             continue;
-        }
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            ch if ch.is_control() => out.push(' '),
-            _ => out.push(ch),
+        } else {
+            out.push(ch);
         }
     }
     out
 }
 
-/// Escape and sanitize arbitrary text for inclusion in XML element content or
-/// attribute values. Invalid XML 1.0 control characters are stripped and
-/// whitespace controls are flattened to spaces.
-#[cfg(any(target_os = "windows", test))]
-#[must_use]
-pub(crate) fn xml_escape_text(s: &str) -> String {
+/// Sanitize an untrusted notification body (multi-line plain text).
+/// Preserves `\n`, converts `\t` to space, strips `\r`, NUL, other control
+/// chars, and noncharacter code points, and caps length to 2048 chars.
+pub(crate) fn sanitize_notification_body(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(2048));
     for ch in s.chars().take(2048) {
-        if matches!(ch, '\t' | '\n' | '\r') {
-            out.push(' ');
-            continue;
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push(' '),
+            '\r' | '\0' | '\u{FFFE}' | '\u{FFFF}' => continue,
+            c if c.is_control() => continue,
+            c => out.push(c),
         }
-        if ch < '\u{20}' || matches!(ch, '\u{FFFE}' | '\u{FFFF}') {
-            continue;
-        }
+    }
+    out
+}
+
+/// Escape untrusted notification body text for freedesktop notification
+/// daemons advertising the `body-markup` capability (XML/Pango subset).
+///
+/// Escaping `&`, `<`, and `>` prevents injecting tags such as `<a href=...>`
+/// or `<img>` while preserving literal quotes and apostrophes.
+pub(crate) fn escape_fdo_body_markup(s: &str) -> String {
+    let sanitized = sanitize_notification_body(s);
+    let mut out = String::with_capacity(sanitized.len());
+    for ch in sanitized.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
             _ => out.push(ch),
         }
     }
     out
 }
 
-/// Build the Windows toast XML payload from plain summary/body text.
-#[cfg(any(target_os = "windows", test))]
-#[must_use]
-pub(crate) fn build_windows_toast_xml(summary: &str, body: &str) -> String {
-    format!(
-        "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
-        xml_escape_text(summary),
-        xml_escape_text(body)
-    )
+/// Send a plain-text notification via `org.freedesktop.portal.Notification`
+/// over native D-Bus (`zbus`), without spawning `gdbus`.
+#[cfg(all(target_os = "linux", not(test)))]
+fn send_portal_notification(summary: &str, body: &str) -> bool {
+    let mut payload = std::collections::HashMap::<&str, zbus::Variant<'_>>::new();
+    payload.insert("title", zbus::Variant::from(summary));
+    payload.insert("body", zbus::Variant::from(body));
+    payload.insert("priority", zbus::Variant::from("normal"));
+    zbus::block_on(async {
+        let conn = zbus::Connection::session().await.ok()?;
+        conn.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Notification"),
+            "AddNotification",
+            &("brett-notification", payload),
+        )
+        .await
+        .ok()
+    })
+    .is_some()
 }
 
-/// Static PowerShell WinRT toast script. Untrusted text is passed through the
-/// `BRETT_TOAST_XML` environment variable so it is never interpolated into
-/// PowerShell source or command arguments.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) const WINDOWS_TOAST_SCRIPT: &str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); $xml.LoadXml($env:BRETT_TOAST_XML); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Brett').Show([Windows.UI.Notifications.ToastNotification]::new($xml))";
-
-/// Send a cross-platform desktop notification:
-/// - Linux: `notify-send`, falling back to `gdbus` desktop portal notification
-/// - macOS: `osascript` notification (env-var backed, zero interpolation)
-/// - Windows: hidden PowerShell WinRT toast notification (env-var backed, zero interpolation)
+/// Send a cross-platform desktop notification using native IPC crates:
+/// - Linux: `org.freedesktop.Notifications` via `notify-rust` (`zbus`), with
+///   `body-markup` escaping when supported by the daemon; direct XDG Desktop
+///   Portal (`org.freedesktop.portal.Notification`) via `zbus` inside Flatpak
+///   or as a fallback
+/// - macOS: native notification API via `notify-rust`
+/// - Windows: WinRT Toast DOM API via `notify-rust` (`tauri-winrt-notification`)
 pub fn send_desktop_notification(summary: &str, body: &str) {
     #[cfg(test)]
     {
@@ -4977,89 +4994,43 @@ pub fn send_desktop_notification(summary: &str, body: &str) {
     }
     #[cfg(not(test))]
     {
-        let summary: String = summary
-            .chars()
-            .filter(|&c| c != '\0')
-            .take(512)
-            .collect();
-        let body: String = body.chars().filter(|&c| c != '\0').take(2048).collect();
+        let summary = sanitize_notification_summary(summary);
+        let body = sanitize_notification_body(body);
         std::thread::spawn(move || {
             #[cfg(target_os = "linux")]
             {
-                let portal = || {
-                    let payload = format!(
-                        "{{'title': <'{}'>, 'body': <'{}'>, 'priority': <'normal'>}}",
-                        gvariant_escape(&summary),
-                        gvariant_escape(&body)
-                    );
-                    let _ = std::process::Command::new("gdbus")
-                        .args([
-                            "call",
-                            "--session",
-                            "--dest",
-                            "org.freedesktop.portal.Desktop",
-                            "--object-path",
-                            "/org/freedesktop/portal/desktop",
-                            "--method",
-                            "org.freedesktop.portal.Notification.AddNotification",
-                            "brett-notification",
-                            &payload,
-                        ])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
-                };
                 let in_flatpak = std::path::Path::new("/.flatpak-info").exists()
                     || std::env::var_os("FLATPAK_ID").is_some();
                 if in_flatpak {
-                    portal();
+                    let _ = send_portal_notification(&summary, &body);
                     return;
                 }
-                let ok = std::process::Command::new("notify-send")
-                    .args(["--app-name=Brett", "--icon=brett", "--", &summary, &body])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
+                let supports_markup = notify_rust::get_capabilities()
+                    .map(|caps| caps.iter().any(|c| c == "body-markup"))
+                    .unwrap_or(true);
+                let fdo_body = if supports_markup {
+                    escape_fdo_body_markup(&body)
+                } else {
+                    body.clone()
+                };
+                let ok = notify_rust::Notification::new()
+                    .appname("Brett")
+                    .icon("brett")
+                    .summary(&summary)
+                    .body(&fdo_body)
+                    .show()
+                    .is_ok();
                 if !ok {
-                    portal();
+                    let _ = send_portal_notification(&summary, &body);
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             {
-                let _ = std::process::Command::new("osascript")
-                    .args([
-                        "-e",
-                        "display notification (system attribute \"BRETT_NOTIFY_BODY\") with title (system attribute \"BRETT_NOTIFY_TITLE\")",
-                    ])
-                    .env("BRETT_NOTIFY_TITLE", &summary)
-                    .env("BRETT_NOTIFY_BODY", &body)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                let toast_xml = build_windows_toast_xml(&summary, &body);
-                let _ = std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-Command",
-                        WINDOWS_TOAST_SCRIPT,
-                    ])
-                    .env("BRETT_TOAST_XML", &toast_xml)
-                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let _ = notify_rust::Notification::new()
+                    .appname("Brett")
+                    .summary(&summary)
+                    .body(&body)
+                    .show();
             }
         });
     }
@@ -5973,42 +5944,32 @@ mod tests {
     }
 
     #[test]
-    fn windows_toast_xml_escapes_untrusted_text_and_isolates_script() {
-        let summary = "A\u{2018}B\u{2019}C\u{201A}D\u{201B}E & <tag> \"q\" 's'";
-        let body = "line1\nline2\r\n$(calc); & < > \" ' \0\u{0007}\u{FFFE}\u{FFFF}tail";
-        let xml = build_windows_toast_xml(summary, body);
+    fn sanitize_notification_summary_flattens_controls_and_caps_length() {
+        let raw = "A\u{2018}B\u{2019}C\tD\nE\rF\0\u{0007}\u{FFFE}\u{FFFF} \"Title\"";
         assert_eq!(
-            xml,
-            concat!(
-                "<toast><visual><binding template=\"ToastText02\">",
-                "<text id=\"1\">A\u{2018}B\u{2019}C\u{201A}D\u{201B}E &amp; &lt;tag&gt; &quot;q&quot; &apos;s&apos;</text>",
-                "<text id=\"2\">line1 line2  $(calc); &amp; &lt; &gt; &quot; &apos; tail</text>",
-                "</binding></visual></toast>"
-            )
+            sanitize_notification_summary(raw),
+            "A\u{2018}B\u{2019}C D E F \"Title\""
         );
-        assert!(!xml.contains('\0'));
-        assert!(!xml.contains('\n'));
-        assert!(!xml.contains('\r'));
-        assert!(!xml.contains('\u{0007}'));
-        assert!(!xml.contains('\u{FFFE}'));
-        assert!(!xml.contains('\u{FFFF}'));
-        assert!(xml.contains("$(calc);"));
-        assert!(WINDOWS_TOAST_SCRIPT.contains("$env:BRETT_TOAST_XML"));
-        assert!(!WINDOWS_TOAST_SCRIPT.contains("$xml.LoadXml('"));
-
-        assert_eq!(
-            xml_escape_text("a\u{0001}\u{001F}\u{FFFE}\u{FFFF}b\tc\nd\re"),
-            "ab c d e"
-        );
-        assert_eq!(xml_escape_text("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
+        let long = "x".repeat(700);
+        assert_eq!(sanitize_notification_summary(&long).chars().count(), 512);
     }
 
     #[test]
-    fn gvariant_escape_filters_nul_controls_and_escapes_quotes() {
-        let escaped = gvariant_escape("a\0b\nc\rd\te\x07f'g\\h");
-        assert_eq!(escaped, "ab c d e f\\'g\\\\h");
-        assert!(!escaped.contains('\0'));
-        assert_eq!(gvariant_escape("plain"), "plain");
+    fn sanitize_notification_body_keeps_newlines_and_caps_length() {
+        let raw = "line1\r\nline2\tindented\0\u{0007}\u{FFFE}\u{FFFF}!";
+        assert_eq!(sanitize_notification_body(raw), "line1\nline2 indented!");
+        let long = "y".repeat(2500);
+        assert_eq!(sanitize_notification_body(&long).chars().count(), 2048);
+    }
+
+    #[test]
+    fn escape_fdo_body_markup_neutralizes_tags_and_preserves_quotes() {
+        let raw =
+            "Carlsen's \"Title\" & <a href=\"https://evil.example\">Click</a>\n<b>bold</b> <img src=\"x\">\r\0";
+        assert_eq!(
+            escape_fdo_body_markup(raw),
+            "Carlsen's \"Title\" &amp; &lt;a href=\"https://evil.example\"&gt;Click&lt;/a&gt;\n&lt;b&gt;bold&lt;/b&gt; &lt;img src=\"x\"&gt;"
+        );
     }
 
     #[test]
