@@ -4905,6 +4905,7 @@ pub fn check_tracked_players_live(
 }
 
 /// Escape a string for safe inclusion inside a single-quoted GVariant literal.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn gvariant_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
