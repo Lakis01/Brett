@@ -2578,6 +2578,87 @@ fn tv_channel_order(channel: &str) -> Option<(usize, &'static str)> {
     }
 }
 
+fn enrich_lichess_entries_profiles(entries: &mut [LiveGameEntry]) {
+    let mut usernames = Vec::new();
+    let mut seen_users = std::collections::HashSet::new();
+    for entry in entries.iter() {
+        for name in [&entry.white.name, &entry.black.name] {
+            let key = name.trim().to_ascii_lowercase();
+            if !key.is_empty()
+                && key != "unknown"
+                && key != "featured opponent"
+                && seen_users.insert(key.clone())
+            {
+                usernames.push(key);
+            }
+        }
+    }
+    if usernames.is_empty() {
+        return;
+    }
+    let agent = http_agent();
+    if let Ok(resp) = agent
+        .post("https://lichess.org/api/users")
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/json")
+        .set("Content-Type", "text/plain")
+        .send_string(&usernames.join(","))
+        && let Ok(text) = resp.into_string()
+        && let Ok(Value::Array(users)) = serde_json::from_str::<Value>(&text)
+    {
+        let mut profiles: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
+        for u in users {
+            let Some(id) = u
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let prof = u.get("profile").unwrap_or(&Value::Null);
+            let real_name = prof
+                .get("realName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let first = prof
+                        .get("firstName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let last = prof
+                        .get("lastName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let joined = format!("{first} {last}").trim().to_string();
+                    (!joined.is_empty()).then_some(joined)
+                });
+            let flag = prof
+                .get("flag")
+                .and_then(Value::as_str)
+                .and_then(crate::country::normalize)
+                .map(|c| c.code().to_string());
+            profiles.insert(id, (real_name, flag));
+        }
+        for entry in entries.iter_mut() {
+            for side in [&mut entry.white, &mut entry.black] {
+                if let Some((rn, fl)) = profiles.get(&side.name.trim().to_ascii_lowercase()) {
+                    if side.real_name.is_none() {
+                        side.real_name = rn.clone();
+                    }
+                    if side.country_code.is_none() {
+                        side.country_code = fl.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> {
     let mut standard: Vec<(usize, &'static str, LiveGameEntry)> = entries
         .into_iter()
@@ -2622,8 +2703,6 @@ fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> 
     }
 
     let mut out = Vec::with_capacity(standard.len());
-    let mut usernames = Vec::new();
-    let mut seen_users = std::collections::HashSet::new();
     for (_, ch_lbl, base) in standard {
         let entry = if let Some(mut full) = full_by_id.get(&base.id).cloned() {
             full.event = ch_lbl.to_string();
@@ -2634,82 +2713,320 @@ fn enrich_lichess_tv_entries(entries: Vec<LiveGameEntry>) -> Vec<LiveGameEntry> 
             e.event = ch_lbl.to_string();
             e
         };
-        for name in [&entry.white.name, &entry.black.name] {
-            let key = name.trim().to_ascii_lowercase();
-            if !key.is_empty()
-                && key != "unknown"
-                && key != "featured opponent"
-                && seen_users.insert(key.clone())
-            {
-                usernames.push(key);
-            }
-        }
         out.push(entry);
     }
 
-    if !usernames.is_empty()
-        && let Ok(resp) = agent
-            .post("https://lichess.org/api/users")
-            .set("User-Agent", USER_AGENT)
-            .set("Accept", "application/json")
-            .set("Content-Type", "text/plain")
-            .send_string(&usernames.join(","))
-        && let Ok(text) = resp.into_string()
-        && let Ok(Value::Array(users)) = serde_json::from_str::<Value>(&text)
-    {
-        let mut profiles: std::collections::HashMap<String, (Option<String>, Option<String>)> =
-            std::collections::HashMap::new();
-        for u in users {
-            let Some(id) = u
-                .get("id")
-                .and_then(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
-            else {
-                continue;
-            };
-            let prof = u.get("profile").unwrap_or(&Value::Null);
-            let real_name = prof
-                .get("realName")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    let first = prof
-                        .get("firstName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let last = prof
-                        .get("lastName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let joined = format!("{first} {last}").trim().to_string();
-                    (!joined.is_empty()).then_some(joined)
-                });
-            let flag = prof
-                .get("flag")
-                .and_then(Value::as_str)
-                .and_then(crate::country::normalize)
-                .map(|c| c.code().to_string());
-            profiles.insert(id, (real_name, flag));
+    enrich_lichess_entries_profiles(&mut out);
+    out
+}
+
+/// Parse NDJSON returned by `GET https://lichess.org/api/tv/{channel}?nb=N&clocks=true&pgnInJson=true`.
+#[must_use]
+pub fn parse_lichess_tv_channel_ndjson(body: &str, channel_label: &str) -> Vec<LiveGameEntry> {
+    let mut out = Vec::new();
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(v) = serde_json::from_str::<Value>(line)
+            && let Ok(mut entry) = parse_lichess_game_json(&v)
+        {
+            entry.event = channel_label.to_string();
+            out.push(entry);
         }
-        for entry in &mut out {
-            for side in [&mut entry.white, &mut entry.black] {
-                if let Some((rn, fl)) = profiles.get(&side.name.trim().to_ascii_lowercase()) {
-                    if side.real_name.is_none() {
-                        side.real_name = rn.clone();
-                    }
-                    if side.country_code.is_none() {
-                        side.country_code = fl.clone();
-                    }
-                }
+    }
+    out
+}
+
+/// Fetch top live games for a specific Lichess TV channel (e.g. `best`, `blitz`, `classical`).
+pub fn fetch_lichess_tv_channel_games(
+    channel_slug: &str,
+    channel_label: &str,
+    nb: usize,
+    token: Option<&str>,
+) -> Result<Vec<LiveGameEntry>> {
+    let slug = channel_slug.trim();
+    if slug.is_empty() {
+        bail!("Empty Lichess TV channel");
+    }
+    let url = format!(
+        "https://lichess.org/api/tv/{}?nb={}&clocks=true&pgnInJson=true",
+        percent_encode_path_segment(slug),
+        nb.clamp(1, 30)
+    );
+    let mut req = http_agent()
+        .get(&url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/x-ndjson")
+        .set("Accept-Language", "en-US,en;q=0.9");
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let body = req
+        .call()
+        .with_context(|| format!("Lichess TV channel request failed ({slug})"))?
+        .into_string()
+        .with_context(|| format!("reading Lichess TV channel response ({slug})"))?;
+    let mut entries = parse_lichess_tv_channel_ndjson(&body, channel_label);
+    enrich_lichess_entries_profiles(&mut entries);
+    Ok(entries)
+}
+
+/// Approved Lichess live streamer returned by `GET /api/streamer/live`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LichessLiveStreamer {
+    pub id: String,
+    pub name: String,
+    pub title: Option<PlayerTitle>,
+    pub service: String,
+    pub stream_status: String,
+    pub stream_url: Option<String>,
+    pub avatar_url: Option<String>,
+    pub playing_game_id: Option<String>,
+}
+
+/// Parse `GET https://lichess.org/api/streamer/live` JSON array.
+#[must_use]
+pub fn parse_lichess_live_streamers(v: &Value) -> Vec<LichessLiveStreamer> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name)
+            .to_ascii_lowercase();
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(titles::normalize);
+        let stream_obj = item.get("stream").unwrap_or(&Value::Null);
+        let service = stream_obj
+            .get("service")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let stream_status = stream_obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let streamer_obj = item.get("streamer").unwrap_or(&Value::Null);
+        let stream_url = streamer_obj
+            .get("twitch")
+            .or_else(|| streamer_obj.get("youtube"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let avatar_url = streamer_obj
+            .get("image")
+            .or_else(|| item.get("avatar"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(LichessLiveStreamer {
+            id,
+            name: name.to_string(),
+            title,
+            service,
+            stream_status,
+            stream_url,
+            avatar_url,
+            playing_game_id: None,
+        });
+    }
+    out
+}
+
+/// Fetch currently live Lichess streamers and batch-export active games for those currently playing.
+pub fn fetch_lichess_live_streamers_games(
+    _token: Option<&str>,
+) -> Result<(Vec<LichessLiveStreamer>, Vec<LiveGameEntry>)> {
+    let val = get_json("https://lichess.org/api/streamer/live", None)?;
+    let mut streamers = parse_lichess_live_streamers(&val);
+    if streamers.is_empty() {
+        return Ok((streamers, Vec::new()));
+    }
+    let ids: Vec<String> = streamers.iter().take(30).map(|s| s.id.clone()).collect();
+    if let Ok(playing) = fetch_lichess_users_playing_status(&ids) {
+        let playing_map: HashMap<String, String> = playing
+            .into_iter()
+            .map(|(u, gid)| (u.trim().to_ascii_lowercase(), gid))
+            .collect();
+        for s in &mut streamers {
+            if let Some(gid) = playing_map.get(&s.id) {
+                s.playing_game_id = Some(gid.clone());
             }
         }
     }
 
-    out
+    let mut game_ids = Vec::new();
+    let mut seen_gids = std::collections::HashSet::new();
+    let mut streamer_by_gid: HashMap<String, &LichessLiveStreamer> = HashMap::new();
+    for s in &streamers {
+        if let Some(ref gid) = s.playing_game_id
+            && seen_gids.insert(gid.clone())
+        {
+            streamer_by_gid.insert(gid.clone(), s);
+            game_ids.push(gid.clone());
+            if game_ids.len() >= 12 {
+                break;
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    if !game_ids.is_empty()
+        && let Ok(resp) = http_agent()
+            .post(
+                "https://lichess.org/api/games/export/_ids?pgnInJson=true&clocks=true&evals=false",
+            )
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/x-ndjson")
+            .set("Accept-Language", "en-US,en;q=0.9")
+            .set("Content-Type", "text/plain")
+            .send_string(&game_ids.join(","))
+        && let Ok(body) = resp.into_string()
+    {
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(v) = serde_json::from_str::<Value>(line)
+                && let Ok(mut entry) = parse_lichess_game_json(&v)
+            {
+                if let Some(s) = streamer_by_gid.get(&entry.id) {
+                    entry.event = format!("Stream · {}", s.name);
+                    for side in [&mut entry.white, &mut entry.black] {
+                        if side.name.eq_ignore_ascii_case(&s.name)
+                            || side.name.eq_ignore_ascii_case(&s.id)
+                        {
+                            if side.avatar_url.is_none() {
+                                side.avatar_url = s.avatar_url.clone();
+                            }
+                            if side.twitch_url.is_none() {
+                                side.twitch_url = s.stream_url.clone();
+                            }
+                        }
+                    }
+                }
+                entries.push(entry);
+            }
+        }
+    }
+    enrich_lichess_entries_profiles(&mut entries);
+    Ok((streamers, entries))
+}
+
+/// Live presence & game state returned by [`fetch_lichess_user_live_status`].
+#[derive(Clone, Debug)]
+pub enum LichessUserLiveStatus {
+    Playing(Box<LiveGameEntry>),
+    NotPlaying {
+        username: String,
+        online: bool,
+        title: Option<PlayerTitle>,
+        profile_url: String,
+    },
+    NotFound(String),
+    Error(String),
+}
+
+/// Parse `/api/users/status?ids=...&withGameIds=true` for a specific username.
+/// Returns `(canonical_name, online, title, playing_game_id)`.
+#[must_use]
+pub fn parse_lichess_user_online_status(
+    v: &Value,
+    username: &str,
+) -> Option<(String, bool, Option<PlayerTitle>, Option<String>)> {
+    let arr = v.as_array()?;
+    let target = username.trim();
+    let item = arr
+        .iter()
+        .find(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(target))
+                || entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(target))
+        })
+        .or_else(|| arr.first())?;
+    let name = item
+        .get("name")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or(target)
+        .to_string();
+    let online = item.get("online").and_then(Value::as_bool).unwrap_or(false);
+    let title = item
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(titles::normalize);
+    let playing_id = item
+        .get("playingId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((name, online, title, playing_id))
+}
+
+/// Look up whether a Lichess user is currently playing, online/idle, offline, or not found.
+pub fn fetch_lichess_user_live_status(
+    username: &str,
+    token: Option<&str>,
+) -> LichessUserLiveStatus {
+    let user = username.trim();
+    if user.is_empty() {
+        return LichessUserLiveStatus::Error("Enter a Lichess username.".to_string());
+    }
+    if let Ok(mut entry) = fetch_lichess_user_current_game(user, token) {
+        enrich_lichess_entries_profiles(std::slice::from_mut(&mut entry));
+        return LichessUserLiveStatus::Playing(Box::new(entry));
+    }
+    let url = format!(
+        "https://lichess.org/api/users/status?ids={}&withGameIds=true",
+        percent_encode_path_segment(user)
+    );
+    match get_json(&url, token) {
+        Ok(val) => {
+            if let Some((canonical_name, online, title, playing_id)) =
+                parse_lichess_user_online_status(&val, user)
+            {
+                if let Some(gid) = playing_id
+                    && let Ok(mut entry) = fetch_lichess_game_full(&gid, token)
+                {
+                    enrich_lichess_entries_profiles(std::slice::from_mut(&mut entry));
+                    return LichessUserLiveStatus::Playing(Box::new(entry));
+                }
+                let profile_url = format!("https://lichess.org/@/{canonical_name}");
+                LichessUserLiveStatus::NotPlaying {
+                    username: canonical_name,
+                    online,
+                    title,
+                    profile_url,
+                }
+            } else if val.as_array().is_some_and(|a| a.is_empty()) {
+                LichessUserLiveStatus::NotFound(user.to_string())
+            } else {
+                LichessUserLiveStatus::Error(format!("Unexpected status response for {user}."))
+            }
+        }
+        Err(e) => LichessUserLiveStatus::Error(format!("{e:#}")),
+    }
 }
 
 /// Fetch full live PGN + metadata + clocks for a specific Lichess game ID.
@@ -5136,6 +5453,63 @@ mod tests {
         let g = entry.game.unwrap();
         assert_eq!(g.header("WhiteTitle"), Some("GM"));
         assert_eq!(g.header("WhiteElo"), Some("2820"));
+    }
+
+    #[test]
+    fn parses_lichess_tv_channel_ndjson_and_streamers_and_user_status() {
+        let ndjson = concat!(
+            r#"{"id":"G1","speed":"blitz","status":"started","players":{"white":{"rating":2700,"user":{"name":"A"}},"black":{"rating":2680,"user":{"name":"B"}}},"pgn":"[White \"A\"]\n[Black \"B\"]\n\n1. e4 e5 *"}"#,
+            "\n\n",
+            r#"{"id":"G2","speed":"blitz","status":"started","players":{"white":{"rating":2650,"user":{"name":"C"}},"black":{"rating":2640,"user":{"name":"D"}}},"pgn":"[White \"C\"]\n[Black \"D\"]\n\n1. d4 d5 *"}"#
+        );
+        let parsed = parse_lichess_tv_channel_ndjson(ndjson, "Blitz");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].event, "Blitz");
+        assert_eq!(parsed[0].id, "G1");
+        assert_eq!(parsed[1].id, "G2");
+
+        let streamers_val = json!([
+            {
+                "id": "third_move_chess",
+                "name": "third_move_chess",
+                "title": "IM",
+                "stream": { "service": "youtube", "status": "Blitz Speedrun" },
+                "streamer": { "youtube": "https://youtube.com/@thirdmove", "image": "https://img/a.webp" }
+            }
+        ]);
+        let streamers = parse_lichess_live_streamers(&streamers_val);
+        assert_eq!(streamers.len(), 1);
+        assert_eq!(streamers[0].title, Some(PlayerTitle::Im));
+        assert_eq!(streamers[0].service, "youtube");
+        assert_eq!(streamers[0].stream_status, "Blitz Speedrun");
+        assert_eq!(
+            streamers[0].stream_url.as_deref(),
+            Some("https://youtube.com/@thirdmove")
+        );
+        assert_eq!(
+            streamers[0].avatar_url.as_deref(),
+            Some("https://img/a.webp")
+        );
+
+        let status_val = json!([
+            {
+                "id": "drnykterstein",
+                "name": "DrNykterstein",
+                "title": "GM",
+                "online": true,
+                "playingId": "AbCd1234"
+            }
+        ]);
+        assert_eq!(
+            parse_lichess_user_online_status(&status_val, "DrNykterstein"),
+            Some((
+                "DrNykterstein".to_string(),
+                true,
+                Some(PlayerTitle::Gm),
+                Some("AbCd1234".to_string()),
+            ))
+        );
+        assert_eq!(parse_lichess_user_online_status(&json!([]), "nobody"), None);
     }
 
     #[test]

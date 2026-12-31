@@ -1724,9 +1724,9 @@ pub struct DisplayPrefs {
     pub piece_set: PieceSetChoice,
     /// Folder containing `wK.png..bP.png` when `piece_set == CustomFolder`.
     pub custom_piece_set_dir: Option<String>,
-    /// Global UI zoom percentage (`80..=160`, default `100`).
+    /// Global UI zoom percentage (`70..=160`, default `100`).
     pub ui_scale_percent: u16,
-    /// Base font size percentage (`85..=150`, default `100`).
+    /// Base font size percentage (`85..=175`, default `100`).
     pub font_scale_percent: u16,
 }
 
@@ -2166,12 +2166,12 @@ impl DisplayPrefs {
             .get("ui_scale_percent")
             .and_then(Value::as_u64)
             .unwrap_or(100)
-            .clamp(80, 160) as u16;
+            .clamp(70, 160) as u16;
         let font_scale_percent = value
             .get("font_scale_percent")
             .and_then(Value::as_u64)
             .unwrap_or(100)
-            .clamp(85, 150) as u16;
+            .clamp(85, 175) as u16;
         Self {
             rating_priority,
             show_all_ratings,

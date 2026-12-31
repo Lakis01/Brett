@@ -8,6 +8,7 @@ use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 /// Textures for the twelve pieces, loaded once per `egui::Context`.
 pub struct PieceTextures {
     map: HashMap<(Color, Role), TextureHandle>,
+    material_map: HashMap<(Color, Role), TextureHandle>,
 }
 
 const PIECE_KEYS: [(Color, Role, &str); 12] = [
@@ -36,6 +37,22 @@ impl PieceTextures {
         custom_dir: Option<&Path>,
     ) -> (Self, Option<String>) {
         let mut map = HashMap::with_capacity(12);
+        let mut material_map = HashMap::with_capacity(10);
+        for &(color, role, key) in &PIECE_KEYS {
+            if role == Role::King {
+                continue;
+            }
+            let (size, pixels) = build_material_icon_rgba(color, role, key);
+            let color_image = ColorImage::from_rgba_unmultiplied(size, &pixels);
+            material_map.insert(
+                (color, role),
+                ctx.load_texture(
+                    format!("piece-material-{key}"),
+                    color_image,
+                    TextureOptions::LINEAR,
+                ),
+            );
+        }
         let mut missing = Vec::new();
         let dir_ok =
             matches!(choice, PieceSetChoice::CustomFolder) && custom_dir.is_some_and(Path::is_dir);
@@ -50,7 +67,7 @@ impl PieceTextures {
                     load_builtin_texture(ctx, PieceSetChoice::Cburnett, color, key),
                 );
             }
-            return (Self { map }, Some(msg));
+            return (Self { map, material_map }, Some(msg));
         }
 
         for &(color, role, key) in &PIECE_KEYS {
@@ -82,11 +99,17 @@ impl PieceTextures {
         } else {
             None
         };
-        (Self { map }, notice)
+        (Self { map, material_map }, notice)
     }
 
     pub fn get(&self, piece: Piece) -> Option<&TextureHandle> {
         self.map.get(&(piece.color, piece.role))
+    }
+
+    pub fn get_material_icon(&self, piece: Piece) -> Option<&TextureHandle> {
+        self.material_map
+            .get(&(piece.color, piece.role))
+            .or_else(|| self.get(piece))
     }
 }
 
@@ -131,6 +154,72 @@ fn tint_rgba(choice: PieceSetChoice, color: Color, rgba: &mut [u8]) {
             px[c] = v.round().clamp(0.0, 255.0) as u8;
         }
     }
+}
+
+fn build_material_icon_rgba(color: Color, role: Role, key: &str) -> ([usize; 2], Vec<u8>) {
+    let image = image::load_from_memory(embedded_bytes(key))
+        .expect("embedded piece PNG must decode")
+        .to_rgba8();
+    let (w, h) = image.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    for (x, y, px) in image.enumerate_pixels() {
+        if px[3] >= 16 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    let cropped = if min_x <= max_x && min_y <= max_y {
+        image::imageops::crop_imm(&image, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+            .to_image()
+    } else {
+        image
+    };
+    let cw = cropped.width().max(1) as f32;
+    let ch = cropped.height().max(1) as f32;
+    let max_h = if role == Role::Pawn { 48.0 } else { 56.0 };
+    let max_w = 58.0;
+    let scale = (max_w / cw).min(max_h / ch);
+    let target_w = (cw * scale).round().clamp(1.0, max_w) as u32;
+    let target_h = (ch * scale).round().clamp(1.0, max_h) as u32;
+    let resized = image::imageops::resize(
+        &cropped,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+
+    const CANVAS: u32 = 64;
+    const BASELINE_Y: u32 = CANVAS - 4;
+    let mut canvas = image::RgbaImage::new(CANVAS, CANVAS);
+    let offset_x = (CANVAS - target_w) / 2;
+    let offset_y = BASELINE_Y.saturating_sub(target_h);
+    let (dark, light) = match color {
+        // Keep dark strokes legible against #1E222A pill surface so fine details
+        // (such as wQ crown tips and wB mitre edges) do not vanish in dark mode.
+        Color::White => ([96.0f32, 106.0, 122.0], [248.0f32, 250.0, 253.0]), // #606A7A -> #F8FAFD
+        Color::Black => ([22.0f32, 26.0, 34.0], [200.0f32, 211.0, 226.0]),   // #161A22 -> #C8D3E2
+    };
+    for (x, y, px) in resized.enumerate_pixels() {
+        let mut out = *px;
+        if out[3] > 0 {
+            let lum =
+                (0.299 * f32::from(out[0]) + 0.587 * f32::from(out[1]) + 0.114 * f32::from(out[2]))
+                    / 255.0;
+            let t = match color {
+                Color::White => lum.clamp(0.0, 1.0),
+                Color::Black => (1.0 - lum).clamp(0.0, 1.0),
+            };
+            for c in 0..3 {
+                out[c] = (dark[c] * (1.0 - t) + light[c] * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        canvas.put_pixel(offset_x + x, offset_y + y, out);
+    }
+    ([CANVAS as usize, CANVAS as usize], canvas.into_raw())
 }
 
 fn load_builtin_texture(
@@ -226,6 +315,34 @@ mod tests {
                     assert_ne!(pixels, before);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn material_icons_have_high_contrast_for_both_colors() {
+        for &(color, role, key) in &PIECE_KEYS {
+            if role == Role::King {
+                continue;
+            }
+            let (size, pixels) = build_material_icon_rgba(color, role, key);
+            assert_eq!(size, [64, 64], "{key} must render on a 64x64 canvas");
+            let mut sum_lum = 0.0f64;
+            let mut count = 0usize;
+            for px in pixels.as_chunks::<4>().0 {
+                if px[3] >= 128 {
+                    let lum = 0.299 * f64::from(px[0])
+                        + 0.587 * f64::from(px[1])
+                        + 0.114 * f64::from(px[2]);
+                    sum_lum += lum;
+                    count += 1;
+                }
+            }
+            assert!(count > 100, "{key} should have substantial opaque area");
+            let mean_lum = sum_lum / count as f64;
+            assert!(
+                mean_lum >= 140.0,
+                "{key} mean opaque luminance too low for dark mode: {mean_lum:.1}"
+            );
         }
     }
 }

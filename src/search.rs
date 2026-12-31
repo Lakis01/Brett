@@ -7698,7 +7698,7 @@ mod tests {
         q_mar.set_plan(Some(crate::structure_plans::PlanId {
             family: StructureFamily::Maroczy,
             side: Color::Black,
-            plan_number: 4,
+            plan_number: 3,
         }));
         q_mar.min_ply = 8;
         let hits_mar = search_library(&lib, &q_mar, 50, |_, _, _| {}, &cancel);

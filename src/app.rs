@@ -448,8 +448,71 @@ enum OnlineHubTab {
 enum LiveSubSource {
     LichessBroadcasts,
     LichessServerTv,
-    LichessLiveUser,
     ChessComLive,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LichessTvChannel {
+    #[default]
+    AllFeatured,
+    TopRated,
+    Classical,
+    Rapid,
+    Blitz,
+    Bullet,
+    UltraBullet,
+    Streamers,
+}
+
+impl LichessTvChannel {
+    const ALL: [Self; 8] = [
+        Self::AllFeatured,
+        Self::TopRated,
+        Self::Classical,
+        Self::Rapid,
+        Self::Blitz,
+        Self::Bullet,
+        Self::UltraBullet,
+        Self::Streamers,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AllFeatured => "All Featured",
+            Self::TopRated => "Top Rated",
+            Self::Classical => "Classical",
+            Self::Rapid => "Rapid",
+            Self::Blitz => "Blitz",
+            Self::Bullet => "Bullet",
+            Self::UltraBullet => "UltraBullet",
+            Self::Streamers => "Streamers",
+        }
+    }
+
+    fn api_slug(self) -> Option<&'static str> {
+        match self {
+            Self::AllFeatured | Self::Streamers => None,
+            Self::TopRated => Some("best"),
+            Self::Classical => Some("classical"),
+            Self::Rapid => Some("rapid"),
+            Self::Blitz => Some("blitz"),
+            Self::Bullet => Some("bullet"),
+            Self::UltraBullet => Some("ultrabullet"),
+        }
+    }
+
+    fn matches_overview_event(self, event: &str) -> bool {
+        let lower = event.to_ascii_lowercase();
+        match self {
+            Self::TopRated => lower.contains("top rated") || lower.contains("best"),
+            Self::Classical => lower.contains("classical"),
+            Self::Rapid => lower.contains("rapid"),
+            Self::Blitz => lower.contains("blitz"),
+            Self::Bullet => lower.contains("bullet") && !lower.contains("ultra"),
+            Self::UltraBullet => lower.contains("ultrabullet") || lower.contains("ultra"),
+            Self::AllFeatured | Self::Streamers => false,
+        }
+    }
 }
 
 type ChessAbcPosMsg = (u64, Result<Vec<position::MoveStat>, String>);
@@ -578,6 +641,16 @@ struct LiveRematchWatch {
 enum LiveMsg {
     Broadcasts(Result<Vec<crate::live::LiveBroadcastSummary>, String>),
     Entries(Result<Vec<crate::live::LiveGameEntry>, String>),
+    TvOverview(Result<Vec<crate::live::LiveGameEntry>, String>),
+    TvStreamers(
+        Result<
+            (
+                Vec<crate::live::LichessLiveStreamer>,
+                Vec<crate::live::LiveGameEntry>,
+            ),
+            String,
+        >,
+    ),
     FullGame {
         req_gen: u64,
         open_on_board: bool,
@@ -2417,7 +2490,7 @@ fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClo
                     |ui| {
                         ui.label(
                             RichText::new("Behavior")
-                                .size(10.5)
+                                .size(scale_pt(ui, 10.5))
                                 .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
                         );
                     },
@@ -2428,7 +2501,7 @@ fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClo
                     |ui| {
                         ui.label(
                             RichText::new("← Less · Peer Mean · More →")
-                                .size(10.0)
+                                .size(scale_pt(ui, 10.0))
                                 .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
                         );
                     },
@@ -2439,7 +2512,7 @@ fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClo
                     |ui| {
                         ui.label(
                             RichText::new("You vs Peers")
-                                .size(10.5)
+                                .size(scale_pt(ui, 10.5))
                                 .color(Color32::from_rgb(0x65, 0x6E, 0x7E)),
                         );
                     },
@@ -2490,7 +2563,7 @@ fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClo
                                 let lbl = ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("{prefix}{}", m.label))
-                                            .size(11.5)
+                                            .size(scale_pt(ui, 11.5))
                                             .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
                                     )
                                     .truncate(),
@@ -2545,7 +2618,7 @@ fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClo
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&m.summary_tag)
-                                            .size(10.5)
+                                            .size(scale_pt(ui, 10.5))
                                             .strong()
                                             .color(bar_col),
                                     )
@@ -2557,7 +2630,7 @@ fn draw_peer_comparison_panel(ui: &mut Ui, peer: &crate::clock_analysis::PeerClo
                                         fmt_v(m.player_value, &m.unit),
                                         fmt_v(m.peer_mean, &m.unit)
                                     ))
-                                    .size(11.0)
+                                    .size(scale_pt(ui, 11.0))
                                     .monospace()
                                     .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
                                 );
@@ -2834,7 +2907,7 @@ fn draw_clock_behavior_bars(ui: &mut Ui, report: &crate::clock_analysis::ClockAn
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&b.label)
-                            .size(11.5)
+                            .size(scale_pt(ui, 11.5))
                             .strong()
                             .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
                     );
@@ -2845,7 +2918,7 @@ fn draw_clock_behavior_bars(ui: &mut Ui, report: &crate::clock_analysis::ClockAn
                             .unwrap_or_default();
                         ui.label(
                             RichText::new(format!("{} mv ({share:.0}%){cx_s}", b.moves))
-                                .size(10.0)
+                                .size(scale_pt(ui, 10.0))
                                 .monospace()
                                 .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
                         );
@@ -2890,7 +2963,7 @@ fn draw_clock_behavior_bars(ui: &mut Ui, report: &crate::clock_analysis::ClockAn
                                 .map(|a| format!("{a:.0}%"))
                                 .unwrap_or_else(|| "—".to_string()),
                         )
-                        .size(10.5)
+                        .size(scale_pt(ui, 10.5))
                         .monospace()
                         .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
                     );
@@ -2927,7 +3000,7 @@ fn draw_clock_behavior_bars(ui: &mut Ui, report: &crate::clock_analysis::ClockAn
                                 "{} ?! · {} ? · {} ??",
                                 b.inaccuracies, b.mistakes, b.blunders
                             ))
-                            .size(9.5)
+                            .size(scale_pt(ui, 9.5))
                             .monospace()
                             .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
                         );
@@ -2945,13 +3018,13 @@ fn draw_clock_behavior_bars(ui: &mut Ui, report: &crate::clock_analysis::ClockAn
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(
                         RichText::new("Coaching Diagnosis:")
-                            .size(10.5)
+                            .size(scale_pt(ui, 10.5))
                             .strong()
                             .color(GOLD),
                     );
                     ui.label(
                         RichText::new(msg)
-                            .size(10.5)
+                            .size(scale_pt(ui, 10.5))
                             .color(Color32::from_rgb(0xEC, 0xEF, 0xF4)),
                     );
                 });
@@ -3646,6 +3719,18 @@ pub struct App {
     live_sub_source: LiveSubSource,
     live_broadcast_filter: LiveBroadcastFilter,
     live_username_input: String,
+    live_tv_channel: LichessTvChannel,
+    live_tv_overview: Vec<crate::live::LiveGameEntry>,
+    live_tv_streamers: Vec<crate::live::LichessLiveStreamer>,
+    live_tv_view_mode: LiveViewMode,
+    live_tv_user_input: String,
+    live_user_lookup_target: Option<String>,
+    live_user_lookup_status: Option<crate::live::LichessUserLiveStatus>,
+    live_user_lookup_rx: Option<mpsc::Receiver<(String, crate::live::LichessUserLiveStatus)>>,
+    live_user_recent_handles: Vec<String>,
+    live_quick_playing: HashMap<String, String>,
+    live_quick_status_rx: Option<mpsc::Receiver<Vec<(String, String)>>>,
+    live_quick_status_last_poll: Option<Instant>,
     live_broadcasts: Vec<crate::live::LiveBroadcastSummary>,
     live_selected_tour: Option<String>,
     live_selected_round: Option<String>,
@@ -4022,8 +4107,8 @@ pub struct App {
     show_about: bool,
     show_faq: bool,
     faq_topic: usize,
-    show_cache_info: bool,
     confirm_clear_analysis_cache: bool,
+    system_gl_renderer: Option<String>,
     show_settings: bool,
     settings_tab: SettingsTab,
     settings_rating_priority: RatingPriority,
@@ -4194,6 +4279,63 @@ fn calc_player_outcome(result: &str, player_color: Color) -> Option<f32> {
     }
 }
 
+/// Scale a base point size proportionally with the user's configured `Text size` setting.
+fn scale_pt(ui: &Ui, base: f32) -> f32 {
+    let body = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map_or(14.0, |f| f.size);
+    let factor = (body / 14.0).clamp(0.85, 1.75);
+    (base * factor).clamp(8.5, 44.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_system_info(
+    version: &str,
+    profile: &str,
+    features: &[&str],
+    os: &str,
+    arch: &str,
+    linux_desktop: Option<(&str, &str)>,
+    viewport_wh: Option<(u32, u32)>,
+    pixels_per_point: f32,
+    native_pixels_per_point: Option<f32>,
+    ui_scale_percent: u16,
+    font_scale_percent: u16,
+    gl_renderer: Option<&str>,
+    configured_engines: usize,
+) -> String {
+    let mut parts = Vec::new();
+    let feat_suffix = if features.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", features.join(", "))
+    };
+    parts.push(format!("Brett v{version} ({profile}){feat_suffix}"));
+    parts.push(format!("OS: {os} ({arch})"));
+    if let Some((de, session)) = linux_desktop {
+        parts.push(format!("Desktop: {de} ({session})"));
+    }
+    if let Some((w, h)) = viewport_wh {
+        parts.push(format!("Viewport: {w}x{h}"));
+    }
+    match native_pixels_per_point {
+        Some(native) => parts.push(format!("Scale: {pixels_per_point:.2}x (native {native:.2}x)")),
+        None => parts.push(format!("Scale: {pixels_per_point:.2}x")),
+    }
+    parts.push(format!(
+        "UI zoom: {ui_scale_percent}% | Text size: {font_scale_percent}%"
+    ));
+    parts.push("Theme: Dark".to_string());
+    match gl_renderer.filter(|s| !s.trim().is_empty()) {
+        Some(r) => parts.push(format!("Renderer: glow ({})", r.trim())),
+        None => parts.push("Renderer: glow".to_string()),
+    }
+    parts.push(format!("Engines: {configured_engines}"));
+    parts.join(" | ")
+}
+
 struct PosSearchFrameActions {
     start_search_batch: bool,
     start_search_more: bool,
@@ -4251,6 +4393,13 @@ impl App {
         let engine_prefs = EnginePrefs::load();
         let preparation_prefs = PreparationPrefs::load();
         let cloud_prefs = CloudPrefs::load();
+        let system_gl_renderer = cc.gl.as_ref().and_then(|gl| {
+            use eframe::glow::HasContext;
+            // SAFETY: eframe provides a valid current GL context during CreationContext.
+            let raw = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
         let display_prefs = DisplayPrefs::load();
         let my_games_config = MyGamesConfig::load();
         let my_games_path_initial = my_games_config
@@ -4626,8 +4775,8 @@ impl App {
             piece_set: display_prefs.piece_set,
             custom_piece_set_dir: display_prefs.custom_piece_set_dir.clone(),
             piece_set_status: None,
-            ui_scale_percent: display_prefs.ui_scale_percent.clamp(80, 160),
-            font_scale_percent: display_prefs.font_scale_percent.clamp(85, 150),
+            ui_scale_percent: display_prefs.ui_scale_percent.clamp(70, 160),
+            font_scale_percent: display_prefs.font_scale_percent.clamp(85, 175),
             last_applied_scale: (0, 0),
             photo_viewer: None,
             show_nav_buttons: display_prefs.show_nav_buttons,
@@ -4690,6 +4839,18 @@ impl App {
             live_sub_source: LiveSubSource::LichessBroadcasts,
             live_broadcast_filter: LiveBroadcastFilter::All,
             live_username_input: String::new(),
+            live_tv_channel: LichessTvChannel::AllFeatured,
+            live_tv_overview: Vec::new(),
+            live_tv_streamers: Vec::new(),
+            live_tv_view_mode: LiveViewMode::Wall,
+            live_tv_user_input: String::new(),
+            live_user_lookup_target: None,
+            live_user_lookup_status: None,
+            live_user_lookup_rx: None,
+            live_user_recent_handles: Vec::new(),
+            live_quick_playing: HashMap::new(),
+            live_quick_status_rx: None,
+            live_quick_status_last_poll: None,
             live_broadcasts: Vec::new(),
             live_selected_tour: None,
             live_selected_round: None,
@@ -5060,8 +5221,8 @@ impl App {
             show_about: false,
             show_faq: false,
             faq_topic: 0,
-            show_cache_info: false,
             confirm_clear_analysis_cache: false,
+            system_gl_renderer,
             show_settings: false,
             settings_tab: SettingsTab::General,
             settings_rating_priority: display_prefs.rating_priority,
@@ -5116,8 +5277,8 @@ impl App {
                 .custom_piece_set_dir
                 .clone()
                 .unwrap_or_default(),
-            settings_ui_scale_percent: display_prefs.ui_scale_percent.clamp(80, 160),
-            settings_font_scale_percent: display_prefs.font_scale_percent.clamp(85, 150),
+            settings_ui_scale_percent: display_prefs.ui_scale_percent.clamp(70, 160),
+            settings_font_scale_percent: display_prefs.font_scale_percent.clamp(85, 175),
             settings_token: String::new(),
             settings_token_visible: false,
             settings_token_from_env: false,
@@ -11614,8 +11775,8 @@ impl App {
             board_show_coords: self.board_show_coords,
             piece_set: self.piece_set,
             custom_piece_set_dir: self.custom_piece_set_dir.clone(),
-            ui_scale_percent: self.ui_scale_percent.clamp(80, 160),
-            font_scale_percent: self.font_scale_percent.clamp(85, 150),
+            ui_scale_percent: self.ui_scale_percent.clamp(70, 160),
+            font_scale_percent: self.font_scale_percent.clamp(85, 175),
             review_preset: self.review_preset,
             review_engine_preset: self.review_engine_preset,
         }
@@ -11665,8 +11826,8 @@ impl App {
         } else {
             (self.ui_scale_percent, self.font_scale_percent)
         };
-        let ui_pct = ui_pct.clamp(80, 160);
-        let font_pct = font_pct.clamp(85, 150);
+        let ui_pct = ui_pct.clamp(70, 160);
+        let font_pct = font_pct.clamp(85, 175);
         if self.last_applied_scale == (ui_pct, font_pct) {
             return;
         }
@@ -11677,17 +11838,26 @@ impl App {
         ctx.all_styles_mut(|style| {
             for (text_style, font_id) in &mut style.text_styles {
                 if let Some(base) = base_styles.get(text_style) {
-                    font_id.size = (base.size * font_factor).clamp(8.0, 42.0);
+                    let base_size = match text_style {
+                        egui::TextStyle::Small => base.size.max(11.0),
+                        _ => base.size,
+                    };
+                    font_id.size = (base_size * font_factor).clamp(9.0, 44.0);
                 }
             }
         });
+    }
+
+    fn open_faq_topic(&mut self, topic: usize) {
+        self.faq_topic = topic;
+        self.show_faq = true;
     }
 
     fn adjust_font_scale(&mut self, delta: i16, reset: bool) {
         let next = if reset {
             100
         } else {
-            (self.font_scale_percent as i16 + delta).clamp(85, 150) as u16
+            (self.font_scale_percent as i16 + delta).clamp(85, 175) as u16
         };
         if next != self.font_scale_percent {
             self.font_scale_percent = next;
@@ -12017,8 +12187,8 @@ impl App {
         self.piece_set = self.settings_piece_set;
         let trimmed_dir = self.settings_custom_piece_set_dir.trim();
         self.custom_piece_set_dir = (!trimmed_dir.is_empty()).then(|| trimmed_dir.to_string());
-        self.ui_scale_percent = self.settings_ui_scale_percent.clamp(80, 160);
-        self.font_scale_percent = self.settings_font_scale_percent.clamp(85, 150);
+        self.ui_scale_percent = self.settings_ui_scale_percent.clamp(70, 160);
+        self.font_scale_percent = self.settings_font_scale_percent.clamp(85, 175);
         if pieces_changed {
             let ctx = self.ctx.clone();
             self.reload_piece_textures(&ctx);
@@ -12352,8 +12522,8 @@ impl App {
         self.board_show_coords = bundle.display.board_show_coords;
         self.piece_set = bundle.display.piece_set;
         self.custom_piece_set_dir = bundle.display.custom_piece_set_dir.clone();
-        self.ui_scale_percent = bundle.display.ui_scale_percent.clamp(80, 160);
-        self.font_scale_percent = bundle.display.font_scale_percent.clamp(85, 150);
+        self.ui_scale_percent = bundle.display.ui_scale_percent.clamp(70, 160);
+        self.font_scale_percent = bundle.display.font_scale_percent.clamp(85, 175);
         self.settings_board_theme = self.board_theme;
         self.settings_board_light_rgb = self.board_light_rgb;
         self.settings_board_dark_rgb = self.board_dark_rgb;
@@ -16297,7 +16467,7 @@ impl App {
                     .max_height(160.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&summary.extract).size(12.5));
+                        ui.label(RichText::new(&summary.extract).size(scale_pt(ui, 12.5)));
                     });
             }
             WikiState::Ready(crate::wiki::Lookup::Ambiguous { search_url }) => {
@@ -22110,7 +22280,7 @@ impl App {
             .show(ui, |ui| {
                 // Header + 5-segment Operate-mode KPI strip separated by 1px hairlines
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&rep.subject_name).size(15.5).strong());
+                    ui.label(RichText::new(&rep.subject_name).size(scale_pt(ui, 15.5)).strong());
                     if let Some(pc) = &rep.peer_comparison {
                         ui.label(
                             RichText::new(format!("({})", pc.rating_band_label))
@@ -22145,17 +22315,17 @@ impl App {
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(RichText::new(label).size(9.5).color(Color32::from_rgb(0x65, 0x6E, 0x7E)));
+                                    ui.label(RichText::new(label).size(scale_pt(ui, 9.5)).color(Color32::from_rgb(0x65, 0x6E, 0x7E)));
                                     let vr = ui.add(
                                         egui::Label::new(
-                                            RichText::new(value).size(13.0).strong().monospace().color(col),
+                                            RichText::new(value).size(scale_pt(ui, 13.0)).strong().monospace().color(col),
                                         )
                                         .truncate(),
                                     );
                                     if !sub.is_empty() {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(sub).size(9.5).color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+                                                RichText::new(sub).size(scale_pt(ui, 9.5)).color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
                                             )
                                             .truncate(),
                                         );
@@ -22464,7 +22634,7 @@ impl App {
                                     .selectable_label(
                                         false,
                                         RichText::new(format!("{} · {}", m.game_label, m.move_label))
-                                            .size(13.5)
+                                            .size(scale_pt(ui, 13.5))
                                             .strong(),
                                     )
                                     .on_hover_text("Click to open this position on the main board");
@@ -25736,10 +25906,6 @@ impl App {
                         self.show_faq = true;
                         ui.close();
                     }
-                    if ui.button("Local Analysis Cache Info…").clicked() {
-                        self.show_cache_info = true;
-                        ui.close();
-                    }
                     ui.separator();
                     if ui.button("About Brett").clicked() {
                         self.show_about = true;
@@ -25985,7 +26151,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new("OPEN DATABASES")
-                                .size(11.0)
+                                .size(scale_pt(ui, 11.0))
                                 .strong()
                                 .color(ui.visuals().weak_text_color()),
                         )
@@ -26445,7 +26611,7 @@ impl App {
                 .selectable_label(
                     false,
                     RichText::new(format!("{arrow} MY GAMES"))
-                        .size(11.0)
+                        .size(scale_pt(ui, 11.0))
                         .strong()
                         .color(ui.visuals().weak_text_color()),
                 )
@@ -27089,7 +27255,7 @@ impl App {
             let player_matches = self.players.filter(filter_trimmed.as_str());
             if !player_matches.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("👤 Players:").weak().size(11.0));
+                    ui.label(RichText::new("👤 Players:").weak().size(scale_pt(ui, 11.0)));
                     for &idx in player_matches.iter().take(5) {
                         if let Some(player) = self.players.get(idx) {
                             let label = if let Some(elo) = player.elo_avg() {
@@ -27098,7 +27264,7 @@ impl App {
                                 player.name.clone()
                             };
                             if ui
-                                .button(RichText::new(label).size(11.0))
+                                .button(RichText::new(label).size(scale_pt(ui, 11.0)))
                                 .on_hover_text(format!("Open player profile for {}", player.name))
                                 .clicked()
                             {
@@ -28442,7 +28608,7 @@ impl App {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&header_display_name)
-                                                        .size(15.5)
+                                                        .size(scale_pt(ui, 15.5))
                                                         .strong(),
                                                 )
                                                 .truncate(),
@@ -28451,7 +28617,7 @@ impl App {
                                         },
                                     );
                                     if let Some(champion) = champion {
-                                        ui.label(RichText::new("👑").size(16.0).color(GOLD))
+                                        ui.label(RichText::new("👑").size(scale_pt(ui, 16.0)).color(GOLD))
                                             .on_hover_text(champion.tooltip());
                                     }
                                     for (index, code) in
@@ -29350,12 +29516,12 @@ impl App {
                                     }
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&player.name).size(14.5).strong(),
+                                            RichText::new(&player.name).size(scale_pt(ui, 14.5)).strong(),
                                         )
                                         .truncate(),
                                     );
                                     if champion.is_some() {
-                                        ui.label(RichText::new("👑").size(14.0).color(GOLD));
+                                        ui.label(RichText::new("👑").size(scale_pt(ui, 14.0)).color(GOLD));
                                     }
                                 });
                                 if let Some((span, _)) = lifespan {
@@ -31235,10 +31401,10 @@ impl App {
                             }
                             if ui
                                 .small_button("ℹ")
-                                .on_hover_text("About local analysis storage and migration")
+                                .on_hover_text("Open Local Engine Cache guide in FAQ")
                                 .clicked()
                             {
-                                self.show_cache_info = true;
+                                self.open_faq_topic(5);
                             }
                             if ui
                                 .checkbox(&mut self.heuristic_supersede, "Smart Stockfish replacement")
@@ -31626,7 +31792,7 @@ impl App {
                 hovered_pv = cloud_hovered_pv;
             }
             if show_cache_info {
-                self.show_cache_info = true;
+                self.open_faq_topic(5);
             }
         }
 
@@ -31809,7 +31975,7 @@ impl App {
                         .add(
                             egui::Button::new(
                                 RichText::new(format!("{arrow}  Game review"))
-                                    .size(15.5)
+                                    .size(scale_pt(ui, 15.5))
                                     .strong(),
                             )
                             .frame(false),
@@ -32277,7 +32443,7 @@ impl App {
                                             }
                                             ui.label(
                                                 RichText::new(&w_str)
-                                                    .size(14.5)
+                                                    .size(scale_pt(ui, 14.5))
                                                     .monospace()
                                                     .strong()
                                                     .color(if running { MUTED } else { GOLD }),
@@ -32311,7 +32477,7 @@ impl App {
                                             }
                                             ui.label(
                                                 RichText::new(&b_str)
-                                                    .size(14.5)
+                                                    .size(scale_pt(ui, 14.5))
                                                     .monospace()
                                                     .strong()
                                                     .color(if running { MUTED } else { TEXT }),
@@ -33701,7 +33867,7 @@ impl App {
             .inner_margin(10.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Moves").size(14.5).strong());
+                    ui.label(RichText::new("Moves").size(scale_pt(ui, 14.5)).strong());
                     if ui.available_width() > 160.0 {
                         ui.label(
                             RichText::new(format!("{} moves", full_moves(game.mainline_len())))
@@ -33847,7 +34013,7 @@ impl App {
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Annotations").size(14.0).strong());
+                        ui.label(RichText::new("Annotations").size(scale_pt(ui, 14.0)).strong());
                         accent_chip(ui, &selected_san);
                         if !symbols.is_empty() {
                             ui.label(RichText::new(symbols).strong().color(GOLD));
@@ -38333,17 +38499,103 @@ impl App {
         }
     }
 
+    fn collect_lichess_quick_pick_handles(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_handle = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains(' ') || trimmed.len() > 30 {
+                return;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(trimmed.to_string());
+            }
+        };
+        for h in &self.live_user_recent_handles {
+            push_handle(h);
+        }
+        for p in &self.live_watchlist.players {
+            push_handle(p);
+        }
+        for acc in &self.my_games_config.accounts {
+            if acc.source == OnlineSource::Lichess {
+                push_handle(&acc.username);
+            }
+        }
+        for acc in self.prep_saved_accounts.values().flatten() {
+            if acc.source == OnlineSource::Lichess {
+                push_handle(&acc.username);
+            }
+        }
+        out
+    }
+
+    fn fetch_lichess_user_live(&mut self, username: &str) {
+        let user = username.trim().to_string();
+        if user.is_empty() {
+            self.live_user_lookup_status = Some(crate::live::LichessUserLiveStatus::Error(
+                "Enter a Lichess username.".to_string(),
+            ));
+            return;
+        }
+        self.live_user_lookup_target = Some(user.clone());
+        self.live_user_recent_handles
+            .retain(|h| !h.eq_ignore_ascii_case(&user));
+        self.live_user_recent_handles.insert(0, user.clone());
+        self.live_user_recent_handles.truncate(6);
+        let token = self.lichess_token.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let status = crate::live::fetch_lichess_user_live_status(&user, token.as_deref());
+            let _ = tx.send((user, status));
+            ctx.request_repaint();
+        });
+        self.live_user_lookup_rx = Some(rx);
+    }
+
+    fn poll_lichess_quick_playing(&mut self, force: bool) {
+        if self.live_quick_status_rx.is_some() {
+            return;
+        }
+        if !force
+            && self
+                .live_quick_status_last_poll
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        let handles = self.collect_lichess_quick_pick_handles();
+        if handles.is_empty() {
+            return;
+        }
+        self.live_quick_status_last_poll = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::live::fetch_lichess_users_playing_status(&handles).unwrap_or_default();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.live_quick_status_rx = Some(rx);
+    }
+
     fn fetch_live_entries(&mut self) {
         if self.live_rx.is_some() {
             return;
         }
         let sub = self.live_sub_source;
+        let tv_channel = self.live_tv_channel;
         let username = self.live_username_input.trim().to_string();
         let token = self.lichess_token.clone();
         self.live_status = match sub {
             LiveSubSource::LichessBroadcasts => "Loading live Lichess broadcasts…".to_string(),
-            LiveSubSource::LichessServerTv => "Loading Lichess TV live server games…".to_string(),
-            LiveSubSource::LichessLiveUser => format!("Checking Lichess live game for {username}…"),
+            LiveSubSource::LichessServerTv => match tv_channel {
+                LichessTvChannel::AllFeatured => "Loading Lichess TV featured boards…".to_string(),
+                LichessTvChannel::Streamers => "Loading live Lichess streamers…".to_string(),
+                ch => format!("Loading Lichess TV · {}…", ch.label()),
+            },
             LiveSubSource::ChessComLive => {
                 if username.is_empty() {
                     "Loading Chess.com live streamers & recent games…".to_string()
@@ -38361,18 +38613,29 @@ impl App {
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(LiveMsg::Broadcasts(res));
                 }
-                LiveSubSource::LichessServerTv => {
-                    let res = crate::live::fetch_lichess_tv_channels(token.as_deref())
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(LiveMsg::Entries(res));
-                }
-                LiveSubSource::LichessLiveUser => {
-                    let res =
-                        crate::live::fetch_lichess_user_current_game(&username, token.as_deref())
-                            .map(|g| vec![g])
+                LiveSubSource::LichessServerTv => match tv_channel {
+                    LichessTvChannel::AllFeatured => {
+                        let res = crate::live::fetch_lichess_tv_channels(token.as_deref())
                             .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(LiveMsg::Entries(res));
-                }
+                        let _ = tx.send(LiveMsg::TvOverview(res));
+                    }
+                    LichessTvChannel::Streamers => {
+                        let res = crate::live::fetch_lichess_live_streamers_games(token.as_deref())
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(LiveMsg::TvStreamers(res));
+                    }
+                    ch => {
+                        let slug = ch.api_slug().unwrap_or("best");
+                        let res = crate::live::fetch_lichess_tv_channel_games(
+                            slug,
+                            ch.label(),
+                            10,
+                            token.as_deref(),
+                        )
+                        .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(LiveMsg::Entries(res));
+                    }
+                },
                 LiveSubSource::ChessComLive => {
                     let u = (!username.is_empty()).then_some(username.as_str());
                     let res =
@@ -38556,9 +38819,15 @@ impl App {
             return;
         }
         let sub = self.live_sub_source;
+        let tv_channel = self.live_tv_channel;
         let username = self.live_username_input.trim().to_string();
-        if sub == LiveSubSource::LichessLiveUser && username.is_empty() {
-            return;
+        if sub == LiveSubSource::LichessServerTv {
+            if let Some(target) = self.live_user_lookup_target.clone()
+                && self.live_user_lookup_rx.is_none()
+            {
+                self.fetch_lichess_user_live(&target);
+            }
+            self.poll_lichess_quick_playing(false);
         }
         if sub == LiveSubSource::LichessBroadcasts {
             if self.live_view_mode == LiveViewMode::Standings
@@ -38608,18 +38877,29 @@ impl App {
         std::thread::spawn(move || {
             match sub {
                 LiveSubSource::LichessBroadcasts => {}
-                LiveSubSource::LichessServerTv => {
-                    let res = crate::live::fetch_lichess_tv_channels(token.as_deref())
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(LiveMsg::Entries(res));
-                }
-                LiveSubSource::LichessLiveUser => {
-                    let res =
-                        crate::live::fetch_lichess_user_current_game(&username, token.as_deref())
-                            .map(|g| vec![g])
+                LiveSubSource::LichessServerTv => match tv_channel {
+                    LichessTvChannel::AllFeatured => {
+                        let res = crate::live::fetch_lichess_tv_channels(token.as_deref())
                             .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(LiveMsg::Entries(res));
-                }
+                        let _ = tx.send(LiveMsg::TvOverview(res));
+                    }
+                    LichessTvChannel::Streamers => {
+                        let res = crate::live::fetch_lichess_live_streamers_games(token.as_deref())
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(LiveMsg::TvStreamers(res));
+                    }
+                    ch => {
+                        let slug = ch.api_slug().unwrap_or("best");
+                        let res = crate::live::fetch_lichess_tv_channel_games(
+                            slug,
+                            ch.label(),
+                            10,
+                            token.as_deref(),
+                        )
+                        .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(LiveMsg::Entries(res));
+                    }
+                },
                 LiveSubSource::ChessComLive => {
                     let u = (!username.is_empty()).then_some(username.as_str());
                     let res =
@@ -39201,6 +39481,48 @@ impl App {
             }
         }
 
+        if let Some(rx) = self.live_user_lookup_rx.take() {
+            match rx.try_recv() {
+                Ok((target, status)) => {
+                    if let crate::live::LichessUserLiveStatus::Playing(ref entry) = status {
+                        if let Some(u) = &entry.white.avatar_url {
+                            self.request_live_avatar(u);
+                        }
+                        if let Some(u) = &entry.black.avatar_url {
+                            self.request_live_avatar(u);
+                        }
+                        self.live_quick_playing
+                            .insert(target.to_ascii_lowercase(), entry.id.clone());
+                    } else {
+                        self.live_quick_playing
+                            .remove(&target.to_ascii_lowercase());
+                    }
+                    if self
+                        .live_user_lookup_target
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&target))
+                    {
+                        self.live_user_lookup_status = Some(status);
+                    }
+                }
+                Err(TryRecvError::Empty) => self.live_user_lookup_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
+        if let Some(rx) = self.live_quick_status_rx.take() {
+            match rx.try_recv() {
+                Ok(playing) => {
+                    self.live_quick_playing = playing
+                        .into_iter()
+                        .map(|(u, gid)| (u.trim().to_ascii_lowercase(), gid))
+                        .collect();
+                }
+                Err(TryRecvError::Empty) => self.live_quick_status_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
         if let Some(rx) = self.live_rx.take() {
             match rx.try_recv() {
                 Ok(LiveMsg::Broadcasts(Ok(list))) => {
@@ -39226,6 +39548,47 @@ impl App {
                 }
                 Ok(LiveMsg::Broadcasts(Err(err))) => {
                     self.live_status = format!("Could not load broadcasts: {err}");
+                }
+                Ok(LiveMsg::TvOverview(Ok(entries))) => {
+                    self.live_list_last_refresh = Some(Instant::now());
+                    self.live_list_silent_refresh = false;
+                    self.live_tv_overview = entries.clone();
+                    if self.live_sub_source == LiveSubSource::LichessServerTv
+                        && self.live_tv_channel == LichessTvChannel::AllFeatured
+                    {
+                        self.live_status =
+                            format!("Loaded {} featured Lichess TV boards.", entries.len());
+                        self.live_entries = entries;
+                    }
+                }
+                Ok(LiveMsg::TvOverview(Err(err))) => {
+                    self.live_status = format!("Could not load Lichess TV: {err}");
+                }
+                Ok(LiveMsg::TvStreamers(Ok((streamers, entries)))) => {
+                    self.live_list_last_refresh = Some(Instant::now());
+                    self.live_list_silent_refresh = false;
+                    let avatar_urls: Vec<String> = streamers
+                        .iter()
+                        .filter_map(|s| s.avatar_url.clone())
+                        .collect();
+                    self.live_status = format!(
+                        "Loaded {} live streamer{} ({} in a game).",
+                        streamers.len(),
+                        if streamers.len() == 1 { "" } else { "s" },
+                        entries.len()
+                    );
+                    self.live_tv_streamers = streamers;
+                    if self.live_sub_source == LiveSubSource::LichessServerTv
+                        && self.live_tv_channel == LichessTvChannel::Streamers
+                    {
+                        self.live_entries = entries;
+                    }
+                    for u in avatar_urls {
+                        self.request_live_avatar(&u);
+                    }
+                }
+                Ok(LiveMsg::TvStreamers(Err(err))) => {
+                    self.live_status = format!("Could not load live streamers: {err}");
                 }
                 Ok(LiveMsg::Entries(Ok(entries))) => {
                     self.live_status = format!("Loaded {} live/recent games.", entries.len());
@@ -39452,7 +39815,6 @@ impl App {
         {
             let list_interval = match self.live_sub_source {
                 LiveSubSource::LichessServerTv => Duration::from_secs(15),
-                LiveSubSource::LichessLiveUser => Duration::from_secs(15),
                 LiveSubSource::LichessBroadcasts => Duration::from_secs(20),
                 LiveSubSource::ChessComLive => Duration::from_secs(30),
             };
@@ -39568,8 +39930,7 @@ impl App {
             ui.label(RichText::new("Live Feed:").small().strong());
             for (src, lbl) in [
                 (LiveSubSource::LichessBroadcasts, "Lichess Broadcasts"),
-                (LiveSubSource::LichessServerTv, "Lichess TV Live"),
-                (LiveSubSource::LichessLiveUser, "Lichess User Live"),
+                (LiveSubSource::LichessServerTv, "Lichess TV & Users"),
                 (LiveSubSource::ChessComLive, "Chess.com Live / Streamers"),
             ] {
                 if ui
@@ -39577,25 +39938,29 @@ impl App {
                     .clicked()
                 {
                     self.live_sub_source = src;
-                    self.live_entries.clear();
+                    if src == LiveSubSource::LichessServerTv {
+                        if self.live_tv_channel == LichessTvChannel::AllFeatured
+                            && !self.live_tv_overview.is_empty()
+                        {
+                            self.live_entries = self.live_tv_overview.clone();
+                        } else {
+                            self.live_entries.clear();
+                        }
+                        self.poll_lichess_quick_playing(true);
+                    } else {
+                        self.live_entries.clear();
+                    }
                     self.fetch_live_entries();
                 }
             }
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let show_user = matches!(
-                self.live_sub_source,
-                LiveSubSource::LichessLiveUser | LiveSubSource::ChessComLive
-            );
+            let show_user = self.live_sub_source == LiveSubSource::ChessComLive;
             if show_user {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.live_username_input)
-                        .hint_text(if self.live_sub_source == LiveSubSource::LichessLiveUser {
-                            "Lichess username (e.g. DrNykterstein)"
-                        } else {
-                            "Chess.com username (leave blank for live streamers)"
-                        })
+                        .hint_text("Chess.com username (leave blank for live streamers)")
                         .desired_width(240.0),
                 );
             }
@@ -39604,6 +39969,12 @@ impl App {
                 .clicked()
             {
                 self.fetch_live_entries();
+                if self.live_sub_source == LiveSubSource::LichessServerTv {
+                    if let Some(target) = self.live_user_lookup_target.clone() {
+                        self.fetch_lichess_user_live(&target);
+                    }
+                    self.poll_lichess_quick_playing(true);
+                }
                 if self.live_sub_source == LiveSubSource::LichessBroadcasts
                     && self.live_view_mode == LiveViewMode::Standings
                     && let Some(tid) = self.live_selected_tour.clone()
@@ -39660,14 +40031,40 @@ impl App {
                 self.live_tracked_expanded = !self.live_tracked_expanded;
             }
             ui.separator();
-            for (mode, lbl) in [
-                (LiveViewMode::List, "List"),
-                (LiveViewMode::Wall, "Wall"),
-                (LiveViewMode::Standings, "Standings"),
-            ] {
-                ui.selectable_value(&mut self.live_view_mode, mode, lbl);
-            }
-            if self.live_view_mode == LiveViewMode::Wall {
+            let active_wall = match self.live_sub_source {
+                LiveSubSource::LichessBroadcasts => {
+                    for (mode, lbl) in [
+                        (LiveViewMode::List, "List"),
+                        (LiveViewMode::Wall, "Wall"),
+                        (LiveViewMode::Standings, "Standings"),
+                    ] {
+                        ui.selectable_value(&mut self.live_view_mode, mode, lbl);
+                    }
+                    self.live_view_mode == LiveViewMode::Wall
+                }
+                LiveSubSource::LichessServerTv => {
+                    for (mode, lbl) in [
+                        (LiveViewMode::Wall, "Boards"),
+                        (LiveViewMode::List, "List"),
+                    ] {
+                        ui.selectable_value(&mut self.live_tv_view_mode, mode, lbl);
+                    }
+                    self.live_tv_view_mode == LiveViewMode::Wall
+                }
+                LiveSubSource::ChessComLive => {
+                    if self.live_view_mode == LiveViewMode::Standings {
+                        self.live_view_mode = LiveViewMode::List;
+                    }
+                    for (mode, lbl) in [
+                        (LiveViewMode::List, "List"),
+                        (LiveViewMode::Wall, "Wall"),
+                    ] {
+                        ui.selectable_value(&mut self.live_view_mode, mode, lbl);
+                    }
+                    self.live_view_mode == LiveViewMode::Wall
+                }
+            };
+            if active_wall {
                 ui.separator();
                 if self.live_sub_source == LiveSubSource::LichessBroadcasts
                     && ui
@@ -39857,10 +40254,8 @@ impl App {
             Option<String>,
         )>| {
             let preview_cache = &this.live_preview_cache;
-            let hide_redundant_live = matches!(
-                this.live_sub_source,
-                LiveSubSource::LichessServerTv | LiveSubSource::LichessLiveUser
-            );
+            let hide_redundant_live = this.live_sub_source == LiveSubSource::LichessServerTv;
+            let show_tv_channel_col = this.live_sub_source == LiveSubSource::LichessServerTv;
             let show_board_col = this.live_sub_source == LiveSubSource::LichessBroadcasts;
             let max_board = this
                 .live_entries
@@ -40046,6 +40441,39 @@ impl App {
                                             ],
                                             Stroke::new(1.0, BORDER),
                                         );
+                                    } else if show_tv_channel_col {
+                                        let chan = live_channel_label(&display.event);
+                                        let (crect, _) = row_ui.allocate_exact_size(
+                                            vec2(84.0, inner.height()),
+                                            Sense::hover(),
+                                        );
+                                        let cp = row_ui.painter_at(crect);
+                                        let mut c_job = LayoutJob::single_section(
+                                            chan,
+                                            TextFormat {
+                                                font_id: FontId::monospace(11.0),
+                                                color: GOLD,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        c_job.wrap.max_width = 76.0;
+                                        c_job.wrap.max_rows = 1;
+                                        let cg = cp.layout_job(c_job);
+                                        cp.galley(
+                                            pos2(
+                                                crect.left() + 2.0,
+                                                crect.center().y - cg.size().y * 0.5,
+                                            ),
+                                            cg,
+                                            GOLD,
+                                        );
+                                        cp.line_segment(
+                                            [
+                                                pos2(crect.right() - 1.0, crect.top() + 3.0),
+                                                pos2(crect.right() - 1.0, crect.bottom() - 3.0),
+                                            ],
+                                            Stroke::new(1.0, BORDER),
+                                        );
                                     }
 
                                     if let Some(url) = &display.white.avatar_url
@@ -40138,11 +40566,18 @@ impl App {
                                             let meta_txt = if this.live_sub_source
                                                 == LiveSubSource::LichessServerTv
                                             {
-                                                let chan = live_channel_label(&display.event);
-                                                if effective_tc.is_empty() {
-                                                    chan
-                                                } else {
-                                                    format!("{chan} · {effective_tc}")
+                                                let move_num = display
+                                                    .game
+                                                    .as_ref()
+                                                    .map(|g| (g.mainline_len() + 1) / 2)
+                                                    .filter(|&n| n > 0);
+                                                match (effective_tc.is_empty(), move_num) {
+                                                    (false, Some(mn)) => {
+                                                        format!("{effective_tc} · Move {mn}")
+                                                    }
+                                                    (false, None) => effective_tc.to_string(),
+                                                    (true, Some(mn)) => format!("Move {mn}"),
+                                                    (true, None) => String::new(),
                                                 }
                                             } else if hide_redundant_live && display.ongoing {
                                                 effective_tc.to_string()
@@ -40666,7 +41101,7 @@ impl App {
                             if let Some(tex) = tour_logo_tex {
                                 ui.horizontal(|ui| {
                                     paint_tournament_logo(ui, tex, vec2(88.0, 52.0));
-                                    ui.label(RichText::new(&tour_name).size(15.0).strong());
+                                    ui.label(RichText::new(&tour_name).size(scale_pt(ui, 15.0)).strong());
                                 });
                                 rounds_used_h += 56.0;
                             }
@@ -41097,6 +41532,735 @@ impl App {
             if let Some((rid, tname)) = pick_round {
                 self.live_entries.clear();
                 self.fetch_live_broadcast_round(rid, tname);
+            }
+        } else if self.live_sub_source == LiveSubSource::LichessServerTv {
+            if self.live_quick_status_last_poll.is_none() {
+                self.poll_lichess_quick_playing(true);
+            }
+            let body_h = ui.available_height().max(260.0);
+            let split_w = ui.available_width().max(520.0);
+            let left_w = (split_w * 0.29).clamp(250.0, 320.0);
+            let right_w = (split_w - left_w - 16.0).max(260.0);
+            let mut pick_channel: Option<LichessTvChannel> = None;
+            let mut lookup_user: Option<String> = None;
+            let mut dismiss_user = false;
+            let mut open_profile_user: Option<String> = None;
+
+            let mut quick_handles = self.collect_lichess_quick_pick_handles();
+            quick_handles.sort_by(|a, b| {
+                let a_live = self
+                    .live_quick_playing
+                    .contains_key(&a.to_ascii_lowercase());
+                let b_live = self
+                    .live_quick_playing
+                    .contains_key(&b.to_ascii_lowercase());
+                b_live
+                    .cmp(&a_live)
+                    .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            });
+
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, body_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.label(RichText::new("Watch User").size(scale_pt(ui, 12.5)).strong());
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            let input_w = (left_w - 64.0).max(120.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.live_tv_user_input)
+                                    .hint_text("Lichess handle (e.g. DrNykterstein)")
+                                    .desired_width(input_w),
+                            );
+                            let submitted =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            if (ui.button("Watch").clicked() || submitted)
+                                && !self.live_tv_user_input.trim().is_empty()
+                            {
+                                lookup_user = Some(self.live_tv_user_input.trim().to_string());
+                            }
+                        });
+                        if self.live_user_lookup_rx.is_some() {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Checking…").small().weak());
+                            });
+                        }
+                        if !quick_handles.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                                for handle in quick_handles.iter().take(12) {
+                                    let is_live = self
+                                        .live_quick_playing
+                                        .contains_key(&handle.to_ascii_lowercase());
+                                    let is_pinned = self
+                                        .live_user_lookup_target
+                                        .as_deref()
+                                        .is_some_and(|t| t.eq_ignore_ascii_case(handle));
+                                    let chip_rt = if is_live {
+                                        RichText::new(format!("● {handle}"))
+                                            .small()
+                                            .color(Color32::from_rgb(0x7E, 0xD3, 0x8A))
+                                    } else {
+                                        RichText::new(handle).small()
+                                    };
+                                    let tip = if is_live {
+                                        "Playing live on Lichess — click to watch"
+                                    } else {
+                                        "Click to check if playing live on Lichess"
+                                    };
+                                    if ui
+                                        .selectable_label(is_pinned, chip_rt)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        self.live_tv_user_input = handle.clone();
+                                        lookup_user = Some(handle.clone());
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("TV Channels").size(scale_pt(ui, 12.5)).strong());
+                        ui.add_space(2.0);
+                        let chan_h = ui.available_height().max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("live-tv-channels-scroll")
+                            .max_height(chan_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let row_w = (left_w - 6.0).max(160.0);
+                                for ch in LichessTvChannel::ALL {
+                                    let active = self.live_tv_channel == ch;
+                                    let overview_entry = self
+                                        .live_tv_overview
+                                        .iter()
+                                        .find(|e| ch.matches_overview_event(&e.event));
+                                    let row_h = if matches!(
+                                        ch,
+                                        LichessTvChannel::AllFeatured | LichessTvChannel::Streamers
+                                    ) {
+                                        34.0
+                                    } else {
+                                        44.0
+                                    };
+                                    let (row_rect, resp) = ui.allocate_exact_size(
+                                        vec2(row_w, row_h),
+                                        Sense::click(),
+                                    );
+                                    let p = ui.painter_at(row_rect);
+                                    let fill = if active {
+                                        Color32::from_rgba_unmultiplied(0x4C, 0x9A, 0xFF, 44)
+                                    } else if resp.hovered() {
+                                        SURFACE_ALT
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    if fill != Color32::TRANSPARENT {
+                                        p.rect_filled(row_rect, 4.0, fill);
+                                    }
+                                    if active {
+                                        p.rect_filled(
+                                            Rect::from_min_max(
+                                                row_rect.left_top(),
+                                                pos2(row_rect.left() + 3.0, row_rect.bottom()),
+                                            ),
+                                            2.0,
+                                            Color32::from_rgb(0x4C, 0x9A, 0xFF),
+                                        );
+                                    }
+                                    p.line_segment(
+                                        [
+                                            pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                                            pos2(row_rect.right() - 4.0, row_rect.bottom()),
+                                        ],
+                                        Stroke::new(1.0, BORDER),
+                                    );
+                                    let txt_l = row_rect.left() + 10.0;
+                                    let right_badge = match ch {
+                                        LichessTvChannel::Streamers
+                                            if !self.live_tv_streamers.is_empty() =>
+                                        {
+                                            let playing_n = self
+                                                .live_tv_streamers
+                                                .iter()
+                                                .filter(|s| s.playing_game_id.is_some())
+                                                .count();
+                                            Some(format!("{playing_n} playing"))
+                                        }
+                                        _ => overview_entry.and_then(|e| {
+                                            e.white
+                                                .rating
+                                                .into_iter()
+                                                .chain(e.black.rating)
+                                                .max()
+                                                .map(|r| r.to_string())
+                                        }),
+                                    };
+                                    let badge_w = if let Some(ref btxt) = right_badge {
+                                        let bg = p.layout_no_wrap(
+                                            btxt.clone(),
+                                            FontId::monospace(11.0),
+                                            GOLD,
+                                        );
+                                        let bw = bg.size().x;
+                                        p.galley(
+                                            pos2(
+                                                row_rect.right() - 8.0 - bw,
+                                                row_rect.top()
+                                                    + if row_h > 36.0 { 7.0 } else { 9.0 },
+                                            ),
+                                            bg,
+                                            GOLD,
+                                        );
+                                        bw + 10.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let title_col = if active {
+                                        TEXT
+                                    } else {
+                                        Color32::from_rgb(0xEC, 0xEF, 0xF4)
+                                    };
+                                    let title_max_w = (row_rect.right() - txt_l - 8.0 - badge_w).max(60.0);
+                                    let mut t_job = LayoutJob::single_section(
+                                        ch.label().to_string(),
+                                        TextFormat {
+                                            font_id: FontId::proportional(13.0),
+                                            color: title_col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    t_job.wrap.max_width = title_max_w;
+                                    t_job.wrap.max_rows = 1;
+                                    let tg = p.layout_job(t_job);
+                                    p.galley(
+                                        pos2(
+                                            txt_l,
+                                            row_rect.top() + if row_h > 36.0 { 6.0 } else { 8.0 },
+                                        ),
+                                        tg,
+                                        title_col,
+                                    );
+                                    let sub_txt = match ch {
+                                        LichessTvChannel::AllFeatured => {
+                                            if self.live_tv_overview.is_empty() {
+                                                "Featured top live boards".to_string()
+                                            } else {
+                                                format!(
+                                                    "{} live featured boards",
+                                                    self.live_tv_overview.len()
+                                                )
+                                            }
+                                        }
+                                        LichessTvChannel::Streamers => {
+                                            "Approved Lichess streamers".to_string()
+                                        }
+                                        _ => {
+                                            if let Some(e) = overview_entry {
+                                                let fmt_p = |pl: &crate::live::LivePlayerInfo| {
+                                                    match pl.title {
+                                                        Some(t) => {
+                                                            format!("{} {}", t.short(), pl.name)
+                                                        }
+                                                        None => pl.name.clone(),
+                                                    }
+                                                };
+                                                format!(
+                                                    "{} – {}",
+                                                    fmt_p(&e.white),
+                                                    fmt_p(&e.black)
+                                                )
+                                            } else {
+                                                "Live games".to_string()
+                                            }
+                                        }
+                                    };
+                                    if row_h > 36.0 {
+                                        let mut s_job = LayoutJob::single_section(
+                                            sub_txt,
+                                            TextFormat {
+                                                font_id: FontId::proportional(11.0),
+                                                color: MUTED,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        s_job.wrap.max_width =
+                                            (row_rect.right() - txt_l - 8.0).max(80.0);
+                                        s_job.wrap.max_rows = 1;
+                                        let sg = p.layout_job(s_job);
+                                        p.galley(pos2(txt_l, row_rect.top() + 24.0), sg, MUTED);
+                                    }
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        pick_channel = Some(ch);
+                                    }
+                                }
+                            });
+                    },
+                );
+
+                ui.separator();
+
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, body_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(right_w);
+                        ui.set_max_width(right_w);
+                        let mut used_h = 0.0f32;
+
+                        // Pinned User Live Spotlight
+                        if let Some(status) = self.live_user_lookup_status.clone() {
+                            match status {
+                                crate::live::LichessUserLiveStatus::Playing(entry) => {
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(SURFACE)
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .corner_radius(4.0)
+                                        .inner_margin(8.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal_top(|ui| {
+                                                let game_opt = entry.game.as_ref();
+                                                let (pos, last_move) = game_opt
+                                                    .and_then(|g| g.nodes.last())
+                                                    .map(|n| {
+                                                        (n.pos.clone(), domain::last_move_squares(n))
+                                                    })
+                                                    .unwrap_or_default();
+                                                let board_sz = 168.0;
+                                                let b_resp = self.draw_mini_board_pos_ex(
+                                                    ui, &pos, last_move, board_sz,
+                                                );
+                                                ui.painter().circle_filled(
+                                                    pos2(
+                                                        b_resp.rect.right() - 8.0,
+                                                        b_resp.rect.top() + 8.0,
+                                                    ),
+                                                    4.0,
+                                                    Color32::from_rgb(0x4E, 0xB8, 0x6B),
+                                                );
+                                                if b_resp
+                                                    .on_hover_text(
+                                                        "Click to open this live game on the main board",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_entry = Some((*entry.clone(), true));
+                                                }
+                                                ui.add_space(10.0);
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let tc_fmt =
+                                                            crate::live::format_time_control_display(
+                                                                &entry.time_control,
+                                                                false,
+                                                            );
+                                                        let hdr = if tc_fmt.is_empty() {
+                                                            format!("● LIVE · {}", entry.event)
+                                                        } else {
+                                                            format!(
+                                                                "● LIVE · {} · {tc_fmt}",
+                                                                entry.event
+                                                            )
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(hdr)
+                                                                .small()
+                                                                .strong()
+                                                                .color(Color32::from_rgb(
+                                                                    0x7E, 0xD3, 0x8A,
+                                                                )),
+                                                        );
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .small_button("×")
+                                                                    .on_hover_text("Dismiss pinned user")
+                                                                    .clicked()
+                                                                {
+                                                                    dismiss_user = true;
+                                                                }
+                                                                let target_name = self
+                                                                    .live_user_lookup_target
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| {
+                                                                        entry.white.name.clone()
+                                                                    });
+                                                                let tracked = self
+                                                                    .live_watchlist
+                                                                    .is_player_watched(&target_name);
+                                                                if ui
+                                                                    .small_button(if tracked {
+                                                                        "🔔 Tracking"
+                                                                    } else {
+                                                                        "🔔 Track"
+                                                                    })
+                                                                    .clicked()
+                                                                {
+                                                                    track_player_toggle =
+                                                                        Some(target_name);
+                                                                }
+                                                                if ui.small_button("Open").clicked()
+                                                                {
+                                                                    open_entry =
+                                                                        Some((*entry.clone(), true));
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(6.0);
+                                                    let render_spotlight_player =
+                                                        |ui: &mut Ui,
+                                                         lbl: &str,
+                                                         p: &crate::live::LivePlayerInfo| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(lbl)
+                                                                        .small()
+                                                                        .monospace()
+                                                                        .weak(),
+                                                                );
+                                                                if let Some(t) = p.title {
+                                                                    paint_gold_title_pill(
+                                                                        ui,
+                                                                        t.short(),
+                                                                    );
+                                                                }
+                                                                if let Some(cc) = p
+                                                                    .country_code
+                                                                    .as_deref()
+                                                                    .and_then(country::normalize)
+                                                                {
+                                                                    let (fr, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            vec2(14.0, 10.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                    flags::paint_flag(
+                                                                        &ui.painter_at(fr),
+                                                                        cc,
+                                                                        fr,
+                                                                    );
+                                                                }
+                                                                let dn = p
+                                                                    .real_name
+                                                                    .as_deref()
+                                                                    .filter(|s| !s.trim().is_empty())
+                                                                    .unwrap_or(p.name.as_str());
+                                                                ui.label(
+                                                                    RichText::new(dn)
+                                                                        .size(scale_pt(ui, 13.5))
+                                                                        .strong(),
+                                                                );
+                                                                if let Some(r) = p.rating {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "({r})"
+                                                                        ))
+                                                                        .small()
+                                                                        .monospace()
+                                                                        .weak(),
+                                                                    );
+                                                                }
+                                                                if let Some(c) = p.clock {
+                                                                    ui.with_layout(
+                                                                        Layout::right_to_left(
+                                                                            Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    crate::live::format_live_clock(c),
+                                                                                )
+                                                                                .monospace()
+                                                                                .color(GOLD),
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }
+                                                            });
+                                                        };
+                                                    render_spotlight_player(
+                                                        ui,
+                                                        "W",
+                                                        &entry.white,
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    render_spotlight_player(
+                                                        ui,
+                                                        "B",
+                                                        &entry.black,
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    let move_n = entry
+                                                        .game
+                                                        .as_ref()
+                                                        .map(|g| (g.mainline_len() + 1) / 2)
+                                                        .unwrap_or(0);
+                                                    let opening = entry
+                                                        .game
+                                                        .as_ref()
+                                                        .and_then(|g| g.header("Opening"))
+                                                        .filter(|s| !s.trim().is_empty());
+                                                    let meta = match (move_n > 0, opening) {
+                                                        (true, Some(op)) => {
+                                                            format!("Move {move_n} · {op}")
+                                                        }
+                                                        (true, None) => format!("Move {move_n}"),
+                                                        (false, Some(op)) => op.to_string(),
+                                                        (false, None) => {
+                                                            entry.status_text.clone()
+                                                        }
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(meta)
+                                                            .small()
+                                                            .monospace()
+                                                            .weak(),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                    used_h += frame_resp.response.rect.height() + 6.0;
+                                    ui.add_space(6.0);
+                                }
+                                crate::live::LichessUserLiveStatus::NotPlaying {
+                                    username,
+                                    online,
+                                    title,
+                                    ..
+                                } => {
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(SURFACE)
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .corner_radius(4.0)
+                                        .inner_margin(8.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let dot_col = if online {
+                                                    Color32::from_rgb(0x7E, 0xD3, 0x8A)
+                                                } else {
+                                                    MUTED
+                                                };
+                                                ui.label(RichText::new("●").small().color(dot_col));
+                                                if let Some(t) = title {
+                                                    paint_gold_title_pill(ui, t.short());
+                                                }
+                                                let msg = if online {
+                                                    format!("{username} · Online (not in a game)")
+                                                } else {
+                                                    format!("{username} · Offline · not currently playing")
+                                                };
+                                                ui.label(RichText::new(msg).small().strong());
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("×")
+                                                            .on_hover_text("Dismiss")
+                                                            .clicked()
+                                                        {
+                                                            dismiss_user = true;
+                                                        }
+                                                        if ui.small_button("Profile").clicked() {
+                                                            open_profile_user =
+                                                                Some(username.clone());
+                                                        }
+                                                        let tracked = self
+                                                            .live_watchlist
+                                                            .is_player_watched(&username);
+                                                        if ui
+                                                            .small_button(if tracked {
+                                                                "🔔 Tracking"
+                                                            } else {
+                                                                "🔔 Track"
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            track_player_toggle =
+                                                                Some(username.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    used_h += frame_resp.response.rect.height() + 6.0;
+                                    ui.add_space(6.0);
+                                }
+                                crate::live::LichessUserLiveStatus::NotFound(u) => {
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(SURFACE)
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .corner_radius(4.0)
+                                        .inner_margin(8.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Lichess user '{u}' was not found."
+                                                    ))
+                                                    .small()
+                                                    .weak(),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("×").clicked() {
+                                                            dismiss_user = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    used_h += frame_resp.response.rect.height() + 6.0;
+                                    ui.add_space(6.0);
+                                }
+                                crate::live::LichessUserLiveStatus::Error(err) => {
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(SURFACE)
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .corner_radius(4.0)
+                                        .inner_margin(8.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "User check failed: {err}"
+                                                    ))
+                                                    .small()
+                                                    .weak(),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("×").clicked() {
+                                                            dismiss_user = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    used_h += frame_resp.response.rect.height() + 6.0;
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        }
+
+                        // Channel Context Bar
+                        let ctx_resp = ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(self.live_tv_channel.label())
+                                    .size(scale_pt(ui, 13.5))
+                                    .strong(),
+                            );
+                            if !self.live_entries.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} live game{}",
+                                        self.live_entries.len(),
+                                        if self.live_entries.len() == 1 {
+                                            ""
+                                        } else {
+                                            "s"
+                                        }
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .weak(),
+                                );
+                            }
+                        });
+                        used_h += ctx_resp.response.rect.height() + 4.0;
+                        if self.live_tv_channel == LichessTvChannel::Streamers {
+                            let idle_streamers: Vec<&crate::live::LichessLiveStreamer> = self
+                                .live_tv_streamers
+                                .iter()
+                                .filter(|s| {
+                                    s.playing_game_id.is_none() && s.stream_url.is_some()
+                                })
+                                .take(10)
+                                .collect();
+                            if !idle_streamers.is_empty() {
+                                let sr = ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Streaming now:").small().weak());
+                                    for s in idle_streamers {
+                                        let lbl = match s.title {
+                                            Some(t) => format!("{} {}", t.short(), s.name),
+                                            None => s.name.clone(),
+                                        };
+                                        if ui
+                                            .small_button(lbl)
+                                            .on_hover_text(if s.stream_status.is_empty() {
+                                                format!("Open {} stream", s.service)
+                                            } else {
+                                                s.stream_status.clone()
+                                            })
+                                            .clicked()
+                                            && let Some(ref url) = s.stream_url
+                                        {
+                                            open_browser_url(ui.ctx(), url);
+                                        }
+                                    }
+                                });
+                                used_h += sr.response.rect.height() + 4.0;
+                            }
+                        }
+                        ui.add_space(4.0);
+
+                        let games_h = (body_h - used_h - 4.0).max(160.0);
+                        if self.live_tv_view_mode == LiveViewMode::Wall {
+                            self.render_live_wall_ui(
+                                ui,
+                                games_h,
+                                &mut open_entry,
+                                &mut track_player_toggle,
+                            );
+                        } else {
+                            render_live_games_list(
+                                self,
+                                ui,
+                                games_h,
+                                None,
+                                &mut open_entry,
+                                &mut add_live_prep,
+                                &mut track_player_toggle,
+                                &mut hovered_raw,
+                            );
+                        }
+                    },
+                );
+            });
+
+            if let Some(ch) = pick_channel {
+                self.live_tv_channel = ch;
+                if ch == LichessTvChannel::AllFeatured && !self.live_tv_overview.is_empty() {
+                    self.live_entries = self.live_tv_overview.clone();
+                } else {
+                    self.live_entries.clear();
+                }
+                self.fetch_live_entries();
+            }
+            if let Some(u) = lookup_user {
+                self.fetch_lichess_user_live(&u);
+            }
+            if dismiss_user {
+                self.live_user_lookup_target = None;
+                self.live_user_lookup_status = None;
+            }
+            if let Some(u) = open_profile_user {
+                self.open_live_player_profile(&u, None);
             }
         } else {
             let list_h = ui.available_height().max(220.0);
@@ -46466,20 +47630,21 @@ impl App {
         ui: &mut Ui,
         ctx: &egui::Context,
         plan: &crate::structure_plans::StructurePlan,
-    ) {
+    ) -> (Option<usize>, bool) {
         use crate::chess::{Fen, Position as _, San};
         let Ok(fen) = plan.setup_fen.parse::<Fen>() else {
-            return;
+            return (None, false);
         };
         let Ok(pos) = fen.into_position(crate::chess::CastlingMode::Standard) else {
-            return;
+            return (None, false);
         };
-        let sq_size = 26.0;
+        let sq_size = 30.0;
         let board_size = sq_size * 8.0;
         let (board_rect, _) = ui.allocate_exact_size(vec2(board_size, board_size), Sense::hover());
         let painter = ui.painter_at(board_rect);
-        let light = Color32::from_rgb(0xC6, 0xCB, 0xD3);
-        let dark = Color32::from_rgb(0x4A, 0x55, 0x68);
+        let style = self.board_style();
+        let light = style.light;
+        let dark = style.dark;
         let sq_center = |s: Square| -> egui::Pos2 {
             let fc = (s.to_u32() % 8) as f32;
             let rr = (7 - (s.to_u32() / 8)) as f32;
@@ -46492,6 +47657,10 @@ impl App {
         let mut display_pos = pos.clone();
         let mut anim_skip_sq: Option<Square> = None;
         let mut anim_piece_draw: Option<(crate::chess::Piece, egui::Pos2)> = None;
+        let mut active_ply: Option<usize> = None;
+        let mut active_move_sqs: Option<(Square, Square)> = None;
+        let mut is_fast_forwarding = false;
+
         if !plan.animated_moves.is_empty() {
             let mut frames: Vec<(Chess, crate::chess::Piece, Square, Square, Chess)> = Vec::new();
             let mut cur = pos.clone();
@@ -46508,44 +47677,79 @@ impl App {
                 }
             }
             if !frames.is_empty() {
+                let thematic_count = (0..frames.len())
+                    .filter(|i| !plan.fast_forward_plies.contains(i))
+                    .count();
+                let (norm_slide, norm_hold) = if thematic_count >= 6 {
+                    (0.48_f32, 0.36_f32)
+                } else {
+                    (0.58_f32, 0.46_f32)
+                };
                 if let Some(step) = self.pos_search_plan_manual_step {
                     let clamped = step.min(frames.len());
-                    display_pos = if clamped == 0 {
-                        pos.clone()
+                    if clamped == 0 {
+                        display_pos = pos.clone();
                     } else {
-                        frames[clamped - 1].4.clone()
-                    };
+                        let idx = clamped - 1;
+                        display_pos = frames[idx].4.clone();
+                        active_ply = Some(idx);
+                        active_move_sqs = Some((frames[idx].2, frames[idx].3));
+                        is_fast_forwarding = plan.fast_forward_plies.contains(&idx);
+                    }
                 } else if self.pos_search_plan_paused {
                     let elapsed = self
                         .pos_search_plan_anim_start
                         .map_or(0.0, |t| t.elapsed().as_secs_f32());
                     let step_secs = 1.20_f32;
                     let idx = ((elapsed / step_secs).floor() as usize).min(frames.len());
-                    display_pos = if idx == 0 {
-                        pos.clone()
+                    if idx == 0 {
+                        display_pos = pos.clone();
                     } else {
-                        frames[idx - 1].4.clone()
-                    };
+                        let fidx = idx - 1;
+                        display_pos = frames[fidx].4.clone();
+                        active_ply = Some(fidx);
+                        active_move_sqs = Some((frames[fidx].2, frames[fidx].3));
+                        is_fast_forwarding = plan.fast_forward_plies.contains(&fidx);
+                    }
                 } else {
+                    let initial_hold = 0.65_f32;
+                    let end_hold = 1.05_f32;
+                    let mut spans: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(frames.len());
+                    let mut acc = initial_hold;
+                    for i in 0..frames.len() {
+                        let is_ff = plan.fast_forward_plies.contains(&i);
+                        let (slide, hold) = if is_ff {
+                            (0.14_f32, 0.05_f32)
+                        } else {
+                            (norm_slide, norm_hold)
+                        };
+                        spans.push((acc, slide, hold, acc + slide + hold));
+                        acc += slide + hold;
+                    }
+                    let total_moves_dur = acc - initial_hold;
+                    let cycle = initial_hold + total_moves_dur + end_hold;
                     let elapsed = self
                         .pos_search_plan_anim_start
                         .map_or(0.0, |t| t.elapsed().as_secs_f32());
-                    let initial_hold = 0.70_f32;
-                    let slide_secs = 0.65_f32;
-                    let post_pause = 0.55_f32;
-                    let step_secs = slide_secs + post_pause;
-                    let end_hold = 1.00_f32;
-                    let cycle = initial_hold + frames.len() as f32 * step_secs + end_hold;
                     let t = elapsed % cycle;
                     if t < initial_hold {
                         display_pos = pos.clone();
-                    } else if t >= initial_hold + frames.len() as f32 * step_secs {
-                        display_pos = frames.last().unwrap().4.clone();
-                    } else {
-                        let local = t - initial_hold;
-                        let idx = ((local / step_secs).floor() as usize).min(frames.len() - 1);
-                        let in_step = local - idx as f32 * step_secs;
+                    } else if t >= acc {
+                        let last = frames.len() - 1;
+                        display_pos = frames[last].4.clone();
+                        active_ply = Some(last);
+                        active_move_sqs = Some((frames[last].2, frames[last].3));
+                        is_fast_forwarding = plan.fast_forward_plies.contains(&last);
+                    } else if let Some((idx, &(start_t, slide_secs, _, _))) = spans
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &(_, _, _, end_t))| t < end_t)
+                    {
+                        let in_step = t - start_t;
                         let (ref before_pos, piece, from_sq, to_sq, ref after_pos) = frames[idx];
+                        active_ply = Some(idx);
+                        active_move_sqs = Some((from_sq, to_sq));
+                        is_fast_forwarding = plan.fast_forward_plies.contains(&idx);
                         if in_step < slide_secs {
                             display_pos = before_pos.clone();
                             anim_skip_sq = Some(from_sq);
@@ -46609,6 +47813,16 @@ impl App {
                 let is_light = (rank + file_col) % 2 == 1;
                 painter.rect_filled(sq_rect, 0.0, if is_light { light } else { dark });
 
+                if let Some((from_sq, to_sq)) = active_move_sqs
+                    && (sq == from_sq || sq == to_sq)
+                {
+                    painter.rect_filled(
+                        sq_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(230, 180, 80, 85),
+                    );
+                }
+
                 if plan.green_squares.contains(&sq) {
                     painter.rect_filled(
                         sq_rect,
@@ -46646,10 +47860,30 @@ impl App {
                         Color32::WHITE,
                     );
                 }
+
+                let coord_col = if is_light { dark } else { light };
+                if file_col == 0 {
+                    painter.text(
+                        sq_rect.left_top() + vec2(1.5, 1.0),
+                        Align2::LEFT_TOP,
+                        (b'1' + rank as u8) as char,
+                        FontId::monospace(8.5),
+                        coord_col,
+                    );
+                }
+                if rank_row == 7 {
+                    painter.text(
+                        sq_rect.right_bottom() - vec2(1.5, 0.5),
+                        Align2::RIGHT_BOTTOM,
+                        (b'a' + file_col as u8) as char,
+                        FontId::monospace(8.5),
+                        coord_col,
+                    );
+                }
             }
         }
 
-        // Directional plan arrows
+        // Directional plan arrows (executed maneuver trajectory — green)
         for &(from, to) in plan.arrows {
             let p1 = sq_center(from);
             let p2 = sq_center(to);
@@ -46665,6 +47899,27 @@ impl App {
                 painter.add(egui::Shape::convex_polygon(
                     vec![tip, tip - u * 7.0 + perp * 4.5, tip - u * 7.0 - perp * 4.5],
                     arrow_col,
+                    Stroke::NONE,
+                ));
+            }
+        }
+
+        // Projected follow-up arrows (intended next move/target — warm gold)
+        for &(from, to) in plan.hint_arrows {
+            let p1 = sq_center(from);
+            let p2 = sq_center(to);
+            let dir = p2 - p1;
+            let len = dir.length();
+            if len > 2.0 {
+                let u = dir / len;
+                let perp = vec2(-u.y, u.x);
+                let tip = p2 - u * 3.0;
+                let base = p1 + u * 4.0;
+                let hint_col = Color32::from_rgba_unmultiplied(GOLD.r(), GOLD.g(), GOLD.b(), 210);
+                painter.line_segment([base, tip - u * 5.0], Stroke::new(2.4, hint_col));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, tip - u * 6.5 + perp * 4.0, tip - u * 6.5 - perp * 4.0],
+                    hint_col,
                     Stroke::NONE,
                 ));
             }
@@ -46692,6 +47947,26 @@ impl App {
             Stroke::new(1.0, BORDER),
             StrokeKind::Outside,
         );
+        if is_fast_forwarding {
+            let pill_rect = Rect::from_min_size(
+                pos2(board_rect.right() - 44.0, board_rect.top() + 4.0),
+                vec2(40.0, 17.0),
+            );
+            painter.rect_filled(
+                pill_rect,
+                4.0,
+                Color32::from_rgba_unmultiplied(0x11, 0x13, 0x17, 215),
+            );
+            painter.rect_stroke(pill_rect, 4.0, Stroke::new(1.0, GOLD), StrokeKind::Inside);
+            painter.text(
+                pill_rect.center(),
+                Align2::CENTER_CENTER,
+                "⏩",
+                FontId::proportional(10.5),
+                GOLD,
+            );
+        }
+        (active_ply, is_fast_forwarding)
     }
 
     fn draw_eco_browser(&mut self, ui: &mut Ui) {
@@ -47093,8 +48368,8 @@ impl App {
         let vp_id = egui::ViewportId::from_hash_of("brett-position-search-viewport");
         let builder = egui::ViewportBuilder::default()
             .with_title("Brett — Search Structures, Endgames, Positions & Mega Flags")
-            .with_inner_size([860.0, 720.0])
-            .with_min_inner_size([620.0, 440.0]);
+            .with_inner_size([1020.0, 760.0])
+            .with_min_inner_size([720.0, 500.0]);
         ctx.show_viewport_immediate(vp_id, builder, |ui, class| {
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 open = false;
@@ -47384,14 +48659,15 @@ impl App {
                                 ),
                             ];
 
-                            let pane_w = ui.available_width().max(520.0);
+                            let pane_w = ui.available_width().max(560.0);
                             let rail_w = 188.0;
-                            let main_w = (pane_w - rail_w - 16.0).max(320.0);
+                            let main_w = (pane_w - rail_w - 16.0).max(360.0);
+                            let studio_h = (filter_scroll_max - 86.0).clamp(360.0, 560.0);
 
                             ui.horizontal_top(|ui| {
                                 // Left 4-category rail
                                 ui.allocate_ui_with_layout(
-                                    vec2(rail_w, 420.0),
+                                    vec2(rail_w, studio_h),
                                     Layout::top_down(Align::Min),
                                     |ui| {
                                         ui.set_min_width(rail_w);
@@ -47408,7 +48684,7 @@ impl App {
                                         ui.separator();
                                         egui::ScrollArea::vertical()
                                             .id_salt("plans-family-rail-scroll")
-                                            .max_height(392.0)
+                                            .max_height((studio_h - 28.0).max(200.0))
                                             .auto_shrink([false, false])
                                             .show(ui, |ui| {
                                                 for (cat_name, fams) in categories {
@@ -47467,9 +48743,9 @@ impl App {
                                 );
                                 ui.separator();
 
-                                // Right workspace (header + filter chips + fixed-height plans split)
+                                // Right workspace (header + filter selector + dynamic-height plans split)
                                 ui.allocate_ui_with_layout(
-                                    vec2(main_w, 420.0),
+                                    vec2(main_w, studio_h),
                                     Layout::top_down(Align::Min),
                                     |ui| {
                                         ui.set_min_width(main_w);
@@ -47481,7 +48757,7 @@ impl App {
                                                 RichText::new(
                                                     self.pos_search_structure_family.label(),
                                                 )
-                                                .size(14.5)
+                                                .size(scale_pt(ui, 14.5))
                                                 .strong(),
                                             );
                                             if override_count > 0 {
@@ -47623,63 +48899,163 @@ impl App {
                                             );
                                         });
 
-                                        // Filter variants chips
+                                        // Filter variants: ComboBox when > 5 presets (avoids chip wall), inline chips otherwise
                                         ui.add_space(2.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            for &preset in
-                                                self.pos_search_structure_family.presets()
-                                            {
-                                                let active =
-                                                    self.pos_search_query.structure == Some(preset);
-                                                let override_opt = search::find_custom_override(
-                                                    &self.pos_search_custom_presets,
-                                                    preset,
-                                                );
-                                                let chip_label = if let Some(ov) = override_opt {
-                                                    format!("★ {}", ov.name)
-                                                } else if preset.is_handcrafted() {
-                                                    format!("★ {}", preset.label())
-                                                } else {
-                                                    preset.label().to_string()
-                                                };
-                                                let locked_note = if preset.is_handcrafted() {
-                                                    " · [Handcrafted — locked]"
-                                                } else {
-                                                    ""
-                                                };
-                                                let tip = if let Some(ov) = override_opt {
-                                                    format!(
-                                                        "{} (Overrides default '{}' — click Search or Edit to tune)",
-                                                        ov.name,
-                                                        preset.label()
-                                                    )
-                                                } else {
-                                                    format!("{}{}", preset.description(), locked_note)
-                                                };
-                                                if ui
-                                                    .selectable_label(active, chip_label)
-                                                    .on_hover_text(tip)
-                                                    .clicked()
-                                                {
-                                                    if active {
-                                                        self.pos_search_query.set_structure(None);
+                                            let fam_presets =
+                                                self.pos_search_structure_family.presets();
+                                            let mut select_preset: Option<Option<StructurePreset>> =
+                                                None;
+                                            if fam_presets.len() > 5 {
+                                                let current_label =
+                                                    match self.pos_search_query.structure.filter(
+                                                        |p| {
+                                                            p.family()
+                                                                == self.pos_search_structure_family
+                                                        },
+                                                    ) {
+                                                        Some(active) => {
+                                                            if let Some(ov) =
+                                                                search::find_custom_override(
+                                                                    &self
+                                                                        .pos_search_custom_presets,
+                                                                    active,
+                                                                )
+                                                            {
+                                                                format!("★ {}", ov.name)
+                                                            } else if active.is_handcrafted() {
+                                                                format!("★ {}", active.label())
+                                                            } else {
+                                                                active.label().to_string()
+                                                            }
+                                                        }
+                                                        None => format!(
+                                                            "All {} variants",
+                                                            self.pos_search_structure_family
+                                                                .label()
+                                                        ),
+                                                    };
+                                                ui.label(RichText::new("Variant:").small().weak());
+                                                egui::ComboBox::from_id_salt("structure-variant-cb")
+                                                    .selected_text(current_label)
+                                                    .width((main_w - 220.0).clamp(180.0, 380.0))
+                                                    .show_ui(ui, |ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.pos_search_query
+                                                                    .structure
+                                                                    .is_none(),
+                                                                format!(
+                                                                    "All {} variants",
+                                                                    self.pos_search_structure_family
+                                                                        .label()
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            select_preset = Some(None);
+                                                        }
+                                                        for &preset in fam_presets {
+                                                            let active =
+                                                                self.pos_search_query.structure
+                                                                    == Some(preset);
+                                                            let override_opt =
+                                                                search::find_custom_override(
+                                                                    &self
+                                                                        .pos_search_custom_presets,
+                                                                    preset,
+                                                                );
+                                                            let lbl = if let Some(ov) = override_opt
+                                                            {
+                                                                format!("★ {}", ov.name)
+                                                            } else if preset.is_handcrafted() {
+                                                                format!("★ {}", preset.label())
+                                                            } else {
+                                                                preset.label().to_string()
+                                                            };
+                                                            let locked_note =
+                                                                if preset.is_handcrafted() {
+                                                                    " · [Handcrafted — locked]"
+                                                                } else {
+                                                                    ""
+                                                                };
+                                                            let tip = format!(
+                                                                "{}{}",
+                                                                preset.description(),
+                                                                locked_note
+                                                            );
+                                                            if ui
+                                                                .selectable_label(active, lbl)
+                                                                .on_hover_text(tip)
+                                                                .clicked()
+                                                            {
+                                                                select_preset = Some(Some(preset));
+                                                            }
+                                                        }
+                                                    });
+                                            } else {
+                                                for &preset in fam_presets {
+                                                    let active = self.pos_search_query.structure
+                                                        == Some(preset);
+                                                    let override_opt = search::find_custom_override(
+                                                        &self.pos_search_custom_presets,
+                                                        preset,
+                                                    );
+                                                    let chip_label = if let Some(ov) = override_opt
+                                                    {
+                                                        format!("★ {}", ov.name)
+                                                    } else if preset.is_handcrafted() {
+                                                        format!("★ {}", preset.label())
                                                     } else {
-                                                        self.pos_search_query
-                                                            .set_structure(Some(preset));
-                                                        if self.pos_search_query.min_ply == 0 {
-                                                            self.pos_search_query.min_ply = 8;
-                                                        }
-                                                        if self.pos_search_query.max_ply < 140 {
-                                                            self.pos_search_query.max_ply = 140;
-                                                        }
+                                                        preset.label().to_string()
+                                                    };
+                                                    let locked_note = if preset.is_handcrafted() {
+                                                        " · [Handcrafted — locked]"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    let tip = if let Some(ov) = override_opt {
+                                                        format!(
+                                                            "{} (Overrides default '{}' — click Search or Edit to tune)",
+                                                            ov.name,
+                                                            preset.label()
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}{}",
+                                                            preset.description(),
+                                                            locked_note
+                                                        )
+                                                    };
+                                                    if ui
+                                                        .selectable_label(active, chip_label)
+                                                        .on_hover_text(tip)
+                                                        .clicked()
+                                                    {
+                                                        select_preset = Some(if active {
+                                                            None
+                                                        } else {
+                                                            Some(preset)
+                                                        });
                                                     }
-                                                    self.pos_search_selected_plan = 0;
-                                                    self.pos_search_hover_plan = None;
-                                                    self.pos_search_plan_paused = false;
-                                                    self.pos_search_plan_manual_step = None;
-                                                    self.pos_search_plan_anim_start =
-                                                        Some(Instant::now());
                                                 }
+                                            }
+                                            if let Some(choice) = select_preset {
+                                                self.pos_search_query.set_structure(choice);
+                                                if choice.is_some() {
+                                                    if self.pos_search_query.min_ply == 0 {
+                                                        self.pos_search_query.min_ply = 8;
+                                                    }
+                                                    if self.pos_search_query.max_ply < 140 {
+                                                        self.pos_search_query.max_ply = 140;
+                                                    }
+                                                }
+                                                self.pos_search_selected_plan = 0;
+                                                self.pos_search_hover_plan = None;
+                                                self.pos_search_plan_paused = false;
+                                                self.pos_search_plan_manual_step = None;
+                                                self.pos_search_plan_anim_start =
+                                                    Some(Instant::now());
                                             }
                                             if let Some(active) = self.pos_search_query.structure {
                                                 let overridden = search::find_custom_override(
@@ -47785,109 +49161,129 @@ impl App {
                                             }
                                             let prev_hover = self.pos_search_hover_plan;
                                             self.pos_search_hover_plan = None;
-                                            ui.columns(2, |cols| {
-                                                let left_col_w = cols[0].available_width();
-                                                cols[0].label(
-                                                    RichText::new(
-                                                        "Typical Plans (hover or click to animate)",
-                                                    )
-                                                    .small()
-                                                    .strong(),
-                                                );
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("plans-list-scroll")
-                                                    .max_height(336.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(&mut cols[0], |ui| {
-                                                        for side_color in
-                                                            [Color::White, Color::Black]
-                                                        {
-                                                            let side_plans: Vec<(
-                                                                usize,
-                                                                &&crate::structure_plans::StructurePlan,
-                                                            )> = plans
-                                                                .iter()
-                                                                .enumerate()
-                                                                .filter(|(_, p)| {
-                                                                    p.side == side_color
-                                                                })
-                                                                .collect();
-                                                            if side_plans.is_empty() {
-                                                                continue;
-                                                            }
-                                                            ui.add_space(3.0);
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    if side_color == Color::White {
-                                                                        "White:"
-                                                                    } else {
-                                                                        "Black:"
-                                                                    },
-                                                                )
-                                                                .small()
-                                                                .strong()
-                                                                .color(GOLD),
-                                                            );
-                                                            for (local_i, (p_idx, plan)) in
-                                                                side_plans.into_iter().enumerate()
-                                                            {
-                                                                let is_active =
-                                                                    self.pos_search_selected_plan
-                                                                        == p_idx;
-                                                                let resp =
-                                                                    left_aligned_selectable_row(
-                                                                        ui,
-                                                                        is_active,
-                                                                        (left_col_w - 8.0)
-                                                                            .max(120.0),
-                                                                        21.0,
-                                                                        RichText::new(format!(
+                                            let left_w = ((main_w - 16.0) * 0.42).clamp(200.0, 320.0);
+                                            let right_w = (main_w - left_w - 16.0).max(250.0);
+                                            let body_h = (studio_h - 68.0).max(280.0);
+                                            ui.horizontal_top(|ui| {
+                                                // Left ~42% Plan List (wrapped readable titles)
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(left_w, body_h),
+                                                    Layout::top_down(Align::Min),
+                                                    |ui| {
+                                                        ui.set_min_width(left_w);
+                                                        ui.set_max_width(left_w);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Typical Plans (hover or click)",
+                                                            )
+                                                            .small()
+                                                            .strong(),
+                                                        );
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("plans-list-scroll")
+                                                            .max_height((body_h - 22.0).max(200.0))
+                                                            .auto_shrink([false, false])
+                                                            .show(ui, |ui| {
+                                                                for side_color in
+                                                                    [Color::White, Color::Black]
+                                                                {
+                                                                    let side_plans: Vec<(
+                                                                        usize,
+                                                                        &&crate::structure_plans::StructurePlan,
+                                                                    )> = plans
+                                                                        .iter()
+                                                                        .enumerate()
+                                                                        .filter(|(_, p)| {
+                                                                            p.side == side_color
+                                                                        })
+                                                                        .collect();
+                                                                    if side_plans.is_empty() {
+                                                                        continue;
+                                                                    }
+                                                                    ui.add_space(4.0);
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            if side_color
+                                                                                == Color::White
+                                                                            {
+                                                                                "White:"
+                                                                            } else {
+                                                                                "Black:"
+                                                                            },
+                                                                        )
+                                                                        .small()
+                                                                        .strong()
+                                                                        .color(GOLD),
+                                                                    );
+                                                                    for (local_i, (p_idx, plan)) in
+                                                                        side_plans
+                                                                            .into_iter()
+                                                                            .enumerate()
+                                                                    {
+                                                                        let is_active = self
+                                                                            .pos_search_selected_plan
+                                                                            == p_idx;
+                                                                        let row_text = format!(
                                                                             "Plan {}: {}",
                                                                             local_i + 1,
                                                                             plan.title
-                                                                        ))
-                                                                        .small(),
-                                                                    );
-                                                                if resp.hovered() {
-                                                                    self.pos_search_hover_plan =
-                                                                        Some(p_idx);
-                                                                    if prev_hover != Some(p_idx) {
-                                                                        self.pos_search_plan_paused =
-                                                                            false;
-                                                                        self.pos_search_plan_manual_step =
-                                                                            None;
-                                                                        self.pos_search_plan_anim_start =
-                                                                            Some(Instant::now());
+                                                                        );
+                                                                        let resp = ui.add(
+                                                                            egui::Button::selectable(
+                                                                                is_active,
+                                                                                RichText::new(
+                                                                                    row_text,
+                                                                                )
+                                                                                .small(),
+                                                                            )
+                                                                            .wrap_mode(
+                                                                                egui::TextWrapMode::Wrap,
+                                                                            )
+                                                                            .min_size(vec2(
+                                                                                (left_w - 10.0)
+                                                                                    .max(120.0),
+                                                                                22.0,
+                                                                            )),
+                                                                        );
+                                                                        if resp.hovered() {
+                                                                            self.pos_search_hover_plan =
+                                                                                Some(p_idx);
+                                                                            if prev_hover
+                                                                                != Some(p_idx)
+                                                                            {
+                                                                                self.pos_search_plan_paused = false;
+                                                                                self.pos_search_plan_manual_step = None;
+                                                                                self.pos_search_plan_anim_start =
+                                                                                    Some(Instant::now());
+                                                                            }
+                                                                        }
+                                                                        if resp.clicked() {
+                                                                            self.pos_search_selected_plan = p_idx;
+                                                                            self.pos_search_plan_paused = false;
+                                                                            self.pos_search_plan_manual_step = None;
+                                                                            self.pos_search_plan_anim_start =
+                                                                                Some(Instant::now());
+                                                                        }
                                                                     }
                                                                 }
-                                                                if resp.clicked() {
-                                                                    self.pos_search_selected_plan =
-                                                                        p_idx;
-                                                                    self.pos_search_plan_paused =
-                                                                        false;
-                                                                    self.pos_search_plan_manual_step =
-                                                                        None;
-                                                                    self.pos_search_plan_anim_start =
-                                                                        Some(Instant::now());
-                                                                }
-                                                            }
-                                                        }
-                                                    });
+                                                            });
+                                                    },
+                                                );
+                                                ui.separator();
 
-                                                // Right preview column: strictly FIXED heights (zero vertical shift!)
+                                                // Right ~58% Interactive Preview Studio
                                                 let display_idx = self
                                                     .pos_search_hover_plan
                                                     .unwrap_or(self.pos_search_selected_plan)
                                                     .min(plans.len() - 1);
                                                 let active_plan = plans[display_idx];
-                                                let rcol_w = cols[1].available_width().max(208.0);
                                                 let local_num = plans
                                                     .iter()
                                                     .take(display_idx + 1)
                                                     .filter(|p| p.side == active_plan.side)
                                                     .count();
                                                 let full_title = format!(
-                                                    "{} Plan {}: {}",
+                                                    "{} Plan {} — {}",
                                                     if active_plan.side == Color::White {
                                                         "White"
                                                     } else {
@@ -47897,226 +49293,306 @@ impl App {
                                                     active_plan.title
                                                 );
 
-                                                // 1. Fixed 20px title slot
-                                                cols[1].allocate_ui_with_layout(
-                                                    vec2(rcol_w, 20.0),
-                                                    Layout::left_to_right(Align::Center),
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(right_w, body_h),
+                                                    Layout::top_down(Align::Min),
                                                     |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&full_title)
-                                                                    .small()
-                                                                    .strong(),
-                                                            )
-                                                            .truncate(),
-                                                        )
-                                                        .on_hover_text(&full_title);
-                                                    },
-                                                );
-
-                                                // 2. Fixed 208x208 board + fixed 22px step bar
-                                                let mini_ctx = cols[1].ctx().clone();
-                                                self.draw_structure_plan_mini_board(
-                                                    &mut cols[1],
-                                                    &mini_ctx,
-                                                    active_plan,
-                                                );
-                                                let n_moves = active_plan.animated_moves.len();
-                                                let cur_step = self
-                                                    .pos_search_plan_manual_step
-                                                    .map(|s| s.min(n_moves))
-                                                    .unwrap_or(0);
-                                                cols[1].allocate_ui_with_layout(
-                                                    vec2(rcol_w, 22.0),
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button("◀")
-                                                            .on_hover_text("Previous move")
-                                                            .clicked()
-                                                            && n_moves > 0
-                                                        {
-                                                            self.pos_search_plan_paused = true;
-                                                            self.pos_search_plan_manual_step =
-                                                                Some(cur_step.saturating_sub(1));
-                                                        }
-                                                        let pp_lbl = if self.pos_search_plan_paused
-                                                            || self
-                                                                .pos_search_plan_manual_step
-                                                                .is_some()
-                                                        {
-                                                            "▶"
-                                                        } else {
-                                                            "⏸"
-                                                        };
-                                                        if ui
-                                                            .small_button(pp_lbl)
-                                                            .on_hover_text("Play / pause animation")
-                                                            .clicked()
-                                                        {
-                                                            if self.pos_search_plan_paused
-                                                                || self
+                                                        ui.set_min_width(right_w);
+                                                        ui.set_max_width(right_w);
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("plan-preview-studio-scroll")
+                                                            .max_height(body_h)
+                                                            .auto_shrink([false, false])
+                                                            .show(ui, |ui| {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    ui.label(
+                                                                        RichText::new(&full_title)
+                                                                            .strong(),
+                                                                    );
+                                                                    if !active_plan
+                                                                        .game_label
+                                                                        .is_empty()
+                                                                    {
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                active_plan
+                                                                                    .game_label,
+                                                                            )
+                                                                            .small()
+                                                                            .weak(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                                ui.add_space(2.0);
+                                                                let mini_ctx = ui.ctx().clone();
+                                                                let (active_ply, is_ff) = self
+                                                                    .draw_structure_plan_mini_board(
+                                                                        ui,
+                                                                        &mini_ctx,
+                                                                        active_plan,
+                                                                    );
+                                                                let n_moves = active_plan
+                                                                    .animated_moves
+                                                                    .len();
+                                                                let cur_step = self
                                                                     .pos_search_plan_manual_step
-                                                                    .is_some()
-                                                            {
-                                                                self.pos_search_plan_paused = false;
-                                                                self.pos_search_plan_manual_step =
-                                                                    None;
-                                                                self.pos_search_plan_anim_start =
-                                                                    Some(Instant::now());
-                                                            } else {
-                                                                self.pos_search_plan_paused = true;
-                                                            }
-                                                        }
-                                                        if ui
-                                                            .small_button("▶|")
-                                                            .on_hover_text("Next move")
-                                                            .clicked()
-                                                            && n_moves > 0
-                                                        {
-                                                            self.pos_search_plan_paused = true;
-                                                            self.pos_search_plan_manual_step =
-                                                                Some((cur_step + 1).min(n_moves));
-                                                        }
-                                                        let step_txt = if let Some(st) =
-                                                            self.pos_search_plan_manual_step
-                                                        {
-                                                            format!("Step {}/{n_moves}", st.min(n_moves))
-                                                        } else if self.pos_search_plan_paused {
-                                                            format!("Paused · {n_moves} moves")
-                                                        } else {
-                                                            format!("Playing · {n_moves} moves")
-                                                        };
-                                                        ui.label(
-                                                            RichText::new(step_txt)
-                                                                .small()
-                                                                .monospace()
-                                                                .weak(),
-                                                        );
-                                                    },
-                                                );
-
-                                                // 3. Fixed 20px moves bar (never collapses to 0!)
-                                                let moves_line = if n_moves > 0 {
-                                                    format!(
-                                                        "Moves: {}",
-                                                        active_plan.animated_moves.join(" ")
-                                                    )
-                                                } else {
-                                                    "Moves: —".to_string()
-                                                };
-                                                cols[1].allocate_ui_with_layout(
-                                                    vec2(rcol_w, 20.0),
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&moves_line)
-                                                                    .small()
-                                                                    .monospace()
-                                                                    .color(GOLD),
-                                                            )
-                                                            .truncate(),
-                                                        )
-                                                        .on_hover_text(&moves_line);
-                                                    },
-                                                );
-
-                                                // 3b. Fixed 16px game citation (no "Model: " prefix)
-                                                cols[1].allocate_ui_with_layout(
-                                                    vec2(rcol_w, 16.0),
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        if !active_plan.game_label.is_empty() {
-                                                            ui.add(
-                                                                egui::Label::new(
+                                                                    .map(|s| s.min(n_moves))
+                                                                    .or_else(|| {
+                                                                        active_ply.map(|p| p + 1)
+                                                                    })
+                                                                    .unwrap_or(0);
+                                                                ui.horizontal(|ui| {
+                                                                    if ui
+                                                                        .small_button("⏮")
+                                                                        .on_hover_text("Restart")
+                                                                        .clicked()
+                                                                    {
+                                                                        self.pos_search_plan_manual_step = Some(0);
+                                                                        self.pos_search_plan_paused = true;
+                                                                    }
+                                                                    if ui
+                                                                        .small_button("◀")
+                                                                        .on_hover_text(
+                                                                            "Previous move",
+                                                                        )
+                                                                        .clicked()
+                                                                        && n_moves > 0
+                                                                    {
+                                                                        self.pos_search_plan_paused = true;
+                                                                        self.pos_search_plan_manual_step = Some(
+                                                                            cur_step
+                                                                                .saturating_sub(1),
+                                                                        );
+                                                                    }
+                                                                    let pp_lbl = if self
+                                                                        .pos_search_plan_paused
+                                                                        || self
+                                                                            .pos_search_plan_manual_step
+                                                                            .is_some()
+                                                                    {
+                                                                        "▶"
+                                                                    } else {
+                                                                        "⏸"
+                                                                    };
+                                                                    if ui
+                                                                        .small_button(pp_lbl)
+                                                                        .on_hover_text(
+                                                                            "Play / pause",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        if self
+                                                                            .pos_search_plan_paused
+                                                                            || self
+                                                                                .pos_search_plan_manual_step
+                                                                                .is_some()
+                                                                        {
+                                                                            self.pos_search_plan_paused = false;
+                                                                            self.pos_search_plan_manual_step = None;
+                                                                            self.pos_search_plan_anim_start =
+                                                                                Some(Instant::now());
+                                                                        } else {
+                                                                            self.pos_search_plan_paused = true;
+                                                                        }
+                                                                    }
+                                                                    if ui
+                                                                        .small_button("▶|")
+                                                                        .on_hover_text("Next move")
+                                                                        .clicked()
+                                                                        && n_moves > 0
+                                                                    {
+                                                                        self.pos_search_plan_paused = true;
+                                                                        self.pos_search_plan_manual_step =
+                                                                            Some(
+                                                                                (cur_step + 1)
+                                                                                    .min(n_moves),
+                                                                            );
+                                                                    }
+                                                                    let step_txt = if is_ff {
+                                                                        format!(
+                                                                            "⏩ Transition · {cur_step}/{n_moves}"
+                                                                        )
+                                                                    } else if self
+                                                                        .pos_search_plan_manual_step
+                                                                        .is_some()
+                                                                    {
+                                                                        format!(
+                                                                            "Step {cur_step}/{n_moves}"
+                                                                        )
+                                                                    } else if self
+                                                                        .pos_search_plan_paused
+                                                                    {
+                                                                        format!(
+                                                                            "Paused · {cur_step}/{n_moves}"
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "Playing · {cur_step}/{n_moves}"
+                                                                        )
+                                                                    };
+                                                                    ui.label(
+                                                                        RichText::new(step_txt)
+                                                                            .small()
+                                                                            .monospace()
+                                                                            .color(if is_ff {
+                                                                                GOLD
+                                                                            } else {
+                                                                                MUTED
+                                                                            }),
+                                                                    );
+                                                                });
+                                                                // Interactive clickable SAN move strip
+                                                                if n_moves > 0 {
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = 3.0;
+                                                                        let mut prev_was_ff = false;
+                                                                        for (mi, san) in active_plan
+                                                                            .animated_moves
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                        {
+                                                                            let ply_is_ff =
+                                                                                active_plan
+                                                                                    .fast_forward_plies
+                                                                                    .contains(&mi);
+                                                                            if ply_is_ff
+                                                                                && !prev_was_ff
+                                                                            {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        "⏩",
+                                                                                    )
+                                                                                    .small()
+                                                                                    .weak(),
+                                                                                );
+                                                                            }
+                                                                            prev_was_ff = ply_is_ff;
+                                                                            let is_cur = active_ply
+                                                                                == Some(mi);
+                                                                            let rt = if is_cur {
+                                                                                RichText::new(*san)
+                                                                                    .small()
+                                                                                    .monospace()
+                                                                                    .strong()
+                                                                                    .color(GOLD)
+                                                                            } else if ply_is_ff {
+                                                                                RichText::new(*san)
+                                                                                    .small()
+                                                                                    .monospace()
+                                                                                    .weak()
+                                                                            } else {
+                                                                                RichText::new(*san)
+                                                                                    .small()
+                                                                                    .monospace()
+                                                                            };
+                                                                            if ui
+                                                                                .selectable_label(
+                                                                                    is_cur, rt,
+                                                                                )
+                                                                                .on_hover_text(
+                                                                                    if ply_is_ff {
+                                                                                        "Bridging move (fast-forwarded) — click to jump here"
+                                                                                    } else {
+                                                                                        "Click to jump to this move"
+                                                                                    },
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                self.pos_search_plan_paused = true;
+                                                                                self.pos_search_plan_manual_step =
+                                                                                    Some(mi + 1);
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                }
+                                                                ui.add_space(4.0);
+                                                                ui.label(
                                                                     RichText::new(
-                                                                        active_plan.game_label,
+                                                                        active_plan.summary,
                                                                     )
                                                                     .small()
-                                                                    .weak(),
-                                                                )
-                                                                .truncate(),
-                                                            )
-                                                            .on_hover_text(active_plan.game_label);
-                                                        }
-                                                    },
-                                                );
-
-                                                // 4. Fixed 74px scrollable summary slot
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("plan-summary-scroll")
-                                                    .min_scrolled_height(74.0)
-                                                    .max_height(74.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(&mut cols[1], |ui| {
-                                                        ui.label(
-                                                            RichText::new(active_plan.summary)
-                                                                .small()
-                                                                .color(MUTED),
-                                                        );
-                                                    });
-
-                                                // 5. Fixed 26px action row
-                                                let is_active_plan = self.pos_search_query.plan
-                                                    == Some(active_plan.id());
-                                                cols[1].allocate_ui_with_layout(
-                                                    vec2(rcol_w, 26.0),
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        let search_label = if is_active_plan {
-                                                            "Searching ✓"
-                                                        } else {
-                                                            "Search this plan"
-                                                        };
-                                                        if ui
-                                                            .selectable_label(
-                                                                is_active_plan,
-                                                                search_label,
-                                                            )
-                                                            .on_hover_text(
-                                                                "Search games executing this strategic plan chronologically (reverse color ON by default)",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            if is_active_plan {
-                                                                self.pos_search_query
-                                                                    .set_plan(None);
-                                                            } else {
-                                                                self.pos_search_query.set_plan(
-                                                                    Some(active_plan.id()),
+                                                                    .color(MUTED),
                                                                 );
-                                                                if self.pos_search_query.min_ply
-                                                                    == 0
-                                                                {
-                                                                    self.pos_search_query.min_ply =
-                                                                        8;
-                                                                }
-                                                                if self.pos_search_query.max_ply
-                                                                    < 140
-                                                                {
-                                                                    self.pos_search_query.max_ply =
-                                                                        140;
-                                                                }
-                                                                launch_plan_search = true;
-                                                            }
-                                                        }
-                                                        if let Some(preset) =
-                                                            active_plan.search_preset
-                                                            && ui
-                                                                .small_button("Use filter")
-                                                                .on_hover_text(format!(
-                                                                    "Select structure filter: {}",
-                                                                    preset.label()
-                                                                ))
-                                                                .clicked()
-                                                        {
-                                                            self.pos_search_query
-                                                                .set_structure(Some(preset));
-                                                            if self.pos_search_query.min_ply == 0 {
-                                                                self.pos_search_query.min_ply = 8;
-                                                            }
-                                                        }
+                                                                ui.add_space(6.0);
+                                                                let is_active_plan = self
+                                                                    .pos_search_query
+                                                                    .plan
+                                                                    == Some(active_plan.id());
+                                                                ui.horizontal(|ui| {
+                                                                    let search_label =
+                                                                        if is_active_plan {
+                                                                            "Searching ✓"
+                                                                        } else {
+                                                                            "Search this plan"
+                                                                        };
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            is_active_plan,
+                                                                            search_label,
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Search games executing this strategic plan chronologically (reverse color ON by default)",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        if is_active_plan {
+                                                                            self.pos_search_query
+                                                                                .set_plan(None);
+                                                                        } else {
+                                                                            self.pos_search_query
+                                                                                .set_plan(Some(
+                                                                                    active_plan
+                                                                                        .id(),
+                                                                                ));
+                                                                            if self
+                                                                                .pos_search_query
+                                                                                .min_ply
+                                                                                == 0
+                                                                            {
+                                                                                self.pos_search_query
+                                                                                    .min_ply = 8;
+                                                                            }
+                                                                            if self
+                                                                                .pos_search_query
+                                                                                .max_ply
+                                                                                < 140
+                                                                            {
+                                                                                self.pos_search_query
+                                                                                    .max_ply = 140;
+                                                                            }
+                                                                            launch_plan_search =
+                                                                                true;
+                                                                        }
+                                                                    }
+                                                                    if let Some(preset) =
+                                                                        active_plan.search_preset
+                                                                        && ui
+                                                                            .small_button(
+                                                                                "Use filter",
+                                                                            )
+                                                                            .on_hover_text(format!(
+                                                                                "Select structure filter: {}",
+                                                                                preset.label()
+                                                                            ))
+                                                                            .clicked()
+                                                                    {
+                                                                        self.pos_search_query
+                                                                            .set_structure(Some(
+                                                                                preset,
+                                                                            ));
+                                                                        if self
+                                                                            .pos_search_query
+                                                                            .min_ply
+                                                                            == 0
+                                                                        {
+                                                                            self.pos_search_query
+                                                                                .min_ply = 8;
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
                                                     },
                                                 );
                                             });
@@ -50897,7 +52373,8 @@ impl App {
                                                 (100, "Default (100%)"),
                                                 (115, "Comfortable (115%)"),
                                                 (130, "Large (130%)"),
-                                                (145, "Extra Large (145%)"),
+                                                (150, "Extra Large (150%)"),
+                                                (170, "Huge (170%)"),
                                             ] {
                                                 if ui
                                                     .selectable_label(
@@ -50915,7 +52392,7 @@ impl App {
                                             ui.add(
                                                 egui::Slider::new(
                                                     &mut self.settings_font_scale_percent,
-                                                    85..=150,
+                                                    85..=175,
                                                 )
                                                 .step_by(5.0)
                                                 .suffix("%"),
@@ -50926,7 +52403,7 @@ impl App {
                                             ui.add(
                                                 egui::Slider::new(
                                                     &mut self.settings_ui_scale_percent,
-                                                    80..=160,
+                                                    70..=160,
                                                 )
                                                 .step_by(5.0)
                                                 .suffix("%"),
@@ -52351,7 +53828,7 @@ impl App {
                 ui.set_max_width(480.0);
                 ui.label(
                     RichText::new(format!("Brett v{}", env!("CARGO_PKG_VERSION")))
-                        .size(16.0)
+                        .size(scale_pt(ui, 16.0))
                         .strong(),
                 );
                 ui.label("A native chess preparation workspace and database suite.");
@@ -52405,25 +53882,57 @@ impl App {
                     }
                     if ui
                         .button("Copy system info")
-                        .on_hover_text("Copy Brett version & OS info for bug reports")
+                        .on_hover_text("Copy Brett version, display & OS info for bug reports")
                         .clicked()
                     {
-                        let base = format!(
-                            "Brett v{} | OS: {} ({})",
-                            env!("CARGO_PKG_VERSION"),
-                            std::env::consts::OS,
-                            std::env::consts::ARCH,
-                        );
-                        let info = if cfg!(target_os = "linux") {
+                        let viewport = ctx.content_rect();
+                        let vp_wh = if viewport.width() > 0.0 && viewport.height() > 0.0 {
+                            Some((viewport.width().round() as u32, viewport.height().round() as u32))
+                        } else {
+                            None
+                        };
+                        let desktop = if cfg!(target_os = "linux") {
                             let de = std::env::var("XDG_CURRENT_DESKTOP")
                                 .unwrap_or_else(|_| "unknown".to_string());
                             let session = std::env::var("XDG_SESSION_TYPE")
                                 .unwrap_or_else(|_| "unknown".to_string());
-                            format!("{base} | Desktop: {de} ({session})")
+                            Some((de, session))
                         } else {
-                            base
+                            None
                         };
+                        let profile = if cfg!(debug_assertions) {
+                            "debug"
+                        } else {
+                            "release"
+                        };
+                        let features: &[&str] = if cfg!(feature = "image-import") {
+                            &["image-import"]
+                        } else {
+                            &[]
+                        };
+                        let configured_engines = self
+                            .engine_slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, s)| !s.path.trim().is_empty() || (*i == 0 && s.enabled))
+                            .count();
+                        let info = format_system_info(
+                            env!("CARGO_PKG_VERSION"),
+                            profile,
+                            features,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            desktop.as_ref().map(|(d, s)| (d.as_str(), s.as_str())),
+                            vp_wh,
+                            ctx.pixels_per_point(),
+                            ctx.native_pixels_per_point(),
+                            self.ui_scale_percent,
+                            self.font_scale_percent,
+                            self.system_gl_renderer.as_deref(),
+                            configured_engines,
+                        );
                         ctx.copy_text(info);
+                        self.status = "Copied system info to clipboard.".to_string();
                     }
                     if ui.button("Close").clicked() {
                         self.show_about = false;
@@ -52467,202 +53976,162 @@ impl App {
                         }
                     });
                     ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt(("faq-body", self.faq_topic))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width(ui.available_width());
-                            match self.faq_topic {
-                                0 => {
-                                    ui.heading("How to create a Lichess API token");
-                                    ui.label("Takes about one minute and unlocks the full Lichess & Both opening explorers in Tree, faster account imports, and higher-limit Lichess Cloud Eval lookups.");
-                                    ui.add_space(6.0);
-                                    ui.label("1. Sign in to your account on lichess.org.");
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("2. Open");
-                                        ui.hyperlink_to(
-                                            "lichess.org/account/oauth/token/create",
-                                            "https://lichess.org/account/oauth/token/create",
-                                        );
-                                    });
-                                    ui.label("3. Enter a short description such as \"Brett\".");
-                                    ui.label("4. Leave ALL permission scopes unchecked / off (Brett only needs a read-only personal token with no scopes).");
-                                    ui.label("5. Click Submit / Create and copy the generated lip_... token immediately — Lichess shows it only once.");
-                                    ui.label("6. Connect it to Brett using either option:");
-                                    ui.label("   • Settings → Review & API → Lichess API: paste the token and click Save (stored locally in ~/.config/brett/references.json).");
-                                    ui.label("   • Or export BRETT_LICHESS_TOKEN=\"lip_...\" before launching Brett (overrides the saved config file).");
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new("Note: Masters explorer, chessdb.cn, and public Lichess Cloud Eval work without a token, though the full Lichess explorer requires one.").small().weak());
+                    ui.vertical(|ui| {
+                        let content_w = ui.available_width().max(260.0);
+                        ui.set_min_width(content_w);
+                        ui.set_max_width(content_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("faq-body", self.faq_topic))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                ui.set_max_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                match self.faq_topic {
+                                    0 => {
+                                        ui.heading("How to create a Lichess API token");
+                                        ui.label("Takes about one minute and unlocks the full Lichess & Both opening explorers in Tree, faster account imports, and higher-limit Lichess Cloud Eval lookups.");
+                                        ui.add_space(4.0);
+                                        ui.label("1. Sign in to your account on lichess.org.");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("2. Open");
+                                            ui.hyperlink_to(
+                                                "lichess.org/account/oauth/token/create",
+                                                "https://lichess.org/account/oauth/token/create",
+                                            );
+                                        });
+                                        ui.label("3. Enter a short description such as \"Brett\".");
+                                        ui.label("4. Leave ALL permission scopes unchecked / off (Brett only needs a read-only personal token with no scopes).");
+                                        ui.label("5. Click Submit / Create and copy the generated lip_... token immediately — Lichess shows it only once.");
+                                        ui.label("6. Connect it to Brett using either option:");
+                                        ui.label("   • Settings → Review & API → Lichess API: paste the token and click Save (stored locally in Brett's config folder as references.json).");
+                                        ui.label("   • Or export BRETT_LICHESS_TOKEN=\"lip_...\" before launching Brett (overrides the saved config file).");
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new("Note: Masters explorer, chessdb.cn, and public Lichess Cloud Eval work without a token, though the full Lichess explorer requires one.").small().weak());
+                                    }
+                                    1 => {
+                                        ui.heading("Integrating the ICCF Correspondence Database");
+                                        ui.label("The optional ICCF Correspondence Reference Base (~88,000 games from 2021+, both players rated 2350+) provides a high-trust engine-backed practical reference in the Engine tab alongside Lichess Cloud Eval and chessdb.cn.");
+                                        ui.add_space(4.0);
+                                        ui.label("How to install:");
+                                        ui.label("• Easiest: Brett offers a one-click download (~25 MB, including precompiled .brettpos index) on first launch, unpacking to Brett's data folder (databases/iccf/).");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("• Manual download (Git CLI or ZIP):");
+                                            ui.hyperlink_to(
+                                                "github.com/Lakis01/brett-correspondence_reference_base",
+                                                "https://github.com/Lakis01/brett-correspondence_reference_base",
+                                            );
+                                        });
+                                        ui.label("• Auto-detected default paths:");
+                                        ui.label("   - <data_dir>/brett/databases/iccf/Correspondence_2350.si4");
+                                        ui.label("   - databases/iccf/Correspondence_2350.si4 (next to source/binary)");
+                                        ui.label("   - Downloads/Brett Resources/Correspondence Database/Correspondence_2350.si4");
+                                        ui.label("   - Any path set in BRETT_CORRESPONDENCE (overrides defaults)");
+                                        ui.label("• You can toggle or pick a custom path under Settings → Review & API → Correspondence database.");
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new("License notice: The optional ICCF database is NOT covered by Brett's MIT code license. It is provided courtesy of the ICCF for personal use only and may not be sold or re-sold (see ICCF_NOTICE.md).").small().color(GOLD));
+                                    }
+                                    2 => {
+                                        ui.heading("Why do screenshots show player photos?");
+                                        ui.label("The developer's screenshots display player portraits loaded from an optional local BPF1/WebP pack derived from Scid's Player_photos.zip (Players.spf).");
+                                        ui.add_space(4.0);
+                                        ui.label("Because that upstream archive has no explicit redistribution license, Brett does NOT commit, bundle, or distribute any player photo database in the repository, installers, AppImages, or GitHub Releases until the copyright and privacy situation is clearly resolved.");
+                                        ui.add_space(4.0);
+                                        ui.label("• Everything in Brett works cleanly without a photo pack (clean silhouette fallback in player profiles).");
+                                        ui.label("• You can assign your own custom local WebP portraits directly inside any player profile (stored locally under Brett's portraits folder).");
+                                        ui.label("• See docs/PHOTOS.md in the repository for technical details on the local BPF1 format and redistribution status.");
+                                    }
+                                    3 => {
+                                        ui.heading("How opponent preparation prediction works");
+                                        ui.label("Brett uses a transparent, inspectable hierarchical empirical-Bayes Dirichlet model rather than a raw frequency counter or black-box neural net.");
+                                        ui.add_space(4.0);
+                                        ui.label("• Transpositions: Positions are keyed by Zobrist hash so different move orders share evidence.");
+                                        ui.label("• Multi-source deduplication: Local OTB games, ChessABC, Lichess, and Chess.com histories are merged and deduplicated before modeling.");
+                                        ui.label("• Reference prior: Uses your configured reference database (filtered to ±200 Elo around the opponent's rating) with capped strength B = 3 + min(√n, 12), so huge corpora never drown out an opponent's real repertoire.");
+                                        ui.label("• Temporal decay: Older games decay with an 18-month half-life (w = 0.5^(age / 547.5 days)), blended with a 24-month recent window.");
+                                        ui.label("• Why 2/2 games ≠ 100%: Legal moves never seen yet keep a small residual Dirichlet mass (0.75 pseudo-games) plus ~90% credible intervals, keeping small samples honestly uncertain.");
+                                        ui.label("• \"Off your public record\": Flags positions that none of your own configured public games have reached yet.");
+                                    }
+                                    4 => {
+                                        ui.heading("How chessdb.cn & Lichess Cloud Eval are combined");
+                                        ui.label("In the Cloud Engine table, Brett merges up to four sources into ONE unified row per candidate move (instead of separate cluttered tables):");
+                                        ui.add_space(4.0);
+                                        ui.label("• chessdb.cn (broad tree of candidate evaluations, normalized from side-to-move to White POV).");
+                                        ui.label("• Lichess Cloud Eval (deep Stockfish cloud lines, multiPv=5, White POV).");
+                                        ui.label("• Local cached Stockfish / Generic evaluations from analysis.db.");
+                                        ui.label("• Local cached Leela Chess Zero (lc0) evaluations (kept in their own column, rescaled to Stockfish-equivalent centipawns for sorting).");
+                                        ui.add_space(4.0);
+                                        ui.label("Merge & display rules:");
+                                        ui.label("• Deeper variations always stack on top.");
+                                        ui.label("• Rows are sorted by composite score for the side to move.");
+                                        ui.label("• When engine-backed lines (Lichess/local) exist, trailing chessdb-only candidates fold away cleanly behind a toggle.");
+                                        ui.label("• When a position only has chessdb.cn data, Brett keeps the top move plus up to 4 playable alternatives within 6% win chance (≤150 cp) and folds inferior lines.");
+                                        ui.label("• Evaluation bar priority picks the highest search depth (ties go Local → Lichess Cloud → chessdb.cn → PGN [%eval]).");
+                                    }
+                                    5 => {
+                                        ui.heading("Local Analysis Cache & Storage (analysis.db)");
+                                        ui.label("Local engine evaluations persist in an embedded SQLite database using Write-Ahead Logging (WAL). Each analyzed position and principal variation consumes roughly ~180 bytes on disk. Caching is ON by default for board analysis, Game Review, and Clock Usage Analysis.");
+                                        ui.add_space(4.0);
+                                        egui::Grid::new("faq_cache_storage_grid")
+                                            .striped(true)
+                                            .spacing([24.0, 4.0])
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("Analyzed Positions").strong());
+                                                ui.label(RichText::new("Estimated Disk Space").strong());
+                                                ui.end_row();
+                                                ui.label("1,000 positions");
+                                                ui.label("~180 KB");
+                                                ui.end_row();
+                                                ui.label("10,000 positions");
+                                                ui.label("~1.8 MB");
+                                                ui.end_row();
+                                                ui.label("100,000 positions");
+                                                ui.label("~18 MB");
+                                                ui.end_row();
+                                                ui.label("1,000,000 positions");
+                                                ui.label("~180 MB");
+                                                ui.end_row();
+                                            });
+                                        ui.label(RichText::new("Even over decades of heavy daily preparation, the cache takes at most a few hundred megabytes, which is negligible on modern storage.").small().weak());
+                                        ui.separator();
+                                        ui.label(RichText::new("Intelligent Caching & Superseding").strong());
+                                        ui.label("• Debounced writes: Early depths commit periodically (~10 s); deep analyses (depth ≥ 20) commit immediately.");
+                                        ui.label("• MultiPV caching: Game Review & Clock Usage Analysis save PV1, PV2, and PV3 lines into analysis.db so future runs seed instantly.");
+                                        ui.label("• Same engine name: Higher or equal search depth replaces the older row.");
+                                        ui.label("• Smart Stockfish replacement: Brett parses release versions and dev dates (YYYYMMDD) to estimate a baseline Elo, adds depth/seldepth/node strength, and supersedes an existing entry only when the incoming quality score beats it by more than +15 Elo.");
+                                        ui.label("• Coexistence: Stockfish, Leela (lc0), and Generic engines are partitioned separately so they never overwrite one another.");
+                                        ui.label("• Zero network overhead: The replacement heuristic runs 100% locally in memory with 0 bytes bandwidth.");
+                                        ui.separator();
+                                        ui.label(RichText::new("Seamless Migration Across Machines").strong());
+                                        ui.label("• Cache migration: In Settings → Engines, click 'Export cache…' to create a compacted .db snapshot (via SQLite VACUUM INTO), or 'Import cache…' to merge an existing database.");
+                                        ui.label("• Settings migration: In Settings, click 'Export all settings…' or 'Import all settings…' to transfer configuration and preparation profiles as a single JSON file.");
+                                    }
+                                    6 => {
+                                        ui.heading("Key design & judgement calls");
+                                        ui.label("• Batch Engine Sweep vs Game Review: Batch Engine Sweep is a fast MultiPV-1 scan across many games to compute ACPL, count ?! / ? / ??, and extract blunder drills into My Drills. Full Game Review runs MultiPV-3 with book skipping, Brilliant/Great heuristics, position complexity, move explanations, and phase/clock breakdowns.");
+                                        ui.label("• Clock Usage Analysis: Opens in its own OS window. Quick mode scans up to 2,000 games instantly with zero engine cost. Move 1 think/arrival latency is discounted across the whole game so graphs genuinely start at 0 / 100%. Temporal decay (default 2y half-life) prevents youth/decade-old games from skewing current pacing, showing Kish effective sample size (N_eff). Past Move 40, sudden-death and move-40-bonus classical games are tracked separately so endgame clock habits are never lost.");
+                                        ui.label("• Color-coded game categories: Player names use configurable font colors (Settings → Appearance) instead of noisy text pills.");
+                                        ui.label("• Zero-commit hover preview: Hovering games previews moves with ←/→/Home/End without modifying your active game until you click.");
+                                        ui.label("• Data safety: Source databases are never mutated unexpectedly; 2CBH saves annotations/reviews losslessly to .brettann sidecars until native .2cba write support is complete.");
+                                        ui.label("• Pure-Rust MIT stack: Built on cozy-chess and native PGN/SCID/CBH/2CBH parsers with zero GPL runtime dependencies.");
+                                    }
+                                    _ => {
+                                        ui.heading("Shortcuts, Tips & Troubleshooting");
+                                        ui.label("• Ctrl+K: Open Command Palette for quick actions.");
+                                        ui.label("• Ctrl++ / Ctrl+- / Ctrl+0: Increase, decrease, or reset Text Size.");
+                                        ui.label("• ← / → / Home / End: Step moves (works during hover preview too).");
+                                        ui.label("• F: Flip the board (locked to your color while preparing).");
+                                        ui.label("• A: Toggle the compact Annotations panel.");
+                                        ui.label("• Wayland drag-and-drop: winit 0.30 does not yet support OS file drops onto native Wayland windows. Use File → Open database… (or Board → Set up position… → From image…), or run with WAYLAND_DISPLAY=\"\" to use XWayland.");
+                                        ui.label("• Print PDF: Brett writes Typst source + crisp SVG diagrams (including move arrows and clock drops) and compiles to PDF automatically when Typst is installed.");
+                                        ui.label("• Migrate setups: Use Settings → Export all settings… / Import all settings… to move your config across machines.");
+                                    }
                                 }
-                                1 => {
-                                    ui.heading("Integrating the ICCF Correspondence Database");
-                                    ui.label("The optional ICCF Correspondence Reference Base (~88,000 games from 2021+, both players rated 2350+) provides a high-trust engine-backed practical reference in the Engine tab alongside Lichess Cloud Eval and chessdb.cn.");
-                                    ui.add_space(6.0);
-                                    ui.label("How to install:");
-                                    ui.label("• Easiest: Brett offers a one-click download (~25 MB, including precompiled .brettpos index) on first launch, unpacking to ~/.local/share/brett/databases/iccf/.");
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("• Manual download (Git CLI or ZIP):");
-                                        ui.hyperlink_to(
-                                            "github.com/Lakis01/brett-correspondence_reference_base",
-                                            "https://github.com/Lakis01/brett-correspondence_reference_base",
-                                        );
-                                    });
-                                    ui.label("• Auto-detected default paths:");
-                                    ui.label("   - ~/.local/share/brett/databases/iccf/Correspondence_2350.si4");
-                                    ui.label("   - databases/iccf/Correspondence_2350.si4 (next to source/binary)");
-                                    ui.label("   - ~/Downloads/Brett Resources/Correspondence Database/Correspondence_2350.si4");
-                                    ui.label("   - Any path set in BRETT_CORRESPONDENCE (overrides defaults)");
-                                    ui.label("• You can toggle or pick a custom path under Settings → Review & API → Correspondence database.");
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new("License notice: The optional ICCF database is NOT covered by Brett's MIT code license. It is provided courtesy of the ICCF for personal use only and may not be sold or re-sold (see ICCF_NOTICE.md).").small().color(GOLD));
-                                }
-                                2 => {
-                                    ui.heading("Why do screenshots show player photos?");
-                                    ui.label("The developer's screenshots display player portraits loaded from an optional local BPF1/WebP pack derived from Scid's Player_photos.zip (Players.spf).");
-                                    ui.add_space(6.0);
-                                    ui.label("Because that upstream archive has no explicit redistribution license, Brett does NOT commit, bundle, or distribute any player photo database in the repository, installers, AppImages, or GitHub Releases until the copyright and privacy situation is clearly resolved.");
-                                    ui.add_space(6.0);
-                                    ui.label("• Everything in Brett works cleanly without a photo pack (clean silhouette fallback in player profiles).");
-                                    ui.label("• You can assign your own custom local WebP portraits directly inside any player profile (stored under ~/.config/brett/portraits/).");
-                                    ui.label("• See docs/PHOTOS.md in the repository for technical details on the local BPF1 format and redistribution status.");
-                                }
-                                3 => {
-                                    ui.heading("How opponent preparation prediction works");
-                                    ui.label("Brett uses a transparent, inspectable hierarchical empirical-Bayes Dirichlet model rather than a raw frequency counter or black-box neural net.");
-                                    ui.add_space(6.0);
-                                    ui.label("• Transpositions: Positions are keyed by Zobrist hash so different move orders share evidence.");
-                                    ui.label("• Multi-source deduplication: Local OTB games, ChessABC, Lichess, and Chess.com histories are merged and deduplicated before modeling.");
-                                    ui.label("• Reference prior: Uses your configured reference database (filtered to ±200 Elo around the opponent's rating) with capped strength B = 3 + min(√n, 12), so huge corpora never drown out an opponent's real repertoire.");
-                                    ui.label("• Temporal decay: Older games decay with an 18-month half-life (w = 0.5^(age / 547.5 days)), blended with a 24-month recent window.");
-                                    ui.label("• Why 2/2 games ≠ 100%: Legal moves never seen yet keep a small residual Dirichlet mass (0.75 pseudo-games) plus ~90% credible intervals, keeping small samples honestly uncertain.");
-                                    ui.label("• \"Off your public record\": Flags positions that none of your own configured public games have reached yet.");
-                                }
-                                4 => {
-                                    ui.heading("How chessdb.cn & Lichess Cloud Eval are combined");
-                                    ui.label("In the Cloud Engine table, Brett merges up to four sources into ONE unified row per candidate move (instead of separate cluttered tables):");
-                                    ui.add_space(6.0);
-                                    ui.label("• chessdb.cn (broad tree of candidate evaluations, normalized from side-to-move to White POV).");
-                                    ui.label("• Lichess Cloud Eval (deep Stockfish cloud lines, multiPv=5, White POV).");
-                                    ui.label("• Local cached Stockfish / Generic evaluations from analysis.db.");
-                                    ui.label("• Local cached Leela Chess Zero (lc0) evaluations (kept in their own column, rescaled to Stockfish-equivalent centipawns for sorting).");
-                                    ui.add_space(6.0);
-                                    ui.label("Merge & display rules:");
-                                    ui.label("• Deeper variations always stack on top.");
-                                    ui.label("• Rows are sorted by composite score for the side to move.");
-                                    ui.label("• When engine-backed lines (Lichess/local) exist, trailing chessdb-only candidates fold away cleanly behind a toggle.");
-                                    ui.label("• When a position only has chessdb.cn data, Brett keeps the top move plus up to 4 playable alternatives within 6% win chance (≤150 cp) and folds inferior lines.");
-                                    ui.label("• Evaluation bar priority picks the highest search depth (ties go Local → Lichess Cloud → chessdb.cn → PGN [%eval]).");
-                                }
-                                5 => {
-                                    ui.heading("How local engine caching (analysis.db) decides what to keep");
-                                    ui.label("Local engine evaluations persist in a SQLite database (WAL mode). Each analyzed position + PV uses roughly ~180 bytes (100,000 positions ≈ 18 MB). Caching is ON by default for board analysis, Game Review, and Clock Usage Analysis.");
-                                    ui.add_space(6.0);
-                                    ui.label("What gets saved & replaced:");
-                                    ui.label("• Debounced writes: Early depths commit periodically (~10 s); deep analyses (depth ≥ 20) commit immediately.");
-                                    ui.label("• MultiPV caching: Game Review & Clock Usage Analysis save PV1, PV2, and PV3 lines into analysis.db so future runs seed instantly.");
-                                    ui.label("• Same engine name: Higher or equal search depth replaces the older row.");
-                                    ui.label("• Different Stockfish versions: Brett parses release versions and dev dates (YYYYMMDD) to estimate a continuous baseline Elo, adds depth/seldepth/node strength, and supersedes an existing entry only when the incoming quality score beats it by more than +15 Elo.");
-                                    ui.label("• Coexistence: Stockfish, Leela (lc0), and Generic engines are partitioned separately so they never overwrite one another.");
-                                    ui.label("• Portable backups: Export (VACUUM INTO) or import cache snapshots anytime in Settings → Engines.");
-                                }
-                                6 => {
-                                    ui.heading("Key design & judgement calls");
-                                    ui.label("• Batch Engine Sweep vs Game Review: Batch Engine Sweep is a fast MultiPV-1 scan across many games to compute ACPL, count ?! / ? / ??, and extract blunder drills into My Drills. Full Game Review runs MultiPV-3 with book skipping, Brilliant/Great heuristics, position complexity, move explanations, and phase/clock breakdowns.");
-                                    ui.label("• Clock Usage Analysis: Opens in its own OS window. Quick mode scans up to 2,000 games instantly with zero engine cost. Move 1 think/arrival latency is discounted across the whole game so graphs genuinely start at 0 / 100%. Temporal decay (default 2y half-life) prevents youth/decade-old games from skewing current pacing, showing Kish effective sample size (N_eff). Past Move 40, sudden-death and move-40-bonus classical games are tracked separately so endgame clock habits are never lost.");
-                                    ui.label("• Color-coded game categories: Player names use configurable font colors (Settings → Appearance) instead of noisy text pills.");
-                                    ui.label("• Zero-commit hover preview: Hovering games previews moves with ←/→/Home/End without modifying your active game until you click.");
-                                    ui.label("• Data safety: Source databases are never mutated unexpectedly; 2CBH saves annotations/reviews losslessly to .brettann sidecars until native .2cba write support is complete.");
-                                    ui.label("• Pure-Rust MIT stack: Built on cozy-chess and native PGN/SCID/CBH/2CBH parsers with zero GPL runtime dependencies.");
-                                }
-                                _ => {
-                                    ui.heading("Shortcuts, Tips & Troubleshooting");
-                                    ui.label("• Ctrl+K: Open Command Palette for quick actions.");
-                                    ui.label("• ← / → / Home / End: Step moves (works during hover preview too).");
-                                    ui.label("• F: Flip the board (locked to your color while preparing).");
-                                    ui.label("• A: Toggle the compact Annotations panel.");
-                                    ui.label("• Wayland drag-and-drop: winit 0.30 does not yet support OS file drops onto native Wayland windows. Use File → Open database… (or Board → Set up position… → From image…), or run with WAYLAND_DISPLAY=\"\" to use XWayland.");
-                                    ui.label("• Print PDF: Brett writes Typst source + crisp SVG diagrams (including move arrows and clock drops) and compiles to PDF automatically when Typst is installed.");
-                                    ui.label("• Migrate setups: Use Settings → Export all settings… / Import all settings… to move your config across machines.");
-                                }
-                            }
-                        });
+                            });
+                    });
                 });
             });
         self.show_faq = open;
-    }
-
-    fn cache_info_dialog(&mut self, ctx: &egui::Context) {
-        if !self.show_cache_info {
-            return;
-        }
-        let mut close_dialog = false;
-        egui::Window::new("Local Analysis Cache & Storage")
-            .open(&mut self.show_cache_info)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(500.0)
-            .show(ctx, |ui| {
-                ui.heading("Storage Footprint & Longevity");
-                ui.label(
-                    "Local engine evaluations are stored in an embedded SQLite database using \
-                     Write-Ahead Logging (WAL). Each analyzed position and principal variation \
-                     consumes ~180 bytes on disk.",
-                );
-                ui.add_space(6.0);
-                egui::Grid::new("cache_storage_grid")
-                    .striped(true)
-                    .spacing([24.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Analyzed Positions").strong());
-                        ui.label(RichText::new("Estimated Disk Space").strong());
-                        ui.end_row();
-
-                        ui.label("1,000 positions");
-                        ui.label("~180 KB");
-                        ui.end_row();
-
-                        ui.label("10,000 positions");
-                        ui.label("~1.8 MB");
-                        ui.end_row();
-
-                        ui.label("100,000 positions");
-                        ui.label("~18 MB");
-                        ui.end_row();
-
-                        ui.label("1,000,000 positions");
-                        ui.label("~180 MB");
-                        ui.end_row();
-                    });
-                ui.add_space(6.0);
-                ui.label(
-                    "Even over decades of heavy daily preparation, the cache takes at most \
-                     a few hundred megabytes, which is negligible on modern storage.",
-                );
-                ui.separator();
-                ui.heading("Intelligent Caching & Coexistence");
-                ui.label(
-                    "• Debounced writes: early plies commit every 10 seconds; deep plies (depth ≥ 20) commit immediately.\n\
-                     • Smart Stockfish replacement: deeper analyses supersede earlier/weaker ones based on search depth and calibrated version ratings.\n\
-                     • Coexistence: Leela Chess Zero evaluations are partitioned separately and never overwritten by Stockfish.\n\
-                     • Zero network overhead: the replacement heuristic operates 100% in-memory locally with 0 bytes bandwidth.",
-                );
-                ui.separator();
-                ui.heading("Seamless Migration Across Machines");
-                ui.label(
-                    "You can easily move your analysis and settings to another machine or OS:\n\
-                     • Cache Migration: In Settings → Engines, click 'Export cache…' to export a clean, compacted .db snapshot (via SQLite VACUUM INTO), or 'Import cache…' to merge an existing database.\n\
-                     • Settings Migration: In the top Settings menu, click 'Export all settings…' or 'Import all settings…' to transfer all configuration and preparation profiles as a single JSON file.",
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Close").clicked() {
-                        close_dialog = true;
-                    }
-                });
-            });
-        if close_dialog {
-            self.show_cache_info = false;
-        }
     }
 
     fn clear_cache_confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -54386,8 +55855,10 @@ impl App {
         let gap = 10.0;
         let cell_w = ((avail_w - (cols as f32 - 1.0) * gap) / cols as f32).max(200.0);
         let board_sz = (cell_w - 12.0).clamp(180.0, 420.0);
+        let is_tv = self.live_sub_source == LiveSubSource::LichessServerTv;
+        let tv_hdr_h = if is_tv { 20.0 } else { 0.0 };
         let strip_h = 26.0;
-        let card_h = strip_h + 2.0 + board_sz + 2.0 + strip_h + 12.0;
+        let card_h = tv_hdr_h + strip_h + 2.0 + board_sz + 2.0 + strip_h + 12.0;
         egui::ScrollArea::vertical()
             .id_salt("live-wall-scroll")
             .max_height(games_h)
@@ -54606,6 +56077,76 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 2.0;
+                                                if is_tv {
+                                                    let (hrect, _) = ui.allocate_exact_size(
+                                                        vec2(board_sz, 18.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    let hp = ui.painter_at(hrect);
+                                                    let tc_fmt =
+                                                        crate::live::format_time_control_display(
+                                                            &display.time_control,
+                                                            false,
+                                                        );
+                                                    let left_lbl = if tc_fmt.is_empty() {
+                                                        display.event.clone()
+                                                    } else {
+                                                        format!("{} · {tc_fmt}", display.event)
+                                                    };
+                                                    let mut ljob = LayoutJob::single_section(
+                                                        left_lbl,
+                                                        TextFormat {
+                                                            font_id: FontId::monospace(11.0),
+                                                            color: GOLD,
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                    ljob.wrap.max_width = (board_sz - 72.0).max(60.0);
+                                                    ljob.wrap.max_rows = 1;
+                                                    let lg = hp.layout_job(ljob);
+                                                    hp.galley(
+                                                        pos2(
+                                                            hrect.left() + 2.0,
+                                                            hrect.center().y - lg.size().y * 0.5,
+                                                        ),
+                                                        lg,
+                                                        GOLD,
+                                                    );
+                                                    if display.ongoing {
+                                                        hp.circle_filled(
+                                                            pos2(
+                                                                hrect.right() - 5.0,
+                                                                hrect.center().y,
+                                                            ),
+                                                            3.5,
+                                                            Color32::from_rgb(0x4E, 0xB8, 0x6B),
+                                                        );
+                                                    }
+                                                    let move_num = game_opt
+                                                        .map(|g| (g.mainline_len() + 1) / 2)
+                                                        .filter(|&n| n > 0);
+                                                    if let Some(mn) = move_num {
+                                                        let mg = hp.layout_no_wrap(
+                                                            format!("Move {mn}"),
+                                                            FontId::monospace(11.0),
+                                                            MUTED,
+                                                        );
+                                                        hp.galley(
+                                                            pos2(
+                                                                hrect.right()
+                                                                    - if display.ongoing {
+                                                                        14.0
+                                                                    } else {
+                                                                        2.0
+                                                                    }
+                                                                    - mg.size().x,
+                                                                hrect.center().y - mg.size().y * 0.5,
+                                                            ),
+                                                            mg,
+                                                            MUTED,
+                                                        );
+                                                    }
+                                                }
                                                 let (top_resp, top_alert_clicked) =
                                                     render_wall_strip(
                                                         ui,
@@ -56400,7 +57941,6 @@ impl eframe::App for App {
 
         self.about(&ctx);
         self.faq_dialog(&ctx);
-        self.cache_info_dialog(&ctx);
         self.clear_cache_confirm_dialog(&ctx);
         self.crosstable_window(&ctx);
         self.tournament_browser_window(&ctx);
@@ -56674,6 +58214,314 @@ fn player_strip(
     }
     let text_left = rect.left() + avatar_px + 10.0;
 
+    // Pre-compute clock geometry so center pill, material counter, and player name never collide.
+    let pre_clock = show_clock.then(|| {
+        let text = player
+            .clock
+            .map(|clk| {
+                if clk.centis < 2000 {
+                    crate::live::format_live_clock(clk)
+                } else {
+                    clk.display()
+                }
+            })
+            .unwrap_or_else(|| "--:--".to_string());
+        let raw_frac = player
+            .clock
+            .zip(player.initial_clock_centis)
+            .and_then(|(clk, init)| (init > 0).then(|| (clk.centis as f32 / init as f32).max(0.0)));
+        let bar_frac = raw_frac.map(|f| f.clamp(0.0, 1.0));
+        #[derive(Clone, Copy)]
+        enum TimeSeverity {
+            Critical,
+            Low,
+            Healthy,
+        }
+        let severity = match (player.clock, raw_frac) {
+            (Some(clk), Some(f)) if f <= 0.15 || clk.centis <= 1000 => TimeSeverity::Critical,
+            (Some(clk), Some(f)) if f <= 0.35 || clk.centis <= 3000 => TimeSeverity::Low,
+            (Some(clk), None) if clk.centis <= 1000 => TimeSeverity::Critical,
+            (Some(clk), None) if clk.centis <= 3000 => TimeSeverity::Low,
+            _ => TimeSeverity::Healthy,
+        };
+        let (text_col, pill_bg, pill_border, bar_col) = if player.clock.is_none() {
+            (MUTED, SURFACE_ALT, BORDER, MUTED)
+        } else {
+            match severity {
+                TimeSeverity::Critical => (
+                    Color32::from_rgb(0xF2, 0x7A, 0x7A),
+                    Color32::from_rgb(0x36, 0x1B, 0x20),
+                    Color32::from_rgb(0xE0, 0x5A, 0x5A),
+                    Color32::from_rgb(0xE0, 0x5A, 0x5A),
+                ),
+                TimeSeverity::Low => (
+                    Color32::from_rgb(0xF0, 0xC6, 0x6F),
+                    Color32::from_rgb(0x2E, 0x27, 0x1C),
+                    Color32::from_rgb(0xD9, 0xA2, 0x45),
+                    Color32::from_rgb(0xE5, 0xB5, 0x5A),
+                ),
+                TimeSeverity::Healthy => {
+                    if player.clock_ticking {
+                        (
+                            Color32::from_rgb(0xEC, 0xEF, 0xF4),
+                            Color32::from_rgb(0x1E, 0x27, 0x22),
+                            Color32::from_rgb(0x4E, 0xB8, 0x6B),
+                            Color32::from_rgb(0x4E, 0xB8, 0x6B),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(0xEC, 0xEF, 0xF4),
+                            SURFACE_ALT,
+                            BORDER,
+                            Color32::from_rgb(0x56, 0x9C, 0x68),
+                        )
+                    }
+                }
+            }
+        };
+        let dot_col_base = match severity {
+            TimeSeverity::Critical => Color32::from_rgb(0xE0, 0x5A, 0x5A),
+            TimeSeverity::Low => Color32::from_rgb(0xE5, 0xB5, 0x5A),
+            TimeSeverity::Healthy => Color32::from_rgb(0x4E, 0xB8, 0x6B),
+        };
+        let clock_galley = painter.layout_no_wrap(text, FontId::monospace(14.5), text_col);
+        let dot_w = if player.clock_ticking { 11.0 } else { 0.0 };
+        let pill_w = clock_galley.size().x + 14.0 + dot_w;
+        let pill_h = 26.0;
+        let pill_rect = egui::Rect::from_min_size(
+            pos2(rect.right() - pill_w - 4.0, rect.center().y - pill_h / 2.0),
+            vec2(pill_w, pill_h),
+        );
+        (
+            clock_galley,
+            raw_frac,
+            bar_frac,
+            dot_w,
+            text_col,
+            pill_bg,
+            pill_border,
+            bar_col,
+            dot_col_base,
+            pill_rect,
+        )
+    });
+    let clock_left_x = pre_clock.as_ref().map(|c| c.9.left());
+
+    // Pre-compute center pill bounds (live pill or move counter).
+    let pre_live_pill = live_status.map(|st| {
+        let (pill_text, fg, bg, border) = if st.at_tip {
+            if st.sync_paused {
+                (
+                    format!("⏸ PAUSED · Move {}", st.cur_move),
+                    Color32::from_rgb(0xE5, 0xC0, 0x7B),
+                    Color32::from_rgb(0x28, 0x22, 0x18),
+                    Color32::from_rgb(0xD9, 0xA2, 0x45),
+                )
+            } else {
+                (
+                    format!("● LIVE · Move {}", st.cur_move),
+                    Color32::from_rgb(0x7E, 0xD3, 0x8A),
+                    Color32::from_rgb(0x1B, 0x27, 0x1E),
+                    Color32::from_rgb(0x4E, 0xB8, 0x6B),
+                )
+            }
+        } else {
+            (
+                format!("Move {}/{} · ↩ Live", st.cur_move, st.tip_move),
+                Color32::from_rgb(0xF0, 0xC6, 0x6F),
+                Color32::from_rgb(0x2C, 0x23, 0x16),
+                Color32::from_rgb(0xE5, 0xC0, 0x7B),
+            )
+        };
+        let galley = painter.layout_no_wrap(pill_text, FontId::monospace(10.5), fg);
+        let pill_w = galley.size().x + 12.0;
+        let show_resume_btn = !st.at_tip && st.sync_paused;
+        let resume_w = if show_resume_btn { 22.0 } else { 0.0 };
+        let pill_rect = Rect::from_center_size(
+            pos2(rect.center().x - resume_w * 0.5, rect.center().y),
+            vec2(pill_w, 22.0),
+        );
+        let right_edge = pill_rect.right() + resume_w;
+        (st, galley, fg, bg, border, show_resume_btn, pill_rect, right_edge)
+    });
+    let pre_counter_galley = if pre_live_pill.is_none() {
+        move_counter
+            .map(|c| painter.layout_no_wrap(c.to_string(), FontId::proportional(11.5), MUTED))
+    } else {
+        None
+    };
+    let center_bounds: Option<(f32, f32)> = if let Some((_, _, _, _, _, _, pill_rect, right_edge)) =
+        &pre_live_pill
+    {
+        Some((pill_rect.left(), *right_edge))
+    } else {
+        pre_counter_galley.as_ref().map(|g| {
+            let half = g.size().x * 0.5;
+            (rect.center().x - half, rect.center().x + half)
+        })
+    };
+
+    // Pre-compute responsive material balance pill geometry.
+    struct MaterialItem {
+        role: crate::chess::Role,
+        count_galley: Option<std::sync::Arc<egui::Galley>>,
+        x_offset: f32,
+        text_x_offset: f32,
+    }
+    struct MaterialPlan {
+        pill_rect: Rect,
+        icon_sz: f32,
+        items: Vec<MaterialItem>,
+        bal_galley: Option<std::sync::Arc<egui::Galley>>,
+        bal_x_offset: f32,
+        tooltip: String,
+    }
+    let pre_material: Option<MaterialPlan> = material.and_then(|(extra_roles, balance)| {
+        let _texs = textures?;
+        if extra_roles.is_empty() && balance <= 0 {
+            return None;
+        }
+        let mat_right_edge = match clock_left_x {
+            Some(cx) => cx - 8.0,
+            None => rect.right() - 6.0,
+        };
+        let mat_min_x = if let Some((_, c_right)) = center_bounds {
+            c_right + 8.0
+        } else {
+            (rect.left() + 150.0).min(mat_right_edge - 34.0)
+        };
+        let avail_w = (mat_right_edge - mat_min_x).max(0.0);
+        let pad_x = 6.0f32;
+        let pill_h = 26.0f32;
+        let bal_fg = Color32::from_rgb(0xF2, 0xF5, 0xFA);
+
+        let build_tier = |compact: bool| -> (f32, f32, Vec<MaterialItem>, Option<std::sync::Arc<egui::Galley>>, f32) {
+            let icon_sz = if compact { 17.5 } else { 20.0 };
+            let same_adv = if compact { 9.5 } else { 11.5 };
+            let diff_adv = if compact { 18.5 } else { 21.0 };
+            let bal_font = FontId::monospace(if compact { 12.5 } else { 13.0 });
+            let bal_galley = (balance > 0)
+                .then(|| painter.layout_no_wrap(format!("+{balance}"), bal_font, bal_fg));
+            let mut items: Vec<MaterialItem> = Vec::new();
+            let mut content_w = 0.0f32;
+            let mut i = 0usize;
+            while i < extra_roles.len() {
+                let role = extra_roles[i];
+                let mut run_end = i + 1;
+                while run_end < extra_roles.len() && extra_roles[run_end] == role {
+                    run_end += 1;
+                }
+                let run_len = run_end - i;
+                if compact && run_len >= 3 {
+                    if i > 0 {
+                        content_w += 3.0;
+                    }
+                    let cg = painter.layout_no_wrap(
+                        format!("×{run_len}"),
+                        FontId::monospace(11.0),
+                        MUTED,
+                    );
+                    let x_off = content_w;
+                    let text_off = x_off + icon_sz + 1.0;
+                    content_w = text_off + cg.size().x + 2.0;
+                    items.push(MaterialItem {
+                        role,
+                        count_galley: Some(cg),
+                        x_offset: x_off,
+                        text_x_offset: text_off,
+                    });
+                } else {
+                    for j in 0..run_len {
+                        let x_off = if items.is_empty() {
+                            0.0
+                        } else if j == 0 {
+                            content_w + (diff_adv - icon_sz)
+                        } else {
+                            let prev_x = items.last().unwrap().x_offset;
+                            prev_x + same_adv
+                        };
+                        items.push(MaterialItem {
+                            role,
+                            count_galley: None,
+                            x_offset: x_off,
+                            text_x_offset: x_off,
+                        });
+                        content_w = x_off + icon_sz;
+                    }
+                }
+                i = run_end;
+            }
+            let bal_gap = if !items.is_empty() && bal_galley.is_some() {
+                5.0
+            } else {
+                0.0
+            };
+            let bal_x_offset = content_w + bal_gap;
+            let total_content_w = bal_x_offset + bal_galley.as_ref().map_or(0.0, |g| g.size().x);
+            let pill_w = total_content_w + pad_x * 2.0;
+            (pill_w, icon_sz, items, bal_galley, bal_x_offset)
+        };
+
+        let tooltip = {
+            use crate::chess::Role;
+            let mut parts: Vec<String> = Vec::new();
+            for (role, sg, pl) in [
+                (Role::Queen, "Queen", "Queens"),
+                (Role::Rook, "Rook", "Rooks"),
+                (Role::Bishop, "Bishop", "Bishops"),
+                (Role::Knight, "Knight", "Knights"),
+                (Role::Pawn, "Pawn", "Pawns"),
+            ] {
+                let n = extra_roles.iter().filter(|&&r| r == role).count();
+                if n > 0 {
+                    parts.push(format!("{n} {}", if n == 1 { sg } else { pl }));
+                }
+            }
+            let side_name = color_name(player.color);
+            if balance > 0 && !parts.is_empty() {
+                format!("{side_name} material advantage: +{balance} ({})", parts.join(", "))
+            } else if balance > 0 {
+                format!("{side_name} material advantage: +{balance}")
+            } else {
+                format!("{side_name} extra pieces: {}", parts.join(", "))
+            }
+        };
+
+        let (t1_w, t1_sz, t1_items, t1_bal, t1_bx) = build_tier(false);
+        let chosen = if t1_w <= avail_w {
+            Some((t1_w, t1_sz, t1_items, t1_bal, t1_bx))
+        } else {
+            let (t2_w, t2_sz, t2_items, t2_bal, t2_bx) = build_tier(true);
+            if t2_w <= avail_w {
+                Some((t2_w, t2_sz, t2_items, t2_bal, t2_bx))
+            } else if balance > 0 && avail_w >= 28.0 {
+                let g = painter.layout_no_wrap(
+                    format!("+{balance}"),
+                    FontId::monospace(12.5),
+                    bal_fg,
+                );
+                let w = g.size().x + pad_x * 2.0;
+                (w <= avail_w + 1.0).then_some((w, 17.5, Vec::new(), Some(g), 0.0))
+            } else {
+                None
+            }
+        };
+        let (pill_w, icon_sz, items, bal_galley, bal_x_offset) = chosen?;
+        let pill_rect = Rect::from_min_size(
+            pos2(mat_right_edge - pill_w, rect.center().y - pill_h * 0.5),
+            vec2(pill_w, pill_h),
+        );
+        Some(MaterialPlan {
+            pill_rect,
+            icon_sz,
+            items,
+            bal_galley,
+            bal_x_offset,
+            tooltip,
+        })
+    });
+    let material_left_x = pre_material.as_ref().map(|m| m.pill_rect.left());
+
     let mut label = LayoutJob::default();
     if let Some(title) = &player.title {
         label.append(
@@ -56727,10 +58575,12 @@ fn player_strip(
             },
         );
     }
-    let base_right_limit = if move_counter.is_some() || live_status.is_some() {
-        (rect.center().x - 52.0).max(text_left + 40.0)
-    } else if show_clock {
-        rect.right() - 104.0
+    let base_right_limit = if let Some((c_left, _)) = center_bounds {
+        (c_left - 8.0).max(text_left + 40.0)
+    } else if let Some(m_left) = material_left_x {
+        (m_left - 8.0).max(text_left + 40.0)
+    } else if let Some(cx) = clock_left_x {
+        (cx - 8.0).max(text_left + 40.0)
     } else {
         rect.right() - 8.0
     };
@@ -56829,40 +58679,7 @@ fn player_strip(
 
     let mut return_to_live_clicked = false;
     let mut resume_sync_clicked = false;
-    if let Some(st) = live_status {
-        let (pill_text, fg, bg, border) = if st.at_tip {
-            if st.sync_paused {
-                (
-                    format!("⏸ PAUSED · Move {}", st.cur_move),
-                    Color32::from_rgb(0xE5, 0xC0, 0x7B),
-                    Color32::from_rgb(0x28, 0x22, 0x18),
-                    Color32::from_rgb(0xD9, 0xA2, 0x45),
-                )
-            } else {
-                (
-                    format!("● LIVE · Move {}", st.cur_move),
-                    Color32::from_rgb(0x7E, 0xD3, 0x8A),
-                    Color32::from_rgb(0x1B, 0x27, 0x1E),
-                    Color32::from_rgb(0x4E, 0xB8, 0x6B),
-                )
-            }
-        } else {
-            (
-                format!("Move {}/{} · ↩ Live", st.cur_move, st.tip_move),
-                Color32::from_rgb(0xF0, 0xC6, 0x6F),
-                Color32::from_rgb(0x2C, 0x23, 0x16),
-                Color32::from_rgb(0xE5, 0xC0, 0x7B),
-            )
-        };
-        let galley = painter.layout_no_wrap(pill_text, FontId::monospace(10.5), fg);
-        let pill_w = galley.size().x + 12.0;
-        let show_resume_btn = !st.at_tip && st.sync_paused;
-        let resume_w = if show_resume_btn { 22.0 } else { 0.0 };
-        let total_w = pill_w + resume_w;
-        let pill_rect = Rect::from_center_size(
-            pos2(rect.center().x - resume_w * 0.5, rect.center().y),
-            vec2(pill_w, 22.0),
-        );
+    if let Some((st, galley, fg, bg, border, show_resume_btn, pill_rect, _)) = pre_live_pill {
         painter.rect_filled(pill_rect, 4.0, bg);
         painter.rect_stroke(pill_rect, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
         painter.galley(
@@ -56919,10 +58736,7 @@ fn player_strip(
                 resume_sync_clicked = true;
             }
         }
-        let _ = total_w;
-    } else if let Some(counter) = move_counter {
-        let counter_galley =
-            painter.layout_no_wrap(counter.to_string(), FontId::proportional(11.5), MUTED);
+    } else if let Some(counter_galley) = pre_counter_galley {
         let counter_pos = pos2(
             rect.center().x - counter_galley.size().x / 2.0,
             rect.center().y - counter_galley.size().y / 2.0,
@@ -56930,141 +58744,68 @@ fn player_strip(
         painter.galley(counter_pos, counter_galley, MUTED);
     }
 
-    if let Some((extra_roles, balance)) = material
+    if let Some(mat) = pre_material
         && let Some(texs) = textures
-        && (!extra_roles.is_empty() || balance > 0)
     {
-        let right_edge = if show_clock {
-            rect.right() - 102.0
-        } else {
-            rect.right() - 8.0
-        };
-        let bal_text = (balance > 0).then(|| format!("+{balance}"));
-        let bal_galley = bal_text
-            .as_ref()
-            .map(|t| painter.layout_no_wrap(t.clone(), FontId::monospace(11.5), TEXT));
-        let bal_w = bal_galley.as_ref().map_or(0.0, |g| g.size().x + 4.0);
-        let icon_sz = 15.0;
-        let mut icons_w = 0.0f32;
-        for (i, &role) in extra_roles.iter().enumerate() {
-            if i == 0 {
-                icons_w += icon_sz;
-            } else if extra_roles[i - 1] == role {
-                icons_w += 8.0;
-            } else {
-                icons_w += 13.0;
+        painter.rect_filled(mat.pill_rect, 4.0, SURFACE);
+        painter.rect_stroke(
+            mat.pill_rect,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgb(0x2E, 0x35, 0x43)),
+            StrokeKind::Inside,
+        );
+        let pad_x = 6.0f32;
+        let base_x = mat.pill_rect.left() + pad_x;
+        let icon_y = mat.pill_rect.center().y - mat.icon_sz * 0.5;
+        for item in &mat.items {
+            let piece = crate::chess::Piece {
+                color: player.color,
+                role: item.role,
+            };
+            if let Some(tex) = texs.get_material_icon(piece) {
+                painter.image(
+                    tex.id(),
+                    Rect::from_min_size(pos2(base_x + item.x_offset, icon_y), vec2(mat.icon_sz, mat.icon_sz)),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            if let Some(cg) = &item.count_galley {
+                painter.galley(
+                    pos2(
+                        base_x + item.text_x_offset,
+                        mat.pill_rect.center().y - cg.size().y * 0.5,
+                    ),
+                    cg.clone(),
+                    MUTED,
+                );
             }
         }
-        let total_w = icons_w + bal_w;
-        let min_x = if move_counter.is_some() || live_status.is_some() {
-            rect.center().x + 62.0
-        } else {
-            (rect.left() + 180.0).min(right_edge - total_w)
-        };
-        let start_x = (right_edge - total_w).max(min_x);
-        if start_x + total_w <= right_edge + 2.0 {
-            let mut x = start_x;
-            let icon_y = rect.center().y - icon_sz * 0.5;
-            for (i, &role) in extra_roles.iter().enumerate() {
-                if i > 0 {
-                    x += if extra_roles[i - 1] == role {
-                        8.0
-                    } else {
-                        13.0
-                    };
-                }
-                let piece = crate::chess::Piece {
-                    color: player.color,
-                    role,
-                };
-                if let Some(tex) = texs.get(piece) {
-                    painter.image(
-                        tex.id(),
-                        Rect::from_min_size(pos2(x, icon_y), vec2(icon_sz, icon_sz)),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-            }
-            if let Some(g) = bal_galley {
-                let bx = start_x + icons_w + if icons_w > 0.0 { 3.0 } else { 0.0 };
-                painter.galley(pos2(bx, rect.center().y - g.size().y * 0.5), g, TEXT);
-            }
+        if let Some(g) = mat.bal_galley {
+            let bx = base_x + mat.bal_x_offset;
+            painter.galley(
+                pos2(bx, mat.pill_rect.center().y - g.size().y * 0.5),
+                g,
+                Color32::from_rgb(0xF2, 0xF5, 0xFA),
+            );
         }
+        ui.interact(mat.pill_rect, response.id.with("material-balance"), Sense::hover())
+            .on_hover_text(mat.tooltip);
     }
 
-    if show_clock {
-        let text = player
-            .clock
-            .map(|clk| {
-                if clk.centis < 2000 {
-                    crate::live::format_live_clock(clk)
-                } else {
-                    clk.display()
-                }
-            })
-            .unwrap_or_else(|| "--:--".to_string());
-        let raw_frac = player
-            .clock
-            .zip(player.initial_clock_centis)
-            .and_then(|(clk, init)| (init > 0).then(|| (clk.centis as f32 / init as f32).max(0.0)));
-        let bar_frac = raw_frac.map(|f| f.clamp(0.0, 1.0));
-        #[derive(Clone, Copy)]
-        enum TimeSeverity {
-            Critical,
-            Low,
-            Healthy,
-        }
-        let severity = match (player.clock, raw_frac) {
-            (Some(clk), Some(f)) if f <= 0.15 || clk.centis <= 1000 => TimeSeverity::Critical,
-            (Some(clk), Some(f)) if f <= 0.35 || clk.centis <= 3000 => TimeSeverity::Low,
-            (Some(clk), None) if clk.centis <= 1000 => TimeSeverity::Critical,
-            (Some(clk), None) if clk.centis <= 3000 => TimeSeverity::Low,
-            _ => TimeSeverity::Healthy,
-        };
-        let (text_col, pill_bg, pill_border, bar_col) = if player.clock.is_none() {
-            (MUTED, SURFACE_ALT, BORDER, MUTED)
-        } else {
-            match severity {
-                TimeSeverity::Critical => (
-                    Color32::from_rgb(0xF2, 0x7A, 0x7A),
-                    Color32::from_rgb(0x36, 0x1B, 0x20),
-                    Color32::from_rgb(0xE0, 0x5A, 0x5A),
-                    Color32::from_rgb(0xE0, 0x5A, 0x5A),
-                ),
-                TimeSeverity::Low => (
-                    Color32::from_rgb(0xF0, 0xC6, 0x6F),
-                    Color32::from_rgb(0x2E, 0x27, 0x1C),
-                    Color32::from_rgb(0xD9, 0xA2, 0x45),
-                    Color32::from_rgb(0xE5, 0xB5, 0x5A),
-                ),
-                TimeSeverity::Healthy => {
-                    if player.clock_ticking {
-                        (
-                            Color32::from_rgb(0xEC, 0xEF, 0xF4),
-                            Color32::from_rgb(0x1E, 0x27, 0x22),
-                            Color32::from_rgb(0x4E, 0xB8, 0x6B),
-                            Color32::from_rgb(0x4E, 0xB8, 0x6B),
-                        )
-                    } else {
-                        (
-                            Color32::from_rgb(0xEC, 0xEF, 0xF4),
-                            SURFACE_ALT,
-                            BORDER,
-                            Color32::from_rgb(0x56, 0x9C, 0x68),
-                        )
-                    }
-                }
-            }
-        };
-        let clock_galley = painter.layout_no_wrap(text, FontId::monospace(14.5), text_col);
-        let dot_w = if player.clock_ticking { 11.0 } else { 0.0 };
-        let pill_w = clock_galley.size().x + 14.0 + dot_w;
-        let pill_h = 26.0;
-        let pill_rect = egui::Rect::from_min_size(
-            pos2(rect.right() - pill_w - 4.0, rect.center().y - pill_h / 2.0),
-            vec2(pill_w, pill_h),
-        );
+    if let Some((
+        clock_galley,
+        raw_frac,
+        bar_frac,
+        dot_w,
+        text_col,
+        pill_bg,
+        pill_border,
+        bar_col,
+        dot_col_base,
+        pill_rect,
+    )) = pre_clock
+    {
         painter.rect_filled(pill_rect, 4.0, pill_bg);
         painter.rect_stroke(
             pill_rect,
@@ -57075,16 +58816,10 @@ fn player_strip(
         if player.clock_ticking {
             let t = ui.ctx().input(|i| i.time);
             let alpha = (0.55 + 0.45 * (t * 4.5).sin()) as f32;
-            let dot_col = match severity {
-                TimeSeverity::Critical => Color32::from_rgb(0xE0, 0x5A, 0x5A),
-                TimeSeverity::Low => Color32::from_rgb(0xE5, 0xB5, 0x5A),
-                TimeSeverity::Healthy => Color32::from_rgb(0x4E, 0xB8, 0x6B),
-            }
-            .gamma_multiply(alpha);
             painter.circle_filled(
                 pos2(pill_rect.left() + 8.0, pill_rect.center().y - 1.0),
                 3.2,
-                dot_col,
+                dot_col_base.gamma_multiply(alpha),
             );
         }
         let text_pos = pos2(
@@ -58072,7 +59807,7 @@ fn game_tags_card(
                     .add(
                         egui::Button::new(
                             RichText::new(format!("{arrow}  PGN tags  ·  {}", game.headers.len()))
-                                .size(14.0)
+                                .size(scale_pt(ui, 14.0))
                                 .strong(),
                         )
                         .frame(false),
@@ -58540,7 +60275,7 @@ fn compact_date_tag(
             let calendar = ui
                 .add_sized(
                     [18.0, 19.0],
-                    egui::Button::new(RichText::new("▦").size(12.0)).frame(false),
+                    egui::Button::new(RichText::new("▦").size(scale_pt(ui, 12.0))).frame(false),
                 )
                 .on_hover_text("Open the calendar");
             if calendar.clicked() {
@@ -58742,7 +60477,7 @@ fn pgn_tag_row(
                                 value
                             })
                             .monospace()
-                            .size(12.5)
+                            .size(scale_pt(ui, 12.5))
                             .color(Color32::from_gray(220)),
                         )
                         .frame(false),
@@ -58850,7 +60585,7 @@ fn pgn_tag_row(
                 }
 
                 let delete =
-                    egui::Button::new(RichText::new("×").size(14.0).color(Color32::from_gray(145)))
+                    egui::Button::new(RichText::new("×").size(scale_pt(ui, 14.0)).color(Color32::from_gray(145)))
                         .frame(false)
                         .min_size(vec2(18.0, 18.0));
                 if ui.add(delete).on_hover_text("Remove this tag").clicked() {
@@ -59617,7 +61352,7 @@ fn header_player_row(
                     )
                     .on_hover_text(name);
                     if let Some(champ) = champion {
-                        ui.label(RichText::new("👑").size(12.5).color(GOLD))
+                        ui.label(RichText::new("👑").size(scale_pt(ui, 12.5)).color(GOLD))
                             .on_hover_text(champ.tooltip());
                     }
                     if let Some(country) = country {
@@ -62979,7 +64714,7 @@ fn cloud_engine_section(
                 );
                 if ui
                     .small_button("ℹ")
-                    .on_hover_text("About local analysis storage and migration")
+                    .on_hover_text("Open Local Engine Cache guide in FAQ")
                     .clicked()
                 {
                     open_cache_info = true;
@@ -63596,7 +65331,7 @@ fn cloud_row_ui(
                     if row.alt_variation.is_some()
                         && let Some(src) = &row.variation_source
                     {
-                        ui.label(RichText::new(format!("[{src}]")).size(9.0).weak());
+                        ui.label(RichText::new(format!("[{src}]")).size(scale_pt(ui, 9.0)).weak());
                     }
                     if row.variation.is_empty() {
                         let response = ui
@@ -63639,7 +65374,7 @@ fn cloud_row_ui(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if let Some(src) = &row.alt_variation_source {
-                            ui.label(RichText::new(format!("[{src}]")).size(9.0).weak());
+                            ui.label(RichText::new(format!("[{src}]")).size(scale_pt(ui, 9.0)).weak());
                         }
                         let steps = pv_steps(pos, alt_pv, alt_pv.len());
                         let pv_id = format!("pv:cloud:{}:1", row.uci);
@@ -63694,7 +65429,7 @@ fn cloud_compact_row_ui(
     let response = ui
         .selectable_label(
             false,
-            RichText::new(label).monospace().size(11.0).color(color),
+            RichText::new(label).monospace().size(scale_pt(ui, 11.0)).color(color),
         )
         .on_hover_text(cloud_eval_hint(row, delta));
     if response.hovered() {
@@ -66269,6 +68004,18 @@ mod tests {
             live_sub_source: LiveSubSource::LichessBroadcasts,
             live_broadcast_filter: LiveBroadcastFilter::All,
             live_username_input: String::new(),
+            live_tv_channel: LichessTvChannel::AllFeatured,
+            live_tv_overview: Vec::new(),
+            live_tv_streamers: Vec::new(),
+            live_tv_view_mode: LiveViewMode::Wall,
+            live_tv_user_input: String::new(),
+            live_user_lookup_target: None,
+            live_user_lookup_status: None,
+            live_user_lookup_rx: None,
+            live_user_recent_handles: Vec::new(),
+            live_quick_playing: HashMap::new(),
+            live_quick_status_rx: None,
+            live_quick_status_last_poll: None,
             live_broadcasts: Vec::new(),
             live_selected_tour: None,
             live_selected_round: None,
@@ -66644,8 +68391,8 @@ mod tests {
             show_about: false,
             show_faq: false,
             faq_topic: 0,
-            show_cache_info: false,
             confirm_clear_analysis_cache: false,
+            system_gl_renderer: None,
             show_settings: false,
             settings_tab: SettingsTab::General,
             settings_rating_priority: RatingPriority::Elo,
@@ -67822,13 +69569,44 @@ mod tests {
     }
 
     #[test]
-    fn app_cache_info_dialog_toggle() {
+    fn app_cache_info_opens_faq_local_cache_topic() {
         let mut app = test_app();
-        assert!(!app.show_cache_info);
-        app.show_cache_info = true;
-        assert!(app.show_cache_info);
-        app.show_cache_info = false;
-        assert!(!app.show_cache_info);
+        assert!(!app.show_faq);
+        app.open_faq_topic(5);
+        assert!(app.show_faq);
+        assert_eq!(app.faq_topic, 5);
+        app.show_faq = false;
+        assert!(!app.show_faq);
+    }
+
+    #[test]
+    fn format_system_info_includes_diagnostics_without_private_paths() {
+        let info = format_system_info(
+            "0.3.6",
+            "release",
+            &["image-import"],
+            "windows",
+            "x86_64",
+            None,
+            Some((1097, 617)),
+            1.75,
+            Some(1.75),
+            100,
+            115,
+            Some("Intel Iris Xe"),
+            2,
+        );
+        assert!(info.contains("Brett v0.3.6 (release)"));
+        assert!(info.contains("image-import"));
+        assert!(info.contains("windows (x86_64)"));
+        assert!(info.contains("Viewport: 1097x617"));
+        assert!(info.contains("Scale: 1.75x (native 1.75x)"));
+        assert!(info.contains("UI zoom: 100% | Text size: 115%"));
+        assert!(info.contains("Theme: Dark"));
+        assert!(info.contains("Renderer: glow (Intel Iris Xe)"));
+        assert!(info.contains("Engines: 2"));
+        assert!(!info.contains("/home/"));
+        assert!(!info.contains("C:\\Users\\"));
     }
 
     #[test]
