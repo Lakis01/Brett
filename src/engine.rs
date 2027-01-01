@@ -21,6 +21,28 @@ use anyhow::{Context, Result};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_MULTIPV: usize = 8;
 
+/// Conventional Stockfish location on Linux, and Brett's fallback there.
+pub const LINUX_ENGINE_PATH: &str = "/usr/bin/stockfish";
+
+/// Placeholder for the engine executable field, or `None` when the platform has
+/// no conventional location to suggest.
+///
+/// Package managers install Stockfish at [`LINUX_ENGINE_PATH`] on Linux. On
+/// Windows and macOS engines are unpacked wherever the user chooses, so naming a
+/// path there would point at a file that cannot exist and the field asks for one
+/// instead.
+pub fn engine_path_hint() -> Option<&'static str> {
+    cfg!(target_os = "linux").then_some(LINUX_ENGINE_PATH)
+}
+
+/// Hover text for the button that resets the primary engine to its default.
+pub fn engine_reset_hint() -> String {
+    match engine_path_hint() {
+        Some(path) => format!("Reset the path to $BRETT_ENGINE or {path}"),
+        None => "Reset the path to $BRETT_ENGINE".to_string(),
+    }
+}
+
 /// Default Stockfish location, overridable with `BRETT_ENGINE`.
 pub fn default_engine_path() -> PathBuf {
     if let Some(env_path) = std::env::var_os("BRETT_ENGINE")
@@ -57,7 +79,7 @@ pub fn default_engine_path() -> PathBuf {
     }
     #[cfg(target_os = "linux")]
     {
-        candidates.push(PathBuf::from("/usr/bin/stockfish"));
+        candidates.push(PathBuf::from(LINUX_ENGINE_PATH));
         candidates.push(PathBuf::from("/usr/local/bin/stockfish"));
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -83,7 +105,7 @@ pub fn default_engine_path() -> PathBuf {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        PathBuf::from("/usr/bin/stockfish")
+        PathBuf::from(LINUX_ENGINE_PATH)
     }
 }
 
@@ -657,6 +679,24 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// The engine field must never suggest a location that cannot exist on the
+    /// platform it runs on: `/usr/bin/stockfish` is a Linux path, so anywhere else
+    /// the UI has to ask for a path instead. Runs on all three CI platforms.
+    #[test]
+    fn engine_path_hint_only_suggests_a_path_the_platform_can_have() {
+        assert_eq!(engine_path_hint().is_some(), cfg!(target_os = "linux"));
+        assert_eq!(
+            engine_reset_hint().contains(LINUX_ENGINE_PATH),
+            cfg!(target_os = "linux"),
+            "the reset hint leaked a Linux path onto a non-Linux platform"
+        );
+    }
+
+    #[test]
+    fn engine_reset_hint_always_names_the_override() {
+        assert!(engine_reset_hint().contains("$BRETT_ENGINE"));
+    }
 
     #[test]
     fn parses_centipawn_and_mate_info() {
