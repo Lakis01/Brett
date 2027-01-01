@@ -31522,11 +31522,9 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label("Executable");
                             let width = (ui.available_width() - 8.0).max(120.0);
-                            let hint = if sel == 0 && cfg!(target_os = "linux") {
-                                    "/usr/bin/stockfish"
-                            } else {
-                                "Path to engine executable"
-                            };
+                            let hint = crate::engine::engine_path_hint()
+                                .filter(|_| sel == 0)
+                                .unwrap_or("Path to engine executable");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.engine_slots[sel].path)
                                     .desired_width(width)
@@ -31544,9 +31542,7 @@ impl App {
                             if sel == 0
                                 && ui
                                     .button("Default Stockfish")
-                                    .on_hover_text(
-                                        "Reset the path to $BRETT_ENGINE or /usr/bin/stockfish",
-                                    )
+                                    .on_hover_text(crate::engine::engine_reset_hint())
                                     .clicked()
                             {
                                 self.engine_slots[sel].path = crate::engine::default_engine_path()
@@ -53536,11 +53532,10 @@ impl App {
                                                         let width =
                                                             (ui.available_width() - 170.0)
                                                                 .max(120.0);
-                                                        let hint = if idx == 0 {
-                                                            "/usr/bin/stockfish"
-                                                        } else {
-                                                            "Path to UCI engine"
-                                                        };
+                                                        let hint =
+                                                            crate::engine::engine_path_hint()
+                                                                .filter(|_| idx == 0)
+                                                                .unwrap_or("Path to UCI engine");
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.engine_slots[idx].path,
